@@ -340,7 +340,7 @@ def generate_a4_print_css():
     """
 
 
-def generate_header_html(report_id, report_date, subject_info, institution="中国人民解放军总医院<br>第二医学中心", report_title="《身体运动能力测评报告》"):
+def generate_header_html(report_id, report_date, subject_info, institution="中国人民解放军总医院第二医学中心", report_title="《身体运动能力测评报告》"):
     """
     生成页眉HTML
 
