@@ -6,7 +6,7 @@ V2.0 五阶段多试次检测向导（保持现有医院风格）。
 核心能力：
   - 统一执行 准备0(静立称重) + 4 动作(坐站起立/提踵/单腿站立/原地踏步) 共 11 个有序试次
   - 支持第 1 遍完即跳至下一动作、未做满次数按比例折算、跳过动作/单侧(记 0 分)、单试次重测
-  - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示一键旋转重测
+  - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示引导受试者调整朝向后重测
   - 单腿站立实时监测离地起表与对侧触地自动停表（上限 30s）
   - 遍/组间内置休息倒计时（60s / 30s，支持跳过休息）
   - 红色“不适/疲劳立即停止”急停按钮，安全保留全部已完成数据
@@ -77,7 +77,8 @@ class TrialRecorder:
         self.generation = interface.connection_generation
         self.pair_drops_at_start = sum(getattr(interface, "pair_dropped", {}).copy().values())
         self.profile: MatHardwareProfile = get_mat_profile(device_info.get("spec_id"))
-        self.rotation_deg = int(device_info.get("rotation_deg", self.profile.default_rotation_deg)) % 360
+        raw_rot = int(device_info.get("rotation_deg", self.profile.default_rotation_deg))
+        self.rotation_deg = 180 if (raw_rot % 360) == 180 else 0
         self.processor = DataProcessor(
             self.profile.array_rows,
             self.profile.array_cols,
@@ -568,8 +569,9 @@ class DetectionWizardDialog:
 
         configured = self._is_mat_configured()
         rot = self._get_mat_rotation()
+        flip_txt = " · 翻转180°" if (rot % 360) == 180 else ""
         self.device_label.config(
-            text=f"{'✅' if configured else '❌'} JQGY-YL-295 单垫（旋转 {rot}°）",
+            text=f"{'✅' if configured else '❌'} JQGY-YL-295 单垫（1650×900{flip_txt}）",
             foreground="#28a745" if configured else "#dc3545",
         )
         dur_hint = f"{ad.target_duration_sec}秒" + (" 自动结束" if ad.auto_finish_on_time else " 上限 / 满次可结束")
@@ -835,24 +837,18 @@ class DetectionWizardDialog:
             )
             if chk.is_mismatch:
                 self._cancel_callback()
-                rotate = messagebox.askyesno(
-                    "检测到传感垫/站立方向可能偏差 90°",
+                retest = messagebox.askyesno(
+                    "检测到受试者站立朝向与动作要求不一致",
                     f"{chk.message}\n\n"
-                    "点击【是】：一键将传感垫顺时针旋转 90° 并重新采集本试次；\n"
-                    "点击【否】：忽略提示，保持当前设置继续采集。",
+                    "点击【是】：停止本次采集，请引导受试者调整站立朝向后重测；\n"
+                    "点击【否】：忽略提示，继续当前采集。",
                     parent=self.dialog,
                 )
-                if rotate:
+                if retest:
                     def _after_abort(_r):
-                        new_rot = (self._get_mat_rotation() + 90) % 360
-                        if self.main_ui:
-                            self.main_ui.apply_mat_rotation(new_rot)
-                        self.db.update_session_rotation(self.session_info["id"], new_rot)
-                        self.session_info["mat_rotation_deg"] = new_rot
                         self.db.update_trial(trial["id"], "pending")
                         self.trials = self.db.get_session_trials(self.session_info["id"])
                         self.update_trial_view()
-                        messagebox.showinfo("已旋转 90°", f"传感垫已更新为旋转 {new_rot}°，请点击“开始采集”重新测试本项。", parent=self.dialog)
 
                     self._drain_recording(False, _after_abort)
                     return

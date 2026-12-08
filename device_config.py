@@ -69,7 +69,7 @@ def read_device_config(config_db=None, database: Optional[AssessmentDatabase] = 
             "ports": [cfg["port"]] if cfg.get("port") else [],
             "com_ports": profile.com_ports,
             "device_type": "single",
-            "rotation_deg": int(cfg.get("rotation_deg", profile.default_rotation_deg)) % 360,
+            "rotation_deg": 180 if (int(cfg.get("rotation_deg", profile.default_rotation_deg)) % 360) == 180 else 0,
             "is_simulated": bool(cfg.get("is_simulated", False)),
         }
     }
@@ -190,12 +190,13 @@ class DeviceManager:
 
     def get_rotation_deg(self) -> int:
         info = self.get_current_device_info()
-        return int(info.get("rotation_deg", self.profile.default_rotation_deg)) % 360 if info else self.profile.default_rotation_deg
+        raw = int(info.get("rotation_deg", self.profile.default_rotation_deg)) if info else self.profile.default_rotation_deg
+        return 180 if (raw % 360) == 180 else 0
 
     def set_rotation_deg(self, rotation_deg: int):
         info = self.get_current_device_info()
         if info is not None:
-            info["rotation_deg"] = int(rotation_deg) % 360
+            info["rotation_deg"] = 180 if (int(rotation_deg) % 360) == 180 else 0
 
     def disconnect_current_device(self):
         iface = self.get_current_serial_interface()
@@ -207,10 +208,8 @@ class DeviceConfigDialog:
     """单张大垫（JQGY-YL-295）设备连接与摆放方向配置对话框（医院风格）。"""
 
     ROTATION_CHOICES = [
-        (90, "90° 默认横向（1650×900 mm，长边水平靠墙）"),
-        (270, "270° 横向翻转 180°（1650×900 mm，换边出线）"),
-        (0, "0° 竖向（900×1650 mm，硬件原始行=长边）"),
-        (180, "180° 竖向翻转 180°（900×1650 mm）"),
+        (0, "正常方向（横向 1650×900 mm，顶边靠墙 / 左侧靠椅）"),
+        (180, "翻转 180°（横向 1650×900 mm，出线口换端时使用）"),
     ]
 
     def __init__(self, parent, skip_port_detection=None, db: AssessmentDatabase = assessment_db):
@@ -296,7 +295,7 @@ class DeviceConfigDialog:
         ttk.Label(
             rot_frame,
             text="场地标准：长边(1650mm)平行靠墙/桌距 10–15cm，有扶手靠椅置于短边外。\n"
-                 "如实测踩垫方向与屏幕不一致，可在此手动旋转；采集时系统也会自动检测 90° 方向偏差并弹窗提示。",
+                 "软件固定按横向 1650×900mm 真实矩形显示；如垫子首尾倒放（出线口在另一端），勾选“翻转 180°”即可。",
             font=("Microsoft YaHei UI", 9),
             foreground="#495057",
         ).pack(anchor="w", pady=(0, 8))
@@ -321,7 +320,8 @@ class DeviceConfigDialog:
         cfg = self.db.get_mat_config()
         if not cfg:
             return
-        self.rotation_var.set(int(cfg.get("rotation_deg", 0)) % 360)
+        saved_rot = 180 if (int(cfg.get("rotation_deg", 0)) % 360) == 180 else 0
+        self.rotation_var.set(saved_rot)
         if cfg.get("is_simulated"):
             self.mode_var.set("sim")
         else:

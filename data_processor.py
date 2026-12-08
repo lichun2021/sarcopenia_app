@@ -26,7 +26,8 @@ class DataProcessor:
         self.array_rows = array_rows or profile.array_rows
         self.array_cols = array_cols or profile.array_cols
         self.total_points = self.array_rows * self.array_cols
-        self.rotation_deg = (profile.default_rotation_deg if rotation_deg is None else int(rotation_deg)) % 360
+        raw_rot = profile.default_rotation_deg if rotation_deg is None else int(rotation_deg)
+        self.rotation_deg = 180 if (raw_rot % 360) == 180 else 0
 
     def set_array_size(self, rows, cols):
         """设置阵列大小。"""
@@ -39,13 +40,13 @@ class DataProcessor:
         self.profile = profile
         self.set_array_size(profile.array_rows, profile.array_cols)
         if rotation_deg is not None:
-            self.rotation_deg = rotation_deg % 360
+            self.rotation_deg = 180 if (int(rotation_deg) % 360) == 180 else 0
 
     def set_rotation(self, rotation_deg: int):
-        """更新顺时针显示与采集方向（0/90/180/270）。"""
+        """更新横向矩形传感垫的翻转方向（仅支持 0° 正常 / 180° 倒置翻转，严禁 90° 破坏矩形长宽）。"""
         rot = int(rotation_deg) % 360
-        if rot not in (0, 90, 180, 270):
-            raise ValueError(f"旋转角度必须为 0/90/180/270，实际 {rotation_deg}")
+        if rot not in (0, 180):
+            raise ValueError(f"横向矩形传感垫仅支持 0° 或 180° 翻转，实际 {rotation_deg}")
         self.rotation_deg = rot
 
     def prepare_data(self, raw_data):

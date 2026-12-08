@@ -9,12 +9,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import numpy as np
+
 from assessment_database import AssessmentDatabase
 from detection_wizard_ui import TrialRecorder
 from mat_profile import (
     DEFAULT_MAT_PROFILE,
     FACING_AWAY_CHAIR,
-    apply_mat_rotation,
     inverse_remap_jqgy_yl_295,
     synthesize_foot_frame,
 )
@@ -34,8 +35,8 @@ class FakeMatDevice:
         return True
 
     def emit_spatial(self, start_t, idx, spatial_2d, fps=45.0):
-        # spatial_2d 为横向(1650×900)视图，先逆旋转回硬件行=长边坐标再做逆重映射
-        hw = apply_mat_rotation(spatial_2d, (-DEFAULT_MAT_PROFILE.default_rotation_deg) % 360)
+        # spatial_2d 为横向(1650×900)标准视图，先逆转回硬件原始轴向(rows=1650mm)再做逆重映射
+        hw = np.rot90(spatial_2d, k=1).copy() if DEFAULT_MAT_PROFILE.long_edge_axis == "rows" else spatial_2d
         raw = inverse_remap_jqgy_yl_295(hw)
         self.listener({
             "captured_monotonic": start_t + idx / fps,
@@ -54,9 +55,12 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.device = FakeMatDevice()
 
     def test_database_patient_pages_mat_config_and_11_trial_plan(self):
-        self.assertTrue(self.db.save_mat_config("COM5", rotation_deg=90, is_simulated=False))
+        self.assertTrue(self.db.save_mat_config("COM5", rotation_deg=180, is_simulated=False))
         cfg = self.db.get_mat_config()
-        self.assertEqual((cfg["port"], cfg["rotation_deg"], cfg["is_simulated"]), ("COM5", 90, False))
+        self.assertEqual((cfg["port"], cfg["rotation_deg"], cfg["is_simulated"]), ("COM5", 180, False))
+        # 遗留 90° 自动归一化回 0° 横向标准方向
+        self.assertTrue(self.db.save_mat_config("COM5", rotation_deg=90, is_simulated=False))
+        self.assertEqual(self.db.get_mat_config()["rotation_deg"], 0)
 
         pids = [self.db.add_patient(f"患者{i}", "男", 65 + i) for i in range(3)]
         rows, total, page = self.db.get_patient_page("", page=2, page_size=2)

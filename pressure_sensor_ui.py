@@ -4,7 +4,7 @@
 智能肌少症检测系统 — V2.0 主界面控制器
 
 严格保持现有医院纯白蓝字 UI 风格与布局：
-  - 顶部控制面板：单张 JQGY-YL-295 大垫连接状态、设备配置、手动旋转 90°、快速检测、生成 PDF 报告、当前患者状态
+  - 顶部控制面板：单张 JQGY-YL-295 大垫连接状态、设备配置、一键翻转 180°、快速检测、生成 PDF 报告、当前患者状态
   - 中部左右分栏：左侧 1650×900mm 真实比例实时热力图，右侧实时统计 + 淡蓝底评估日志
   - 底部状态栏：接收帧数、系统状态、实时帧率
   - 报告生成：进程内本地引擎直接输出 A4 宋体 PDF（含医学人形分部位着色图），复评默认对比“上一次”并支持手选 T0 或任意历史次
@@ -264,7 +264,7 @@ class PressureSensorUI:
         dev_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="传感垫设置", menu=dev_menu)
         dev_menu.add_command(label="⚙️ 传感垫连接与方向配置", command=self.show_device_config)
-        dev_menu.add_command(label="🔄 顺时针旋转传感垫 90°", command=self.rotate_mat_90)
+        dev_menu.add_command(label="🔄 翻转传感垫 180°", command=self.flip_mat_180)
         dev_menu.add_command(label="🔌 重新连接传感垫", command=lambda: self.auto_connect_device(force=True))
         dev_menu.add_separator()
         dev_menu.add_command(label="📷 保存当前热力图快照", command=self.save_snapshot)
@@ -297,7 +297,7 @@ class PressureSensorUI:
         ttk.Button(control_frame, text="⚙️ 设备配置", command=self.show_device_config,
                    style="Hospital.TButton").grid(row=0, column=2, padx=(0, 8))
 
-        ttk.Button(control_frame, text="🔄 旋转90°", command=self.rotate_mat_90,
+        ttk.Button(control_frame, text="🔄 翻转180°", command=self.flip_mat_180,
                    style="Hospital.TButton").grid(row=0, column=3, padx=(0, 16))
 
         self.port_info_label = tk.Label(control_frame, text="端口: 未连接", bg="#ffffff", fg="#6c757d",
@@ -491,24 +491,29 @@ class PressureSensorUI:
 
         threading.Thread(target=_scan, name="mat-auto-discover", daemon=True).start()
 
+    def _format_mat_badge(self, mode_tag: str, rot: int) -> str:
+        suffix = " · 翻转180°" if (rot % 360) == 180 else ""
+        return f"JQGY-YL-295 ({mode_tag}{suffix})"
+
     def _apply_device_config(self, configs: Dict[str, Any]):
         self.device_manager.setup_devices(configs)
         info = self.device_manager.get_current_device_info()
         if not info:
             return
-        rot = int(info.get("rotation_deg", self.profile.default_rotation_deg)) % 360
+        rot = 180 if (int(info.get("rotation_deg", 0)) % 360) == 180 else 0
+        info["rotation_deg"] = rot
         self.profile = get_mat_profile(info.get("spec_id"))
         self.data_processor.set_profile(self.profile, rotation_deg=rot)
         if self.visualizer:
             self.visualizer.set_rotation(rot)
         mode_tag = "模拟45Hz" if info.get("is_simulated") else str(info.get("port") or "未选口")
-        self.mat_status_label.config(text=f"JQGY-YL-295 ({mode_tag} · 旋转{rot}°)", fg="#1976d2")
+        self.mat_status_label.config(text=self._format_mat_badge(mode_tag, rot), fg="#1976d2")
         self.port_info_label.config(text=f"端口: {mode_tag}")
         self.auto_connect_device(force=True)
 
     def apply_mat_rotation(self, new_rotation_deg: int):
-        """更新传感垫顺时针旋转角度并同步至热力图、数据处理器与数据库。"""
-        rot = int(new_rotation_deg) % 360
+        """更新传感垫 0°/180° 翻转状态并同步至热力图、数据处理器与数据库（始终保持 1650×900 横向矩形）。"""
+        rot = 180 if (int(new_rotation_deg) % 360) == 180 else 0
         self.device_manager.set_rotation_deg(rot)
         self.data_processor.set_rotation(rot)
         if self.visualizer:
@@ -522,12 +527,18 @@ class PressureSensorUI:
                 is_simulated=bool(info.get("is_simulated", False)),
             )
             mode_tag = "模拟45Hz" if info.get("is_simulated") else str(info.get("port") or "未选口")
-            self.mat_status_label.config(text=f"JQGY-YL-295 ({mode_tag} · 旋转{rot}°)", fg="#28a745" if self.is_running else "#1976d2")
-        self.add_log(f"传感垫方向已调整为旋转 {rot}°")
+            self.mat_status_label.config(
+                text=self._format_mat_badge(mode_tag, rot),
+                fg="#28a745" if self.is_running else "#1976d2",
+            )
+        self.add_log("传感垫方向已切换为：" + ("翻转 180°（横向 1650×900）" if rot == 180 else "正常方向（横向 1650×900）"))
+
+    def flip_mat_180(self):
+        cur = 180 if (self.device_manager.get_rotation_deg() % 360) == 180 else 0
+        self.apply_mat_rotation(0 if cur == 180 else 180)
 
     def rotate_mat_90(self):
-        new_rot = (self.device_manager.get_rotation_deg() + 90) % 360
-        self.apply_mat_rotation(new_rot)
+        self.flip_mat_180()
 
     def show_device_config(self):
         used = []
@@ -593,9 +604,10 @@ class PressureSensorUI:
         self.device_connection_error = None
         if self.visualizer:
             self.visualizer.set_connection_state(True)
-        self.mat_status_label.config(text=f"JQGY-YL-295 ({mode_tag} · 旋转{rot}°)", fg="#28a745")
+        self.mat_status_label.config(text=self._format_mat_badge(mode_tag, rot), fg="#28a745")
         self.status_bar.config(text=f"✅ 传感垫已连接（{mode_tag}，45 Hz）")
-        self.add_log(f"传感垫已成功连接：{mode_tag}（旋转 {rot}°）")
+        orient_desc = "翻转 180°" if (rot % 360) == 180 else "横向 1650×900 正常方向"
+        self.add_log(f"传感垫已成功连接：{mode_tag}（{orient_desc}）")
         self._start_preview_loop()
 
     def _start_preview_loop(self):

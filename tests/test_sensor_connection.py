@@ -57,20 +57,17 @@ class MatProfileAndSerialTests(unittest.TestCase):
     def test_physical_pitches_and_body_frame_orientation(self):
         self.assertAlmostEqual(DEFAULT_MAT_PROFILE.physical_length_mm, 1650.0)
         self.assertAlmostEqual(DEFAULT_MAT_PROFILE.physical_width_mm, 900.0)
-        # JQGY-YL-295 硬件实测：0° 时 32行=1650mm(长边), 32列=900mm(宽边)；90° 默认横向时 32行=900mm, 32列=1650mm
-        r0, c0 = DEFAULT_MAT_PROFILE.cell_pitches_mm(0)
-        self.assertAlmostEqual(r0, 1650.0 / 32.0)
-        self.assertAlmostEqual(c0, 900.0 / 32.0)
-        r90, c90 = DEFAULT_MAT_PROFILE.cell_pitches_mm(90)
-        self.assertAlmostEqual(r90, 900.0 / 32.0)
-        self.assertAlmostEqual(c90, 1650.0 / 32.0)
-        self.assertEqual(DEFAULT_MAT_PROFILE.physical_size_mm(90), (900.0, 1650.0))
-        self.assertEqual(DEFAULT_MAT_PROFILE.physical_size_mm(0), (1650.0, 900.0))
+        # 驱动层内部自动把硬件 32行=1650mm/32列=900mm 对齐为横向标准矩形，0° 和 180° 始终保持 1650×900mm
+        for rot in (0, 180):
+            r_mm, c_mm = DEFAULT_MAT_PROFILE.cell_pitches_mm(rot)
+            self.assertAlmostEqual(r_mm, 900.0 / 32.0)
+            self.assertAlmostEqual(c_mm, 1650.0 / 32.0)
+            self.assertEqual(DEFAULT_MAT_PROFILE.physical_size_mm(rot), (900.0, 1650.0))
 
-        # 验证仅左脚前掌施压在两种朝向下都能准确映射到人体规范坐标系左上象限（默认横向 90°）
+        # 验证仅左脚前掌施压在两种朝向下都能准确映射到人体规范坐标系左上象限（默认横向 0°）
         for facing in (FACING_AWAY_CHAIR, FACING_WALL):
             mat = synthesize_foot_frame(left_heel=0, left_fore=180, right_heel=0, right_fore=0, facing=facing)
-            body, _, _ = orient_to_body_frame(mat, facing, DEFAULT_MAT_PROFILE, 90)
+            body, _, _ = orient_to_body_frame(mat, facing, DEFAULT_MAT_PROFILE, 0)
             top_left = float(body[:16, :16].sum())
             rest = float(body.sum()) - top_left
             self.assertGreater(top_left, rest * 5.0, f"facing={facing} 未映射到人体左前掌")
@@ -95,14 +92,20 @@ class MatProfileAndSerialTests(unittest.TestCase):
 
     def test_data_processor_applies_remap_and_rotation(self):
         spatial = synthesize_foot_frame(90, 110, 80, 100, FACING_AWAY_CHAIR)
-        raw = inverse_remap_jqgy_yl_295(spatial)
+        # 硬件原始行=1650mm 长边，因此发射前先逆转回硬件轴向再做逆布线重映射
+        hw_spatial = np.rot90(spatial, k=1).copy()
+        raw = inverse_remap_jqgy_yl_295(hw_spatial)
         dp = DataProcessor(32, 32, profile=DEFAULT_MAT_PROFILE, rotation_deg=0)
         out = dp.process_frame_data({"data": raw}, enable_jq_transform=True)
         np.testing.assert_array_equal(out["matrix_2d"], spatial)
 
-        dp.set_rotation(90)
-        out90 = dp.process_frame_data({"data": raw}, enable_jq_transform=True)
-        np.testing.assert_array_equal(out90["matrix_2d"], apply_mat_rotation(spatial, 90))
+        # 矩形垫仅允许 0° / 180° 翻转，禁止 90° 破坏矩形长宽
+        with self.assertRaises(ValueError):
+            dp.set_rotation(90)
+
+        dp.set_rotation(180)
+        out180 = dp.process_frame_data({"data": raw}, enable_jq_transform=True)
+        np.testing.assert_array_equal(out180["matrix_2d"], apply_mat_rotation(spatial, 180))
 
     def test_serial_interface_single_port_1028_bytes_and_split_headers(self):
         iface = SerialInterface(profile=DEFAULT_MAT_PROFILE)
@@ -216,9 +219,16 @@ class MatProfileAndSerialTests(unittest.TestCase):
         diff_pixels = int(np.sum(np.any(buf_load[:, :, :3] != buf_zero[:, :, :3], axis=2)))
         self.assertGreater(diff_pixels, 2000)
 
-        # 旋转 90° 后图像依然不可设为 animated 且保持可渲染
-        viz.set_rotation(90)
+        # 翻转 180° 后图像依然保持横向 1650×900 比例、不可设为 animated 且保持可渲染
+        viz.set_rotation(180)
+        self.assertEqual(viz.rotation_deg, 180)
+        self.assertEqual(viz.profile.physical_size_mm(viz.rotation_deg), (900.0, 1650.0))
         self.assertFalse(viz.im.get_animated())
+
+        # 传入 90° 会被归并回 0° 横向矩形，绝不把矩形立起来
+        viz.set_rotation(90)
+        self.assertEqual(viz.rotation_deg, 0)
+        self.assertEqual(viz.profile.physical_size_mm(viz.rotation_deg), (900.0, 1650.0))
 
 
 if __name__ == "__main__":

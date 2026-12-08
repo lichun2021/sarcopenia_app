@@ -116,23 +116,15 @@ class HeatmapVisualizer:
         return extent, height_mm, width_mm, figsize
 
     def _draw_orientation_guides(self, height_mm: float, width_mm: float):
-        """根据真实物理长宽自动标注靠墙长边与靠椅端参考提示。"""
-        rot = self.rotation_deg % 360
-        is_landscape = width_mm >= height_mm
-        if is_landscape:
-            top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm · 旋转 {rot}°)"
-            side_txt = "靠椅端" if rot == self.profile.default_rotation_deg else "远端"
-            self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm) — 左侧：{side_txt}", fontsize=10, color='#37474f')
-            self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
-            self.ax.text(width_mm * 0.5, 35, top_txt, ha='center', va='top',
-                         fontsize=9.5, fontweight='bold', color='#1976d2',
-                         bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
-        else:
-            self.ax.set_xlabel(f"传感垫短边 ({width_mm:.0f} mm · 旋转 {rot}°)", fontsize=10, color='#37474f')
-            self.ax.set_ylabel(f"长边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
-            self.ax.text(width_mm * 0.5, 55, f"竖向视图 ({width_mm:.0f}×{height_mm:.0f} mm · 旋转 {rot}°)",
-                         ha='center', va='top', fontsize=9.5, fontweight='bold', color='#1976d2',
-                         bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
+        """横向 1650×900mm 矩形参考边标注（支持正常 0° 与倒置 180° 翻转）。"""
+        is_flipped = (self.rotation_deg % 360) == 180
+        top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm{' · 已翻转180°' if is_flipped else ''})"
+        side_txt = "远端（已翻转180°）" if is_flipped else "靠椅端"
+        self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm) — 左侧：{side_txt}", fontsize=10, color='#37474f')
+        self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
+        self.ax.text(width_mm * 0.5, 35, top_txt, ha='center', va='top',
+                     fontsize=9.5, fontweight='bold', color='#1976d2',
+                     bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
         # 极淡中心十字站位辅助线，帮助操作员引导受试者站在垫面中央
         self.ax.axvline(width_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45)
         self.ax.axhline(height_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45)
@@ -194,7 +186,7 @@ class HeatmapVisualizer:
         self.ax.set_title(title, fontsize=12.5, fontweight='bold', color='#1976d2', pad=12)
 
     def set_rotation(self, rotation_deg: int):
-        new_rot = int(rotation_deg) % 360
+        new_rot = 180 if (int(rotation_deg) % 360) == 180 else 0
         if new_rot == self.rotation_deg:
             return
         self.rotation_deg = new_rot

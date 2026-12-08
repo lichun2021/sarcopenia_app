@@ -28,7 +28,7 @@ def _write_csv(path: Path, times, frames, facing: str):
                         int(np.count_nonzero(mat > 2)), int(mat.sum()),
                         json.dumps(mat.ravel().tolist(), separators=(",", ":"))])
     path.with_suffix(".meta.json").write_text(
-        json.dumps({"rows": 32, "cols": 32, "facing": facing, "mat_rotation_deg": 90, "spec_id": "jqgy_yl_295"}),
+        json.dumps({"rows": 32, "cols": 32, "facing": facing, "mat_rotation_deg": 0, "spec_id": "jqgy_yl_295"}),
         encoding="utf-8",
     )
 

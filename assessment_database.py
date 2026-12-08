@@ -159,6 +159,7 @@ class AssessmentDatabase:
                         spec_id: str = DEFAULT_MAT_PROFILE.spec_id,
                         is_simulated: bool = False) -> bool:
         now = datetime.now().isoformat()
+        norm_rot = 180 if (int(rotation_deg) % 360) == 180 else 0
         with closing(self._connect()) as conn, conn:
             conn.execute("""
                 INSERT INTO mat_configs (config_id, spec_id, port, rotation_deg, is_simulated, updated_time)
@@ -169,7 +170,7 @@ class AssessmentDatabase:
                     rotation_deg = excluded.rotation_deg,
                     is_simulated = excluded.is_simulated,
                     updated_time = excluded.updated_time
-            """, (spec_id, port, int(rotation_deg) % 360, int(bool(is_simulated)), now))
+            """, (spec_id, port, norm_rot, int(bool(is_simulated)), now))
         return True
 
     def get_mat_config(self) -> Optional[Dict[str, Any]]:
@@ -179,6 +180,7 @@ class AssessmentDatabase:
                 return None
             data = dict(row)
             data["is_simulated"] = bool(data["is_simulated"])
+            data["rotation_deg"] = 180 if (int(data.get("rotation_deg", 0)) % 360) == 180 else 0
             return data
 
     # ==================== 患者档案管理 ====================

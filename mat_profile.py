@@ -40,8 +40,8 @@ class MatHardwareProfile:
     frame_header: bytes = bytes([0xAA, 0x55, 0x03, 0x99])
     sample_dtype: str = "uint8"
     transform_mode: str = "jqgy_yl_295_3step"
-    long_edge_axis: str = "rows"  # 重映射后哪一维对应 1650mm 长边: JQGY-YL-295 实测 32行=1650mm, 32列=900mm
-    default_rotation_deg: int = 90  # 默认顺时针旋转 90° 以横向 1650×900mm 铺满宽屏显示
+    long_edge_axis: str = "rows"  # 原始硬件重映射后哪一维是 1650mm 长边；驱动层自动对齐到横向 1650×900mm
+    default_rotation_deg: int = 0  # 横向矩形仅支持 0°(正常) 与 180°(倒置翻转)
     adc_max: int = 255
     calibration_label: str = "相对负荷（ADC 0-255，未加载厂家标定曲线）"
     calibration_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None
@@ -67,23 +67,15 @@ class MatHardwareProfile:
         return f"{self.array_rows}x{self.array_cols}"
 
     def cell_pitches_mm(self, rotation_deg: int = 0) -> Tuple[float, float]:
-        """返回经 rotation_deg 顺时针旋转后的 (row_pitch_mm, col_pitch_mm)。"""
-        rot = rotation_deg % 360
-        if self.long_edge_axis == "cols":
-            base_row_pitch = self.physical_width_mm / self.array_rows
-            base_col_pitch = self.physical_length_mm / self.array_cols
-        else:
-            base_row_pitch = self.physical_length_mm / self.array_rows
-            base_col_pitch = self.physical_width_mm / self.array_cols
-        if rot in (90, 270):
-            return base_col_pitch, base_row_pitch
-        return base_row_pitch, base_col_pitch
+        """
+        返回对齐到横向标准视图（1650×900mm，仅支持 0°/180° 翻转）后的 (row_pitch_mm, col_pitch_mm)。
+        横向视图始终为：行向 = 900mm 短边 (28.125 mm/格)，列向 = 1650mm 长边 (51.5625 mm/格)。
+        """
+        return self.physical_width_mm / self.array_rows, self.physical_length_mm / self.array_cols
 
     def physical_size_mm(self, rotation_deg: int = 0) -> Tuple[float, float]:
-        """返回经 rotation_deg 旋转后的 (height_mm[行向], width_mm[列向])。"""
-        row_pitch, col_pitch = self.cell_pitches_mm(rotation_deg)
-        rows, cols = (self.array_cols, self.array_rows) if (rotation_deg % 360) in (90, 270) else (self.array_rows, self.array_cols)
-        return rows * row_pitch, cols * col_pitch
+        """横向标准视图始终保持 (height_mm=900.0, width_mm=1650.0) 矩形比例。"""
+        return self.physical_width_mm, self.physical_length_mm
 
 
 # 规格书确认的默认单张大垫规格（实测 32 行 = 1650mm 长边，32 列 = 900mm 宽边）
@@ -102,7 +94,7 @@ DEFAULT_MAT_PROFILE = MatHardwareProfile(
     sample_dtype="uint8",
     transform_mode="jqgy_yl_295_3step",
     long_edge_axis="rows",
-    default_rotation_deg=90,
+    default_rotation_deg=0,
 )
 
 # 已注册硬件规格表（后续如有新规格在此注册即可无缝切换）
@@ -175,17 +167,22 @@ def transform_raw_payload(raw_data, profile: MatHardwareProfile = DEFAULT_MAT_PR
     else:
         matrix = arr.reshape(profile.array_rows, profile.array_cols).copy()
 
-    return apply_mat_rotation(matrix, rotation_deg)
+    # 若硬件原始阵列以行方向为 1650mm 长边，驱动层直接归一化为横向(32行=900mm, 32列=1650mm)标准矩形
+    if profile.long_edge_axis == "rows":
+        matrix = np.rot90(matrix, k=-1).copy()
+
+    # 矩形垫仅支持 0°(正常) 与 180°(首尾倒置翻转)，严禁 90° 破坏矩形长宽
+    flip = 180 if (int(rotation_deg) % 360) == 180 else 0
+    return apply_mat_rotation(matrix, flip)
 
 
 def apply_mat_rotation(matrix_2d: np.ndarray, rotation_deg: int = 0) -> np.ndarray:
-    """顺时针旋转二维传感垫矩阵（0 / 90 / 180 / 270 度）。"""
-    rot = rotation_deg % 360
+    """旋转二维传感垫矩阵（对外矩形翻转仅使用 0° 与 180°）。"""
+    rot = int(rotation_deg) % 360
     if rot == 0:
         return matrix_2d
     if rot not in (90, 180, 270):
         raise ValueError(f"仅支持 0/90/180/270 度旋转，实际 {rotation_deg}")
-    # np.rot90 默认逆时针，取负即顺时针
     return np.rot90(matrix_2d, k=-(rot // 90)).copy()
 
 
@@ -329,9 +326,9 @@ def detect_orientation_mismatch(
         expected_desc = "面向长边靠墙站立" if expected_facing == FACING_WALL else "面向短边（背对椅子）站立"
         msg = (
             f"检测到双脚连线方向与预期偏差 {angle_err:.0f}°（双足间距约 {dist:.0f} mm）。\n"
-            f"当前动作要求【{expected_desc}】，疑似传感垫方向旋转了 90° 或受试者朝向不一致。"
+            f"当前动作要求【{expected_desc}】，请核对受试者站立朝向是否正确（面向短边或长边墙壁）。"
         )
-        return OrientationCheckResult(True, True, angle_err, dist, measured_axis, expected_axis, 90, msg)
+        return OrientationCheckResult(True, True, angle_err, dist, measured_axis, expected_axis, 0, msg)
 
     return OrientationCheckResult(True, False, angle_err, dist, measured_axis, expected_axis, 0, "站立方向与传感垫设定一致")
 
@@ -513,8 +510,8 @@ class SimulatedMatInterface:
             with self._mode_lock:
                 mode, side, facing, start_t = self._sim_mode, self._sim_side, self._sim_facing, self._sim_start
             spatial = self._generate_spatial_frame(now - start_t, mode, side, facing, rng)
-            # spatial 为横向(cols=1650, rows=900)标准视图；逆旋转回硬件原始轴向(rows=1650, cols=900)后再做逆重映射
-            hw_spatial = apply_mat_rotation(spatial, (-self.profile.default_rotation_deg) % 360)
+            # spatial 为横向(cols=1650, rows=900)标准视图；逆转换回硬件原始轴向(rows=1650, cols=900)后再做逆重映射
+            hw_spatial = np.rot90(spatial, k=1).copy() if self.profile.long_edge_axis == "rows" else spatial
             raw_payload = inverse_remap_jqgy_yl_295(hw_spatial)
             self.frame_count += 1
             frame = {
