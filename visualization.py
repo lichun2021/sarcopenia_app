@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 可视化模块 - 保持现有医院高对比度蓝-紫-红热力图配色，
-升级适配 JQGY-YL-295（1650 × 900 mm，32 × 32）真实物理长宽比与靠墙/靠椅方向标识。
+适配 JQGY-YL-295（1650 × 900 mm，32 × 32）真实物理长宽比与靠墙/靠椅方向标识。
 """
 
+import logging
 import time
 import numpy as np
 import matplotlib.pyplot as plt
@@ -34,28 +35,30 @@ class HeatmapVisualizer:
         self.enable_smoothing = False
         self.smooth_sigma = 0.5
 
-        # 30 FPS 节流渲染（45 Hz 采集丝滑不阻塞主线程）
+        # 30 FPS 节流渲染
         self.frame_skip_counter = 0
         self.frame_skip_threshold = 2
         self.last_render_time = 0.0
-        self.min_render_interval = 0.033
+        self.min_render_interval = 0.030
 
+        self.colorbar = None
         self.setup_colormap()
         self.setup_figure()
 
     def setup_colormap(self):
-        """保持原有 8 级高对比医院风格颜色映射。"""
-        colors_list = [
-            '#FFFFFF',  # 纯白（0压力）
-            '#80C0FF',  # 明亮浅蓝（低压力明显）
-            '#1A8CFF',  # 明亮蓝
-            '#0066CC',  # 深蓝
-            '#003366',  # 深蓝紫
-            '#4A148C',  # 紫色
-            '#B71C1C',  # 深红
-            '#2E0000',  # 极深（最高压力）
+        """保持医院高对比蓝-紫-红色阶，并增强低压力区（轻踩/手按）显色敏感度。"""
+        color_stops = [
+            (0.00, '#FFFFFF'),  # 0 压力纯白
+            (0.015, '#D6EEFF'), # 轻触/低压力即明显显色
+            (0.08, '#80C0FF'),  # 明亮浅蓝
+            (0.22, '#1A8CFF'),  # 明亮蓝
+            (0.40, '#0066CC'),  # 深蓝
+            (0.58, '#003366'),  # 深蓝紫
+            (0.74, '#4A148C'),  # 紫色
+            (0.88, '#B71C1C'),  # 深红
+            (1.00, '#2E0000'),  # 最高压力极深红
         ]
-        self.custom_cmap = colors.LinearSegmentedColormap.from_list('fast_pressure', colors_list, N=64)
+        self.custom_cmap = colors.LinearSegmentedColormap.from_list('fast_pressure', color_stops, N=256)
         self.norm = colors.Normalize(vmin=0, vmax=self.profile.adc_max)
 
     def smooth_data(self, data_matrix):
@@ -70,12 +73,11 @@ class HeatmapVisualizer:
         height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
         aspect = width_mm / max(height_mm, 1.0)
         if aspect >= 1.2:
-            figsize = (11.5, 11.5 / aspect + 0.8)
+            figsize = (11.0, 11.0 / aspect + 0.8)
         elif aspect <= 0.85:
-            figsize = (8.5 * aspect + 1.2, 8.5)
+            figsize = (8.0 * aspect + 1.2, 8.0)
         else:
-            figsize = (9.5, 9.5)
-        # extent: [left, right, bottom, top] 使 (0,0) 在左上角且严格保持真实物理比例
+            figsize = (9.0, 9.0)
         extent = [0.0, width_mm, height_mm, 0.0]
         return extent, height_mm, width_mm, figsize
 
@@ -97,12 +99,26 @@ class HeatmapVisualizer:
                          fontsize=9.5, fontweight='bold', color='#1976d2',
                          bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
 
+    def _attach_colorbar(self):
+        if self.colorbar is not None:
+            try:
+                self.colorbar.remove()
+            except Exception:
+                pass
+            self.colorbar = None
+        self.colorbar = self.fig.colorbar(self.im, ax=self.ax, fraction=0.038, pad=0.03)
+        self.colorbar.set_label('足底压力强度 (ADC 0-255)', rotation=270, labelpad=18, fontsize=11, fontweight='bold')
+        tick_positions = [0, 51, 102, 153, 204, 255]
+        self.colorbar.set_ticks(tick_positions)
+        self.colorbar.set_ticklabels([str(p) for p in tick_positions])
+
     def setup_figure(self):
         extent, height_mm, width_mm, figsize = self._extent_and_figsize()
         self.fig = Figure(figsize=figsize, dpi=100, facecolor='white')
         self.ax = self.fig.add_subplot(111)
 
         initial_data = np.zeros((self.array_rows, self.array_cols), dtype=np.float32)
+        # 注意：不可设置 animated=True，否则 Matplotlib 3.11 常规 draw/draw_idle 会跳过绘制图像图层
         self.im = self.ax.imshow(
             initial_data,
             cmap=self.custom_cmap,
@@ -110,18 +126,11 @@ class HeatmapVisualizer:
             interpolation='bilinear',
             aspect='equal',
             extent=extent,
-            animated=True,
             alpha=1.0,
-            rasterized=True,
         )
         self._draw_orientation_guides(height_mm, width_mm)
         self.update_title()
-
-        self.colorbar = self.fig.colorbar(self.im, ax=self.ax, fraction=0.038, pad=0.03)
-        self.colorbar.set_label('足底压力强度 (ADC 0-255)', rotation=270, labelpad=18, fontsize=11, fontweight='bold')
-        tick_positions = [0, 51, 102, 153, 204, 255]
-        self.colorbar.set_ticks(tick_positions)
-        self.colorbar.set_ticklabels([str(p) for p in tick_positions])
+        self._attach_colorbar()
 
         self.fig.tight_layout()
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.parent_frame)
@@ -163,12 +172,11 @@ class HeatmapVisualizer:
             interpolation='bilinear',
             aspect='equal',
             extent=extent,
-            animated=True,
             alpha=1.0,
-            rasterized=True,
         )
         self._draw_orientation_guides(height_mm, width_mm)
         self.update_title()
+        self._attach_colorbar()
         self.fig.tight_layout()
         self.canvas.draw_idle()
 
@@ -188,13 +196,13 @@ class HeatmapVisualizer:
                 self.set_array_size(matrix_2d.shape[0], matrix_2d.shape[1])
 
             smoothed = self.smooth_data(matrix_2d)
-            self.im.set_array(smoothed)
+            self.im.set_data(smoothed)
             self.im.set_clim(0, self.profile.adc_max)
             if statistics:
                 self.update_title(statistics)
             self.canvas.draw_idle()
         except Exception:
-            pass
+            logging.exception("更新压力热力图失败")
 
     def get_figure(self):
         return self.fig

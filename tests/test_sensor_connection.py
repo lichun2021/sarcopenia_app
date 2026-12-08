@@ -185,6 +185,31 @@ class MatProfileAndSerialTests(unittest.TestCase):
         # 应优先探测 CH340，一次命中即可返回
         self.assertEqual(probed, ["COM3"])
 
+    def test_heatmap_visualizer_actually_renders_pressure_pixels(self):
+        import tkinter as tk
+        from visualization import HeatmapVisualizer
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        viz = HeatmapVisualizer(root, 32, 32, profile=DEFAULT_MAT_PROFILE)
+        self.assertFalse(viz.im.get_animated())
+
+        # 全零基线图 vs 施加足底压力后的画布像素应显著增加彩色像素
+        viz.canvas.draw()
+        buf_zero = np.asarray(viz.canvas.buffer_rgba()).copy()
+        mat = synthesize_foot_frame(160, 180, 150, 170, FACING_AWAY_CHAIR)
+        viz.last_render_time = 0.0
+        viz.update_data(mat, {"max_value": int(mat.max()), "sum_value": int(mat.sum()), "left_ratio": 50.0, "right_ratio": 50.0})
+        viz.canvas.draw()
+        buf_load = np.asarray(viz.canvas.buffer_rgba())
+        diff_pixels = int(np.sum(np.any(buf_load[:, :, :3] != buf_zero[:, :, :3], axis=2)))
+        self.assertGreater(diff_pixels, 2000)
+
+        # 旋转 90° 后图像依然不可设为 animated 且保持可渲染
+        viz.set_rotation(90)
+        self.assertFalse(viz.im.get_animated())
+
 
 if __name__ == "__main__":
     unittest.main()
