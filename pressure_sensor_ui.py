@@ -493,7 +493,7 @@ class PressureSensorUI:
         info = self.device_manager.get_current_device_info()
         if not info:
             return
-        rot = int(info.get("rotation_deg", 0)) % 360
+        rot = int(info.get("rotation_deg", self.profile.default_rotation_deg)) % 360
         self.profile = get_mat_profile(info.get("spec_id"))
         self.data_processor.set_profile(self.profile, rotation_deg=rot)
         if self.visualizer:
@@ -566,7 +566,7 @@ class PressureSensorUI:
         _, active, error = res
         info = self.device_manager.get_current_device_info() or {}
         mode_tag = "模拟45Hz" if info.get("is_simulated") else str(info.get("port") or "")
-        rot = int(info.get("rotation_deg", 0)) % 360
+        rot = int(info.get("rotation_deg", self.profile.default_rotation_deg)) % 360
         if error or active is None:
             self.serial_interface = None
             self.is_running = False

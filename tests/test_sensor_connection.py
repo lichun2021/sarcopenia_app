@@ -57,17 +57,20 @@ class MatProfileAndSerialTests(unittest.TestCase):
     def test_physical_pitches_and_body_frame_orientation(self):
         self.assertAlmostEqual(DEFAULT_MAT_PROFILE.physical_length_mm, 1650.0)
         self.assertAlmostEqual(DEFAULT_MAT_PROFILE.physical_width_mm, 900.0)
+        # JQGY-YL-295 硬件实测：0° 时 32行=1650mm(长边), 32列=900mm(宽边)；90° 默认横向时 32行=900mm, 32列=1650mm
         r0, c0 = DEFAULT_MAT_PROFILE.cell_pitches_mm(0)
-        self.assertAlmostEqual(r0, 900.0 / 32.0)
-        self.assertAlmostEqual(c0, 1650.0 / 32.0)
+        self.assertAlmostEqual(r0, 1650.0 / 32.0)
+        self.assertAlmostEqual(c0, 900.0 / 32.0)
         r90, c90 = DEFAULT_MAT_PROFILE.cell_pitches_mm(90)
-        self.assertAlmostEqual(r90, c0)
-        self.assertAlmostEqual(c90, r0)
+        self.assertAlmostEqual(r90, 900.0 / 32.0)
+        self.assertAlmostEqual(c90, 1650.0 / 32.0)
+        self.assertEqual(DEFAULT_MAT_PROFILE.physical_size_mm(90), (900.0, 1650.0))
+        self.assertEqual(DEFAULT_MAT_PROFILE.physical_size_mm(0), (1650.0, 900.0))
 
-        # 验证仅左脚前掌施压在两种朝向下都能准确映射到人体规范坐标系左上象限
+        # 验证仅左脚前掌施压在两种朝向下都能准确映射到人体规范坐标系左上象限（默认横向 90°）
         for facing in (FACING_AWAY_CHAIR, FACING_WALL):
             mat = synthesize_foot_frame(left_heel=0, left_fore=180, right_heel=0, right_fore=0, facing=facing)
-            body, _, _ = orient_to_body_frame(mat, facing, DEFAULT_MAT_PROFILE, 0)
+            body, _, _ = orient_to_body_frame(mat, facing, DEFAULT_MAT_PROFILE, 90)
             top_left = float(body[:16, :16].sum())
             rest = float(body.sum()) - top_left
             self.assertGreater(top_left, rest * 5.0, f"facing={facing} 未映射到人体左前掌")

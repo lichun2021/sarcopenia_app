@@ -69,7 +69,7 @@ def read_device_config(config_db=None, database: Optional[AssessmentDatabase] = 
             "ports": [cfg["port"]] if cfg.get("port") else [],
             "com_ports": profile.com_ports,
             "device_type": "single",
-            "rotation_deg": int(cfg.get("rotation_deg", 0)) % 360,
+            "rotation_deg": int(cfg.get("rotation_deg", profile.default_rotation_deg)) % 360,
             "is_simulated": bool(cfg.get("is_simulated", False)),
         }
     }
@@ -190,7 +190,7 @@ class DeviceManager:
 
     def get_rotation_deg(self) -> int:
         info = self.get_current_device_info()
-        return int(info.get("rotation_deg", 0)) % 360 if info else 0
+        return int(info.get("rotation_deg", self.profile.default_rotation_deg)) % 360 if info else self.profile.default_rotation_deg
 
     def set_rotation_deg(self, rotation_deg: int):
         info = self.get_current_device_info()
@@ -207,10 +207,10 @@ class DeviceConfigDialog:
     """单张大垫（JQGY-YL-295）设备连接与摆放方向配置对话框（医院风格）。"""
 
     ROTATION_CHOICES = [
-        (0, "0° 默认横向（顶边靠墙 / 左侧放椅子）"),
-        (90, "顺时针旋转 90°"),
-        (180, "翻转 180°"),
-        (270, "顺时针旋转 270°"),
+        (90, "90° 默认横向（1650×900 mm，长边水平靠墙）"),
+        (270, "270° 横向翻转 180°（1650×900 mm，换边出线）"),
+        (0, "0° 竖向（900×1650 mm，硬件原始行=长边）"),
+        (180, "180° 竖向翻转 180°（900×1650 mm）"),
     ]
 
     def __init__(self, parent, skip_port_detection=None, db: AssessmentDatabase = assessment_db):
@@ -301,7 +301,7 @@ class DeviceConfigDialog:
             foreground="#495057",
         ).pack(anchor="w", pady=(0, 8))
 
-        self.rotation_var = tk.IntVar(value=0)
+        self.rotation_var = tk.IntVar(value=DEFAULT_MAT_PROFILE.default_rotation_deg)
         rot_row = ttk.Frame(rot_frame)
         rot_row.pack(fill="x")
         for deg, label in self.ROTATION_CHOICES:

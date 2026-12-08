@@ -77,7 +77,7 @@ class TrialRecorder:
         self.generation = interface.connection_generation
         self.pair_drops_at_start = sum(getattr(interface, "pair_dropped", {}).copy().values())
         self.profile: MatHardwareProfile = get_mat_profile(device_info.get("spec_id"))
-        self.rotation_deg = int(device_info.get("rotation_deg", 0)) % 360
+        self.rotation_deg = int(device_info.get("rotation_deg", self.profile.default_rotation_deg)) % 360
         self.processor = DataProcessor(
             self.profile.array_rows,
             self.profile.array_cols,
@@ -623,7 +623,7 @@ class DetectionWizardDialog:
     def _get_mat_rotation(self) -> int:
         if self.main_ui:
             return self.main_ui.device_manager.get_rotation_deg()
-        return int(self.session_info.get("mat_rotation_deg", 0))
+        return int(self.session_info.get("mat_rotation_deg", DEFAULT_MAT_PROFILE.default_rotation_deg))
 
     def _ready_interface(self):
         ui = self.main_ui

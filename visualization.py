@@ -25,12 +25,12 @@ class HeatmapVisualizer:
 
     def __init__(self, parent_frame, array_rows=32, array_cols=32,
                  profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
-                 rotation_deg: int = 0):
+                 rotation_deg: int = None):
         self.parent_frame = parent_frame
         self.profile = profile
         self.array_rows = array_rows
         self.array_cols = array_cols
-        self.rotation_deg = rotation_deg % 360
+        self.rotation_deg = (profile.default_rotation_deg if rotation_deg is None else int(rotation_deg)) % 360
 
         self.enable_smoothing = False
         self.smooth_sigma = 0.5
@@ -82,20 +82,21 @@ class HeatmapVisualizer:
         return extent, height_mm, width_mm, figsize
 
     def _draw_orientation_guides(self, height_mm: float, width_mm: float):
-        """在热力图边缘标注靠墙边与靠椅端参考提示，方便现场摆放核对。"""
+        """根据真实物理长宽自动标注靠墙长边与靠椅端参考提示。"""
         rot = self.rotation_deg % 360
-        if rot in (0, 180):
-            top_txt = "▲ 靠墙/桌长边 (1650 mm)" if rot == 0 else "▼ 靠墙/桌长边 (1650 mm，已翻转180°)"
-            side_txt = "靠椅端" if rot == 0 else "远端"
+        is_landscape = width_mm >= height_mm
+        if is_landscape:
+            top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm · 旋转 {rot}°)"
+            side_txt = "靠椅端" if rot == self.profile.default_rotation_deg else "远端"
             self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm) — 左侧：{side_txt}", fontsize=10, color='#37474f')
             self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
             self.ax.text(width_mm * 0.5, 35, top_txt, ha='center', va='top',
                          fontsize=9.5, fontweight='bold', color='#1976d2',
                          bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
         else:
-            self.ax.set_xlabel(f"短边 ({width_mm:.0f} mm) — 已旋转 {rot}°", fontsize=10, color='#37474f')
+            self.ax.set_xlabel(f"传感垫短边 ({width_mm:.0f} mm · 旋转 {rot}°)", fontsize=10, color='#37474f')
             self.ax.set_ylabel(f"长边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
-            self.ax.text(width_mm * 0.5, 55, f"竖向视图（旋转 {rot}°）", ha='center', va='top',
+            self.ax.text(width_mm * 0.5, 55, f"竖向视图 ({width_mm:.0f}×{height_mm:.0f} mm · 旋转 {rot}°)", ha='center', va='top',
                          fontsize=9.5, fontweight='bold', color='#1976d2',
                          bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
 

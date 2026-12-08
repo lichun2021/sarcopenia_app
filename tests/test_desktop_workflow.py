@@ -14,6 +14,7 @@ from detection_wizard_ui import TrialRecorder
 from mat_profile import (
     DEFAULT_MAT_PROFILE,
     FACING_AWAY_CHAIR,
+    apply_mat_rotation,
     inverse_remap_jqgy_yl_295,
     synthesize_foot_frame,
 )
@@ -33,7 +34,9 @@ class FakeMatDevice:
         return True
 
     def emit_spatial(self, start_t, idx, spatial_2d, fps=45.0):
-        raw = inverse_remap_jqgy_yl_295(spatial_2d)
+        # spatial_2d 为横向(1650×900)视图，先逆旋转回硬件行=长边坐标再做逆重映射
+        hw = apply_mat_rotation(spatial_2d, (-DEFAULT_MAT_PROFILE.default_rotation_deg) % 360)
+        raw = inverse_remap_jqgy_yl_295(hw)
         self.listener({
             "captured_monotonic": start_t + idx / fps,
             "connection_generation": self.connection_generation,
@@ -70,7 +73,7 @@ class DesktopWorkflowTests(unittest.TestCase):
 
     def test_trial_recorder_saves_csv_meta_and_detects_single_leg_touchdown(self):
         csv_path = self.root / "sls_left.csv"
-        dev_info = {"spec_id": DEFAULT_MAT_PROFILE.spec_id, "rotation_deg": 0}
+        dev_info = {"spec_id": DEFAULT_MAT_PROFILE.spec_id, "rotation_deg": DEFAULT_MAT_PROFILE.default_rotation_deg}
         trial_meta = {
             "action_code": "SINGLE_LEG",
             "trial_index": 1,

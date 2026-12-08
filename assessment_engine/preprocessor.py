@@ -77,12 +77,12 @@ def frames_to_recording(
     times: Sequence[float],
     frames_mat: Sequence[np.ndarray],
     facing: str = FACING_AWAY_CHAIR,
-    mat_rotation_deg: int = 0,
+    mat_rotation_deg: Optional[int] = None,
     profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
     noise_floor: float = 2.0,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> TrialRecording:
-    """将内存中的横向标准传感垫帧序列封装为人体规范坐标系的 TrialRecording。"""
+    """将内存中的传感垫帧序列封装为人体规范坐标系的 TrialRecording。"""
     if len(times) == 0 or len(frames_mat) == 0:
         raise ValueError("压力帧序列为空")
     t_arr = np.asarray(times, dtype=np.float64)
@@ -91,15 +91,17 @@ def frames_to_recording(
     if raw_stack.ndim != 3:
         raise ValueError(f"压力帧序列维度错误：{raw_stack.shape}")
 
-    # 统一去底噪并旋转至人体规范坐标系
     if noise_floor > 0:
         raw_stack = np.where(raw_stack > noise_floor, raw_stack, 0.0)
     if profile.calibration_fn is not None:
         raw_stack = profile.calibration_fn(raw_stack)
 
-    # 批量旋转至人体规范坐标系
-    sample_body, fwd_pitch, lr_pitch = orient_to_body_frame(raw_stack[0], facing, profile, mat_rotation_deg)
-    if facing == FACING_AWAY_CHAIR:
+    rot = profile.default_rotation_deg if mat_rotation_deg is None else int(mat_rotation_deg) % 360
+    row_pitch, col_pitch = profile.cell_pitches_mm(rot)
+    is_landscape = col_pitch >= row_pitch
+    _, fwd_pitch, lr_pitch = orient_to_body_frame(raw_stack[0], facing, profile, rot)
+    need_ccw90 = (facing == FACING_AWAY_CHAIR and is_landscape) or (facing != FACING_AWAY_CHAIR and not is_landscape)
+    if need_ccw90:
         body_stack = np.rot90(raw_stack, k=1, axes=(1, 2)).copy()
     else:
         body_stack = raw_stack.copy()
@@ -148,7 +150,7 @@ def load_trial_csv(
 
     used_profile = profile or get_mat_profile(meta.get("spec_id"))
     used_facing = facing or meta.get("facing") or FACING_AWAY_CHAIR
-    used_rot = int(mat_rotation_deg if mat_rotation_deg is not None else meta.get("mat_rotation_deg", 0))
+    used_rot = int(mat_rotation_deg if mat_rotation_deg is not None else meta.get("mat_rotation_deg", used_profile.default_rotation_deg))
     rows = int(meta.get("rows", used_profile.array_rows))
     cols = int(meta.get("cols", used_profile.array_cols))
 

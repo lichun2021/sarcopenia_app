@@ -155,7 +155,7 @@ class AssessmentDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_session ON session_reports(session_id, created_time DESC)")
 
     # ==================== 单张传感垫配置 ====================
-    def save_mat_config(self, port: Optional[str], rotation_deg: int = 0,
+    def save_mat_config(self, port: Optional[str], rotation_deg: int = DEFAULT_MAT_PROFILE.default_rotation_deg,
                         spec_id: str = DEFAULT_MAT_PROFILE.spec_id,
                         is_simulated: bool = False) -> bool:
         now = datetime.now().isoformat()
@@ -283,7 +283,7 @@ class AssessmentDatabase:
         patient_id: int,
         session_name: Optional[str] = None,
         mat_spec_id: str = DEFAULT_MAT_PROFILE.spec_id,
-        mat_rotation_deg: int = 0,
+        mat_rotation_deg: int = DEFAULT_MAT_PROFILE.default_rotation_deg,
     ) -> int:
         now = datetime.now()
         now_iso = now.isoformat()

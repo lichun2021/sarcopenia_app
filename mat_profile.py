@@ -40,7 +40,8 @@ class MatHardwareProfile:
     frame_header: bytes = bytes([0xAA, 0x55, 0x03, 0x99])
     sample_dtype: str = "uint8"
     transform_mode: str = "jqgy_yl_295_3step"
-    long_edge_axis: str = "cols"  # 重映射后哪一维对应 1650mm 长边: "cols" 或 "rows"
+    long_edge_axis: str = "rows"  # 重映射后哪一维对应 1650mm 长边: JQGY-YL-295 实测 32行=1650mm, 32列=900mm
+    default_rotation_deg: int = 90  # 默认顺时针旋转 90° 以横向 1650×900mm 铺满宽屏显示
     adc_max: int = 255
     calibration_label: str = "相对负荷（ADC 0-255，未加载厂家标定曲线）"
     calibration_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None
@@ -85,7 +86,7 @@ class MatHardwareProfile:
         return rows * row_pitch, cols * col_pitch
 
 
-# 规格书确认的默认单张大垫规格
+# 规格书确认的默认单张大垫规格（实测 32 行 = 1650mm 长边，32 列 = 900mm 宽边）
 DEFAULT_MAT_PROFILE = MatHardwareProfile(
     spec_id="jqgy_yl_295",
     display_name="1024 步道传感垫 (JQGY-YL-295, 1650×900mm)",
@@ -100,7 +101,8 @@ DEFAULT_MAT_PROFILE = MatHardwareProfile(
     frame_header=bytes([0xAA, 0x55, 0x03, 0x99]),
     sample_dtype="uint8",
     transform_mode="jqgy_yl_295_3step",
-    long_edge_axis="cols",
+    long_edge_axis="rows",
+    default_rotation_deg=90,
 )
 
 # 已注册硬件规格表（后续如有新规格在此注册即可无缝切换）
@@ -189,20 +191,28 @@ def apply_mat_rotation(matrix_2d: np.ndarray, rotation_deg: int = 0) -> np.ndarr
 
 def orient_to_body_frame(matrix_2d: np.ndarray, facing: str,
                          profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
-                         mat_rotation_deg: int = 0) -> Tuple[np.ndarray, float, float]:
+                         mat_rotation_deg: Optional[int] = None) -> Tuple[np.ndarray, float, float]:
     """
-    将已按 mat_rotation_deg 对齐到横向标准视图的传感垫矩阵，转换到“人体规范坐标系”：
+    将已按 mat_rotation_deg 旋转后的传感垫矩阵转换到“人体规范坐标系”：
       - row=0（上）= 脚尖前向，row=H-1（下）= 足跟后向
       - col=0（左）= 受试者左脚，col=W-1（右）= 受试者右脚
+    自动适配当前矩阵是横向（cols=1650mm, rows=900mm）还是竖向（rows=1650mm, cols=900mm）。
     返回：(body_matrix, forward_pitch_mm, lr_pitch_mm)。
     """
-    row_pitch_mm, col_pitch_mm = profile.cell_pitches_mm(mat_rotation_deg)
+    rot = profile.default_rotation_deg if mat_rotation_deg is None else int(mat_rotation_deg) % 360
+    row_pitch_mm, col_pitch_mm = profile.cell_pitches_mm(rot)
+    is_landscape = col_pitch_mm >= row_pitch_mm
+
     if facing == FACING_WALL:
-        # 受试者面朝顶边（墙），矩阵本身已在人体规范坐标系
-        return matrix_2d, row_pitch_mm, col_pitch_mm
-    if facing == FACING_AWAY_CHAIR:
-        # 受试者面朝右侧短边（背对左侧靠椅），逆时针旋转 90° 即对齐人体规范坐标系
+        # 面对 1650mm 长边：横放时已在人体坐标系；竖放时需逆时针转 90° 使长边处于左右轴
+        if is_landscape:
+            return matrix_2d, row_pitch_mm, col_pitch_mm
         return np.rot90(matrix_2d, k=1), col_pitch_mm, row_pitch_mm
+    if facing == FACING_AWAY_CHAIR:
+        # 面对 900mm 短边（沿 1650mm 长边站立）：横放时逆时针转 90°；竖放时已在人体坐标系
+        if is_landscape:
+            return np.rot90(matrix_2d, k=1), col_pitch_mm, row_pitch_mm
+        return matrix_2d, row_pitch_mm, col_pitch_mm
     raise ValueError(f"不支持的站立朝向: {facing}")
 
 
@@ -267,27 +277,29 @@ def detect_orientation_mismatch(
     frames_2d: Sequence[np.ndarray],
     expected_facing: str,
     profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
-    mat_rotation_deg: int = 0,
+    mat_rotation_deg: Optional[int] = None,
     noise_threshold: float = 4.0,
 ) -> OrientationCheckResult:
     """
     利用双足站立时两脚质心连线的物理方向，自动检测传感垫摆放或受试者站立朝向是否旋转偏差约 90°。
-    - expected_facing == FACING_AWAY_CHAIR（面朝短边）：双脚应沿短边（row 轴）左右分开
-    - expected_facing == FACING_WALL（面朝长边墙）：双脚应沿长边（col 轴）左右分开
+    - expected_facing == FACING_AWAY_CHAIR（面朝短边）：双脚应沿短边（900mm 轴）左右分开
+    - expected_facing == FACING_WALL（面朝长边墙）：双脚应沿长边（1650mm 轴）左右分开
     """
-    expected_axis = "cols" if expected_facing == FACING_WALL else "rows"
+    rot = profile.default_rotation_deg if mat_rotation_deg is None else int(mat_rotation_deg) % 360
+    row_pitch_mm, col_pitch_mm = profile.cell_pitches_mm(rot)
+    long_axis = "cols" if col_pitch_mm >= row_pitch_mm else "rows"
+    short_axis = "rows" if long_axis == "cols" else "cols"
+    expected_axis = long_axis if expected_facing == FACING_WALL else short_axis
     if not frames_2d:
         return OrientationCheckResult(False, False, 0.0, 0.0, "unknown", expected_axis, 0, "暂无有效帧")
 
     stack = np.asarray(frames_2d, dtype=np.float64)
-    # 仅取有明显站立负荷的帧
     loads = stack.sum(axis=(1, 2))
     active = stack[loads > noise_threshold * 10]
     if active.shape[0] < 3:
         return OrientationCheckResult(False, False, 0.0, 0.0, "unknown", expected_axis, 0, "有效压力帧不足")
 
     mean_mat = active.mean(axis=0)
-    row_pitch_mm, col_pitch_mm = profile.cell_pitches_mm(mat_rotation_deg)
     split = _split_two_feet_centroids(mean_mat, row_pitch_mm, col_pitch_mm, noise_threshold=noise_threshold)
     if split is None:
         return OrientationCheckResult(False, False, 0.0, 0.0, "unknown", expected_axis, 0, "未识别到清晰双足印")
@@ -501,7 +513,9 @@ class SimulatedMatInterface:
             with self._mode_lock:
                 mode, side, facing, start_t = self._sim_mode, self._sim_side, self._sim_facing, self._sim_start
             spatial = self._generate_spatial_frame(now - start_t, mode, side, facing, rng)
-            raw_payload = inverse_remap_jqgy_yl_295(spatial)
+            # spatial 为横向(cols=1650, rows=900)标准视图；逆旋转回硬件原始轴向(rows=1650, cols=900)后再做逆重映射
+            hw_spatial = apply_mat_rotation(spatial, (-self.profile.default_rotation_deg) % 360)
+            raw_payload = inverse_remap_jqgy_yl_295(hw_spatial)
             self.frame_count += 1
             frame = {
                 "data": raw_payload,

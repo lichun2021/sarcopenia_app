@@ -29,6 +29,7 @@ from assessment_protocol import (
 )
 from assessment_engine.analyzers import analyze_trial_recording
 from assessment_engine.preprocessor import load_trial_csv
+from mat_profile import DEFAULT_MAT_PROFILE
 
 
 def _piecewise(x: float, points: List[Tuple[float, float]]) -> float:
@@ -455,7 +456,7 @@ def evaluate_session_trials(
     从数据库中的试次列表加载 CSV（或复用已计算的 trial_metrics），完成整次会话的 7 维度 100 分评估。
     """
     session_info = session_info or {}
-    mat_rot = int(session_info.get("mat_rotation_deg", 0))
+    mat_rot = int(session_info.get("mat_rotation_deg", DEFAULT_MAT_PROFILE.default_rotation_deg))
     baseline_assisted = bool(session_info.get("baseline_assisted", False))
 
     # 1. 先解析准备 0（静立称重）建立体重基准 F_base 与双足分界列

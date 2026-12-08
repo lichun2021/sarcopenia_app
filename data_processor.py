@@ -21,12 +21,12 @@ class DataProcessor:
 
     def __init__(self, array_rows=32, array_cols=32,
                  profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
-                 rotation_deg: int = 0):
+                 rotation_deg: int = None):
         self.profile = profile
         self.array_rows = array_rows or profile.array_rows
         self.array_cols = array_cols or profile.array_cols
         self.total_points = self.array_rows * self.array_cols
-        self.rotation_deg = rotation_deg % 360
+        self.rotation_deg = (profile.default_rotation_deg if rotation_deg is None else int(rotation_deg)) % 360
 
     def set_array_size(self, rows, cols):
         """设置阵列大小。"""
