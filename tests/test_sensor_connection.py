@@ -23,7 +23,7 @@ from mat_profile import (
     remap_jqgy_yl_295,
     synthesize_foot_frame,
 )
-from serial_interface import SerialInterface
+from serial_interface import SerialInterface, auto_discover_mat_port, probe_mat_port
 
 
 def js_spec_reference_remap(arr_1024):
@@ -166,6 +166,24 @@ class MatProfileAndSerialTests(unittest.TestCase):
         self.assertEqual(worker.result, (ticket, current, None))
         skipped.connect.assert_not_called()
         stale.disconnect.assert_called_once()
+
+    def test_auto_discover_prioritizes_usb_serial_and_validates_frame_header(self):
+        ports = [
+            {"device": "COM1", "description": "Standard Serial over Bluetooth", "hwid": "BTHENUM"},
+            {"device": "COM3", "description": "USB-SERIAL CH340 (COM3)", "hwid": "USB VID:PID=1A86:7523"},
+        ]
+        probed = []
+
+        def fake_probe(dev, profile=DEFAULT_MAT_PROFILE, timeout=0.45):
+            probed.append(dev)
+            return dev == "COM3"
+
+        with patch("serial_interface.find_available_ports", return_value=ports), \
+             patch("serial_interface.probe_mat_port", side_effect=fake_probe):
+            found = auto_discover_mat_port(profile=DEFAULT_MAT_PROFILE)
+        self.assertEqual(found, "COM3")
+        # 应优先探测 CH340，一次命中即可返回
+        self.assertEqual(probed, ["COM3"])
 
 
 if __name__ == "__main__":

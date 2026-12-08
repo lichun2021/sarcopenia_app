@@ -33,6 +33,7 @@ from device_config import (
 )
 from mat_profile import DEFAULT_MAT_PROFILE, get_mat_profile
 from patient_manager_ui import PatientManagerDialog, open_local_file
+from serial_interface import auto_discover_mat_port
 from visualization import HeatmapVisualizer
 from window_manager import WindowLevel, WindowManager, setup_fullscreen
 
@@ -219,6 +220,10 @@ class PressureSensorUI:
         self.last_frame_count = 0
         self.last_time = time.time()
         self._ui_loop_after_id = None
+        self._hotplug_after_id = None
+        self._auto_discovering = False
+        self._in_device_config_dialog = False
+        self._last_failed_ports: Dict[str, float] = {}
 
         self.setup_ui()
         self.root.after(80, self._stage1_show_window)
@@ -404,12 +409,84 @@ class PressureSensorUI:
         self.root.after(200, self._load_initial_device_config)
 
     def _load_initial_device_config(self):
-        configs = read_device_config()
+        configs = read_device_config(database=self.db)
         if configs:
             self._apply_device_config(configs)
         else:
-            self.status_bar.config(text="⚠️ 请点击“设备配置”连接 JQGY-YL-295 传感垫（支持内置模拟模式）")
-            self.add_log("尚未配置传感垫，请点击顶部【设备配置】选择 COM 端口或开启内置模拟传感垫。")
+            self.status_bar.config(text="🔍 正在自动识别 JQGY-YL-295 传感垫...")
+            self.add_log("首次启动，正在自动扫描 COM 端口识别 JQGY-YL-295 传感垫...")
+            self._trigger_auto_discover(reason="启动自动识别")
+        self._schedule_hotplug_watch()
+
+    def _schedule_hotplug_watch(self):
+        if self._hotplug_after_id is not None:
+            try:
+                self.root.after_cancel(self._hotplug_after_id)
+            except Exception:
+                pass
+        if self.root.winfo_exists():
+            self._hotplug_after_id = self.root.after(2500, self._hotplug_check)
+
+    def _hotplug_check(self):
+        self._hotplug_after_id = None
+        if not self.root.winfo_exists():
+            return
+        try:
+            info = self.device_manager.get_current_device_info()
+            is_sim = bool(info and info.get("is_simulated"))
+            # 检测真机运行中意外拔出
+            if self.is_running and self.serial_interface and not self.serial_interface.is_connected():
+                self.is_running = False
+                self.device_connection_state = "disconnected"
+                self.mat_status_label.config(text="JQGY-YL-295 (已断开)", fg="#dc3545")
+                self.status_bar.config(text="⚠️ 传感垫已断开，正在等待重新插拔...")
+                self.add_log("检测到传感垫连接已断开，重新插入后将自动重连。")
+
+            # 未连接且未选模拟模式时，后台自动扫描插上的真机
+            if (
+                not self.is_running
+                and not is_sim
+                and not self._auto_discovering
+                and not self._in_device_config_dialog
+                and self.device_connection_state != "connecting"
+            ):
+                self._trigger_auto_discover(reason="热插拔自动识别")
+        finally:
+            self._schedule_hotplug_watch()
+
+    def _trigger_auto_discover(self, reason: str = "自动识别"):
+        if self._auto_discovering:
+            return
+        self._auto_discovering = True
+        saved_rot = self.device_manager.get_rotation_deg()
+
+        def _scan():
+            found = None
+            try:
+                now = time.monotonic()
+                # 冷却 8 秒内刚连接失败的端口，避免死循环频繁开闭无效口
+                skip = [p for p, ts in list(self._last_failed_ports.items()) if now - ts < 8.0]
+                found = auto_discover_mat_port(profile=self.profile, skip_ports=skip)
+            finally:
+                def _apply():
+                    self._auto_discovering = False
+                    if not self.root.winfo_exists() or self.is_running or self._in_device_config_dialog:
+                        return
+                    if found:
+                        self.db.save_mat_config(
+                            port=found, rotation_deg=saved_rot,
+                            spec_id=self.profile.spec_id, is_simulated=False,
+                        )
+                        self.add_log(f"{reason}成功：发现 JQGY-YL-295 传感垫 ({found})，正在自动连接...")
+                        self._apply_device_config(read_device_config(database=self.db))
+                    elif not self.device_manager.get_current_device_info():
+                        self.status_bar.config(text="⚠️ 未检测到传感垫（插上 USB 将自动连接，或点击【设备配置】启用模拟模式）")
+                try:
+                    self.root.after(0, _apply)
+                except Exception:
+                    self._auto_discovering = False
+
+        threading.Thread(target=_scan, name="mat-auto-discover", daemon=True).start()
 
     def _apply_device_config(self, configs: Dict[str, Any]):
         self.device_manager.setup_devices(configs)
@@ -455,9 +532,14 @@ class PressureSensorUI:
             p = self.serial_interface.get_current_port()
             if p:
                 used.append(p)
-        dlg = DeviceConfigDialog(self.root, skip_port_detection=used, db=self.db)
-        cfg = dlg.show_dialog()
+        self._in_device_config_dialog = True
+        try:
+            dlg = DeviceConfigDialog(self.root, skip_port_detection=used, db=self.db)
+            cfg = dlg.show_dialog()
+        finally:
+            self._in_device_config_dialog = False
         if cfg:
+            self._last_failed_ports.clear()
             self._apply_device_config(cfg)
 
     def auto_connect_device(self, force: bool = False):
@@ -490,9 +572,14 @@ class PressureSensorUI:
             self.is_running = False
             self.device_connection_state = "failed"
             self.device_connection_error = error or "连接失败"
+            if info.get("port") and not info.get("is_simulated"):
+                self._last_failed_ports[info["port"]] = time.monotonic()
             self.mat_status_label.config(text=f"JQGY-YL-295 (未连接)", fg="#dc3545")
-            self.status_bar.config(text=f"❌ 传感垫连接失败：{self.device_connection_error}")
+            self.status_bar.config(text=f"❌ 传感垫连接失败：{self.device_connection_error}（将自动搜索可用端口）")
             self.add_log(f"传感垫连接失败：{self.device_connection_error}")
+            # 若原配置 COM 口失效（如换了 USB 口导致 COM 号变化），立刻自动搜索其他端口
+            if not info.get("is_simulated"):
+                self._trigger_auto_discover(reason="端口失效自动重寻")
             return
 
         self.serial_interface = active
@@ -827,11 +914,12 @@ class PressureSensorUI:
             pass
 
     def on_closing(self):
-        if self._ui_loop_after_id is not None:
-            try:
-                self.root.after_cancel(self._ui_loop_after_id)
-            except Exception:
-                pass
+        for aid in (self._ui_loop_after_id, self._hotplug_after_id):
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
         if self._analysis_cancel is not None:
             self._analysis_cancel.set()
         if self._connection_worker is not None:

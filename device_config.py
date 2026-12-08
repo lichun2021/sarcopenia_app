@@ -22,11 +22,11 @@ from typing import Any, Dict, List, Optional
 
 from assessment_database import AssessmentDatabase, assessment_db
 from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile, SimulatedMatInterface, get_mat_profile
-from serial_interface import SerialInterface
+from serial_interface import SerialInterface, probe_mat_port
 from window_manager import WindowLevel, WindowManager
 
 
-def read_device_config(config_db=None) -> Dict[str, Any]:
+def read_device_config(config_db=None, database: Optional[AssessmentDatabase] = None) -> Dict[str, Any]:
     """兼容接口：优先从 lower_limb_assessment.db 读取单张大垫配置；如传入旧 sqlite 路径则兼容读取。"""
     if config_db is not None and str(config_db).endswith("device_config.db"):
         path = Path(config_db)
@@ -54,7 +54,8 @@ def read_device_config(config_db=None) -> Dict[str, Any]:
                 )
             return out
 
-    cfg = assessment_db.get_mat_config()
+    db_inst = database or assessment_db
+    cfg = db_inst.get_mat_config()
     if not cfg:
         return {}
     profile = get_mat_profile(cfg.get("spec_id"))
@@ -344,8 +345,8 @@ class DeviceConfigDialog:
                     if dev in self.skip_port_detection:
                         self.update_queue.put(("status", (dev, "已连接")))
                         continue
-                    ok = self.serial_interface.test_port(dev)
-                    self.update_queue.put(("status", (dev, "检测到传感数据" if ok else "无数据")))
+                    ok = probe_mat_port(dev, profile=DEFAULT_MAT_PROFILE)
+                    self.update_queue.put(("status", (dev, "检测到 JQGY-YL-295 数据" if ok else "无有效帧")))
             except Exception as exc:
                 self.update_queue.put(("error", str(exc)))
 
@@ -368,8 +369,8 @@ class DeviceConfigDialog:
                     dev, st = data
                     self.port_status[dev] = st
                     self._refresh_port_combo()
-                    if st in ("检测到传感数据", "已连接") and not self.port_var.get():
-                        self.port_var.set(dev)
+                    if st in ("检测到 JQGY-YL-295 数据", "已连接") and not self.port_var.get():
+                        self.port_var.set(f"{dev} ({st})")
                 elif kind == "error":
                     self.scan_status_label.config(text=f"❌ 串口扫描失败: {data}", foreground="#dc3545")
         except queue.Empty:
@@ -392,7 +393,7 @@ class DeviceConfigDialog:
             self.port_var.set(matched_display)
         elif items and not current_dev:
             # 优先选中检测到数据流的端口
-            preferred = next((it for it in items if "检测到传感数据" in it or "已连接" in it), items[0])
+            preferred = next((it for it in items if "检测到 JQGY-YL-295 数据" in it or "已连接" in it), items[0])
             self.port_var.set(preferred)
 
     def _on_save(self):

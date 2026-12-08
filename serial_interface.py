@@ -17,6 +17,63 @@ from data_processor import DataProcessor
 from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile
 
 
+def probe_mat_port(port_name: str, profile: MatHardwareProfile = DEFAULT_MAT_PROFILE, timeout: float = 0.45) -> bool:
+    """
+    精准探测指定 COM 端口是否正在发送目标传感垫（JQGY-YL-295）有效协议帧（校验帧头 AA 55 03 99）。
+    """
+    ser = None
+    try:
+        ser = serial.Serial(port_name, profile.baudrate, timeout=0.15)
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        target_bytes = max(2056, profile.frame_total_bytes * 2)
+        while time.monotonic() < deadline and len(buf) < target_bytes:
+            chunk = ser.read(min(1028, ser.in_waiting) or 256)
+            if chunk:
+                buf.extend(chunk)
+                if profile.frame_header in buf:
+                    return True
+            else:
+                time.sleep(0.02)
+        return profile.frame_header in buf
+    except Exception:
+        return False
+    finally:
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+
+def auto_discover_mat_port(
+    profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
+    skip_ports=(),
+) -> str | None:
+    """扫描系统串口，优先检测 CH340/USB 串口，返回首个匹配 JQGY-YL-295 帧头的 COM 口名称。"""
+    ports = find_available_ports()
+    if not ports:
+        return None
+    skip_set = set(skip_ports or ())
+
+    def _priority(p):
+        desc = f"{p.get('description', '')} {p.get('hwid', '')}".upper()
+        # 优先探测 CH340 / CP210 / FTDI / USB-SERIAL 串口
+        if any(k in desc for k in ("CH340", "1A86:7523", "USB-SERIAL", "CP210", "FTDI")):
+            return 0
+        if "BLUETOOTH" in desc or "BTHENUM" in desc:
+            return 2
+        return 1
+
+    for p in sorted(ports, key=_priority):
+        dev = p["device"]
+        if dev in skip_set:
+            continue
+        if probe_mat_port(dev, profile=profile):
+            return dev
+    return None
+
+
 class SerialInterface:
     FRAME_HEADER = bytes(FRAME_HEADER)
     PAIR_TOLERANCE = 0.010
