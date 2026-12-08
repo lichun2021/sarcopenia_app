@@ -3,3 +3,6 @@
 /__pycache__
 *.pyc
 /build
+lower_limb_assessment.db
+*.db-wal
+*.db-shm
