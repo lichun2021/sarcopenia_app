@@ -229,20 +229,25 @@ class DeviceConfigDialog:
             self.parent, WindowLevel.DIALOG, "传感垫连接与方向配置 (JQGY-YL-295)", (660, 520)
         )
         self.dialog.withdraw()
-        self.dialog.grab_set()
         self.dialog.transient(self.parent)
         try:
             self.dialog.iconbitmap("icon.ico")
         except Exception:
             pass
 
-        self._build_ui()
-        self._load_saved_to_ui()
-        self._start_scan()
-        self._poll_queue()
+        try:
+            self._build_ui()
+            self._load_saved_to_ui()
+            self._start_scan()
+            self._poll_queue()
+        except Exception:
+            self._on_close()
+            raise
 
         self.dialog.protocol("WM_DELETE_WINDOW", self._on_close)
         self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.grab_set()
         self.dialog.wait_window()
         return self.result
 

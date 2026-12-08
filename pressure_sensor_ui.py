@@ -53,15 +53,23 @@ class ReportBaselineDialog:
             parent, WindowLevel.DIALOG, f"生成 PDF 评估报告 - {patient['name']}", (640, 420)
         )
         self.dialog.withdraw()
-        self.dialog.grab_set()
         self.dialog.transient(parent)
         try:
             self.dialog.iconbitmap("icon.ico")
         except Exception:
             pass
 
-        self._build_ui()
+        try:
+            self._build_ui()
+        except Exception:
+            try:
+                self.dialog.destroy()
+            except Exception:
+                pass
+            raise
         self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.grab_set()
         self.dialog.wait_window()
 
     def _build_ui(self):
@@ -635,8 +643,10 @@ class PressureSensorUI:
         if not self.root.winfo_exists():
             return
         if self.is_running and self.serial_interface and self.serial_interface.is_connected():
-            frames = self.serial_interface.get_multiple_data(max_count=12)
-            if frames:
+            frames = self.serial_interface.get_multiple_data(max_count=16)
+            # 弹窗（患者管理/新建患者/设备配置/检测向导等）打开期间暂停主图重绘，避免占用 Tk 单线程导致弹窗卡顿
+            modal_active = self.root.grab_current() is not None
+            if frames and not modal_active:
                 latest = frames[-1]
                 processed = self.data_processor.process_frame_data(latest, enable_jq_transform=True)
                 if "error" not in processed:
@@ -659,7 +669,7 @@ class PressureSensorUI:
                 self.frame_count_label.config(text=f"📦 接收帧数: {cnt}")
                 self.data_rate_label.config(text=f"📈 数据速率: {self.data_rate:.1f} 帧/秒")
 
-        self._ui_loop_after_id = self.root.after(35, self._preview_tick)
+        self._ui_loop_after_id = self.root.after(55, self._preview_tick)
 
     # ==================== 患者与 V2.0 检测流程 ====================
     def show_patient_manager(self):
@@ -728,6 +738,10 @@ class PressureSensorUI:
         self.start_detection_btn.config(state="disabled")
         try:
             wizard = DetectionWizardDialog(self, self.current_patient, session, database=self.db)
+        except Exception as exc:
+            self.add_log(f"打开检测向导异常：{exc}")
+            messagebox.showerror("无法打开检测向导", f"初始化检测向导失败：\n{exc}")
+            return
         finally:
             self.detection_in_progress = False
             self._active_detection_wizard = None

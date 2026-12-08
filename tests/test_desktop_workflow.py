@@ -140,6 +140,25 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertTrue(rec.error)
         self.assertFalse(csv_path.exists())
 
+    def test_detection_wizard_dialog_opens_cleanly_without_tkinter_error(self):
+        import tkinter as tk
+        from unittest.mock import patch
+        from detection_wizard_ui import DetectionWizardDialog
+
+        pid = self.db.add_patient("测试患者", "男", 68)
+        sid = self.db.create_assessment_session(pid, "首次测试")
+        pat = self.db.get_patient_by_id(pid)
+        ses = self.db.get_session_by_id(sid)
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        root.after(150, lambda: [w.destroy() for w in root.winfo_children() if isinstance(w, tk.Toplevel)])
+        # 验证向导窗口能完整构建全部控件、展示并正常退出（防止非法字号或隐藏窗口提前 grab_set 导致卡死）
+        with patch("detection_wizard_ui.messagebox.showwarning"):
+            wiz = DetectionWizardDialog(root, pat, ses, database=self.db)
+        self.assertEqual(wiz.total_trials, 11)
+
 
 if __name__ == "__main__":
     unittest.main()

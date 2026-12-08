@@ -49,17 +49,25 @@ class PatientManagerDialog:
 
         self.dialog = WindowManager.create_managed_window(parent, WindowLevel.MANAGEMENT, title)
         self.dialog.withdraw()
-        self.dialog.grab_set()
         self.dialog.transient(parent)
         try:
             self.dialog.iconbitmap("icon.ico")
         except Exception:
             pass
 
-        self.create_ui()
-        self.refresh_patient_list()
+        try:
+            self.create_ui()
+            self.refresh_patient_list()
+        except Exception:
+            try:
+                self.dialog.destroy()
+            except Exception:
+                pass
+            raise
 
         self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.grab_set()
         self.dialog.wait_window()
 
     def create_ui(self):
@@ -319,17 +327,37 @@ class PatientManagerDialog:
         except Exception as exc:
             messagebox.showerror("打开报告失败", str(exc), parent=self.dialog)
 
+    def _restore_modal_focus(self):
+        """子对话框关闭后恢复当前窗口焦点与模态句柄，避免 Windows 下点击失灵。"""
+        try:
+            if self.dialog and self.dialog.winfo_exists():
+                self.dialog.lift()
+                self.dialog.focus_force()
+                self.dialog.grab_set()
+        except Exception:
+            pass
+
     def new_patient(self):
         dlg = PatientEditDialog(self.dialog, title="新建患者档案")
+        self._restore_modal_focus()
         if dlg.result:
             pid = self.db.add_patient(**dlg.result)
             if pid > 0:
                 self.refresh_patient_list()
+                # 自动选中刚新建的患者，方便用户直接点“确认选择”开始检测
+                for iid in self.patient_tree.get_children():
+                    if str(self.patient_tree.item(iid)["tags"][0]) == str(pid):
+                        self.patient_tree.selection_set(iid)
+                        self.patient_tree.focus(iid)
+                        self.patient_tree.see(iid)
+                        self.on_patient_select()
+                        break
 
     def edit_patient(self):
         if not self.selected_patient:
             return
         dlg = PatientEditDialog(self.dialog, title="编辑患者档案", patient_data=self.selected_patient)
+        self._restore_modal_focus()
         if dlg.result:
             self.db.update_patient(self.selected_patient["id"], **dlg.result)
             self.refresh_patient_list()
@@ -372,18 +400,26 @@ class PatientEditDialog:
 
         self.dialog = WindowManager.create_managed_window(parent, WindowLevel.DIALOG, title, (460, 430))
         self.dialog.withdraw()
-        self.dialog.grab_set()
         self.dialog.transient(parent)
         try:
             self.dialog.iconbitmap("icon.ico")
         except Exception:
             pass
 
-        self._build_ui()
-        if patient_data:
-            self._fill_data(patient_data)
+        try:
+            self._build_ui()
+            if patient_data:
+                self._fill_data(patient_data)
+        except Exception:
+            try:
+                self.dialog.destroy()
+            except Exception:
+                pass
+            raise
 
         self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.grab_set()
         self.dialog.wait_window()
 
     def _build_ui(self):

@@ -313,9 +313,7 @@ class DetectionWizardDialog:
         self.dialog = tk.Toplevel(self.parent)
         self.dialog.title(f"🔬 智能肌少症检测向导 (V2.0) - {patient_info['name']}")
         self.dialog.withdraw()
-        self.dialog.geometry("880x780")
-        self.dialog.resizable(False, False)
-        self.dialog.grab_set()
+        self.dialog.resizable(True, True)
         self.dialog.transient(self.parent)
         self.dialog.configure(bg="#ffffff")
         try:
@@ -323,24 +321,37 @@ class DetectionWizardDialog:
         except Exception:
             pass
 
-        self.create_ui()
-        self.update_trial_view()
+        try:
+            self.create_ui()
+            self.update_trial_view()
+        except Exception:
+            try:
+                self.dialog.destroy()
+            except Exception:
+                pass
+            raise
 
         self.dialog.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.dialog.bind("<Destroy>", self._on_destroy, add="+")
 
         self.center_window()
         self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.focus_force()
+        self.dialog.grab_set()
         self.check_initial_device_status()
-        self.dialog.wait_window()
+        if self.dialog.winfo_exists():
+            self.dialog.wait_window()
 
     def center_window(self):
         self.dialog.update_idletasks()
         sw = self.dialog.winfo_screenwidth()
         sh = self.dialog.winfo_screenheight()
-        x = max(0, (sw - 880) // 2)
-        y = max(0, (sh - 780) // 2)
-        self.dialog.geometry(f"880x780+{x}+{y}")
+        w = min(880, max(720, sw - 60))
+        h = min(780, max(620, sh - 80))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        self.dialog.geometry(f"{w}x{h}+{x}+{y}")
 
     def create_ui(self):
         main_frame = ttk.Frame(self.dialog, padding="18", style="Hospital.TFrame")
@@ -420,7 +431,7 @@ class DetectionWizardDialog:
         desc_frame = ttk.LabelFrame(content, text="操作说明与安全要点", padding="10", style="Hospital.TLabelframe")
         desc_frame.pack(fill="x", pady=(0, 8))
         self.description_text = tk.Text(
-            desc_frame, height=4, font=("Microsoft YaHei UI", 9.5),
+            desc_frame, height=4, font=("Microsoft YaHei UI", 10),
             wrap=tk.WORD, relief="flat", bg="#f8f9fa", fg="#2c3e50", state="disabled",
         )
         self.description_text.pack(fill="x")

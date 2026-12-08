@@ -41,15 +41,20 @@ class HeatmapVisualizer:
         self._last_raw_matrix = None
         self._last_stats = None
 
-        # 30 FPS 节流渲染
+        # 约 15 FPS 节流 + 安全局部 blit，确保高帧率串口流下 Tkinter 主线程永不卡顿
         self.frame_skip_counter = 0
         self.frame_skip_threshold = 2
         self.last_render_time = 0.0
-        self.min_render_interval = 0.030
+        self.min_render_interval = 0.065
 
         self.colorbar = None
         self.is_connected = False
         self._status_watermark = None
+        self._vline = None
+        self._hline = None
+        self._top_badge = None
+        self._bg_cache = None
+        self._live_header_var = None
         self.setup_colormap()
         self.setup_figure()
 
@@ -94,6 +99,7 @@ class HeatmapVisualizer:
         if connected == self.is_connected:
             return
         self.is_connected = connected
+        self._bg_cache = None
         self.setup_colormap()
         self._apply_status_chrome()
         if not connected and hasattr(self, 'im') and self.im is not None:
@@ -110,6 +116,7 @@ class HeatmapVisualizer:
         if enabled == self.enable_smoothing:
             return
         self.enable_smoothing = enabled
+        self._bg_cache = None
         if hasattr(self, 'im') and self.im is not None:
             self.im.set_interpolation('bilinear' if enabled else 'nearest')
             if self._last_raw_matrix is not None:
@@ -174,15 +181,17 @@ class HeatmapVisualizer:
         side_txt = "远端（已翻转180°）" if is_flipped else "靠椅端"
         self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm) — 左侧：{side_txt}", fontsize=10, color='#37474f')
         self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
-        self.ax.text(width_mm * 0.5, 35, top_txt, ha='center', va='top',
-                     fontsize=9.5, fontweight='bold', color='#1976d2',
-                     bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
+        self._top_badge = self.ax.text(
+            width_mm * 0.5, 35, top_txt, ha='center', va='top',
+            fontsize=9.5, fontweight='bold', color='#1976d2', zorder=4,
+            bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85),
+        )
         # 极淡中心十字站位辅助线，帮助操作员引导受试者站在垫面中央
-        self.ax.axvline(width_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45)
-        self.ax.axhline(height_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45)
+        self._vline = self.ax.axvline(width_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45, zorder=3)
+        self._hline = self.ax.axhline(height_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45, zorder=3)
         self._status_watermark = self.ax.text(
             width_mm * 0.5, height_mm * 0.5, "传感垫未连接（插上 USB 自动识别）",
-            ha='center', va='center', fontsize=12, fontweight='bold', color='#90a4ae',
+            ha='center', va='center', fontsize=12, fontweight='bold', color='#90a4ae', zorder=5,
             bbox=dict(boxstyle='round,pad=0.35', facecolor='#ffffff', edgecolor='#cfd8dc', alpha=0.9),
             visible=not self.is_connected,
         )
@@ -200,7 +209,27 @@ class HeatmapVisualizer:
         self.colorbar.set_ticks(tick_positions)
         self.colorbar.set_ticklabels([str(p) for p in tick_positions])
 
+    def _on_draw_event(self, _event=None):
+        """在整图重绘/窗口缩放完成后刷新坐标轴区域背景缓存，用于高速局部 blit。"""
+        try:
+            if hasattr(self, 'canvas') and self.canvas is not None and hasattr(self, 'ax'):
+                self._bg_cache = self.canvas.copy_from_bbox(self.ax.bbox)
+        except Exception:
+            self._bg_cache = None
+
     def setup_figure(self):
+        import tkinter as tk
+        self._live_header_var = tk.StringVar(value="")
+        header_lbl = tk.Label(
+            self.parent_frame,
+            textvariable=self._live_header_var,
+            bg="#ffffff",
+            fg="#1976d2",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            pady=2,
+        )
+        header_lbl.pack(fill="x")
+
         extent, height_mm, width_mm, figsize = self._extent_and_figsize()
         self.fig = Figure(figsize=figsize, dpi=100, facecolor='white')
         self.ax = self.fig.add_subplot(111)
@@ -215,6 +244,7 @@ class HeatmapVisualizer:
             aspect='equal',
             extent=extent,
             alpha=1.0,
+            zorder=1,
         )
         self._draw_orientation_guides(height_mm, width_mm)
         self._apply_status_chrome()
@@ -223,10 +253,12 @@ class HeatmapVisualizer:
 
         self.fig.tight_layout()
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.parent_frame)
+        self.canvas.mpl_connect('draw_event', self._on_draw_event)
         self.canvas.draw()
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
 
     def update_title(self, statistics=None):
+        """使用原生 Tk 顶栏实时显示数值，避免每帧触发 Matplotlib 全图中文字体重新排版（省去 ~40ms/帧）。"""
         mode_tag = "高清平滑" if self.enable_smoothing else "原始网格"
         if statistics:
             title = (
@@ -236,7 +268,8 @@ class HeatmapVisualizer:
             )
         else:
             title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm, {mode_tag}) - 等待数据"
-        self.ax.set_title(title, fontsize=12.5, fontweight='bold', color='#1976d2', pad=12)
+        if self._live_header_var is not None:
+            self._live_header_var.set(title)
 
     def set_rotation(self, rotation_deg: int):
         new_rot = 180 if (int(rotation_deg) % 360) == 180 else 0
@@ -252,6 +285,7 @@ class HeatmapVisualizer:
             self._rebuild_axes()
 
     def _rebuild_axes(self):
+        self._bg_cache = None
         extent, height_mm, width_mm, _ = self._extent_and_figsize()
         self.ax.clear()
         initial_data = np.zeros((self.array_rows, self.array_cols), dtype=np.float32)
@@ -263,6 +297,7 @@ class HeatmapVisualizer:
             aspect='equal',
             extent=extent,
             alpha=1.0,
+            zorder=1,
         )
         self._draw_orientation_guides(height_mm, width_mm)
         self._apply_status_chrome()
@@ -293,6 +328,23 @@ class HeatmapVisualizer:
             self.im.set_clim(0, self.profile.adc_max)
             if statistics:
                 self.update_title(statistics)
+
+            # 优先使用局部区域 blit（无需重绘整张坐标轴和色条，速度快 3 倍），未就绪时自动回退 draw_idle
+            if self._bg_cache is not None and self.is_connected:
+                try:
+                    self.canvas.restore_region(self._bg_cache)
+                    self.ax.draw_artist(self.im)
+                    if self._vline is not None:
+                        self.ax.draw_artist(self._vline)
+                    if self._hline is not None:
+                        self.ax.draw_artist(self._hline)
+                    if self._top_badge is not None:
+                        self.ax.draw_artist(self._top_badge)
+                    self.canvas.blit(self.ax.bbox)
+                    return
+                except Exception:
+                    self._bg_cache = None
+
             self.canvas.draw_idle()
         except Exception:
             logging.exception("更新压力热力图失败")

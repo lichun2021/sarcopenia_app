@@ -122,9 +122,8 @@ class WindowManager:
         window.state("zoomed")
         print(f"[DEBUG] 使用 window.state('zoomed') 最大化")
         
-        # 强制更新窗口
+        # 仅刷新布局任务，避免在存在持续定时器/实时绘图的场景下 window.update() 饥饿阻塞
         window.update_idletasks()
-        window.update()
         
         # 验证最大化是否成功
         actual_width = window.winfo_width()
