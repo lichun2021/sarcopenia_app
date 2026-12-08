@@ -5,7 +5,14 @@ a = Analysis(
     ['pressure_sensor_ui.py'],
     pathex=[],
     binaries=[],
-    datas=[('sarcneuro-edge', 'sarcneuro-edge'), ('config.ini', '.')],
+    datas=[
+        ('config.ini', '.'),
+        ('icon.ico', '.'),
+        ('sarcneuro-edge/standalone_upload.py', 'sarcneuro-edge'),
+        ('sarcneuro-edge/enhanced_report_template.py', 'sarcneuro-edge'),
+        ('sarcneuro-edge/core/__init__.py', 'sarcneuro-edge/core'),
+        ('sarcneuro-edge/core/analyzer.py', 'sarcneuro-edge/core'),
+    ],
     hiddenimports=[
         # Tkinter and GUI
         'tkinter', 'tkinter.ttk', 'tkinter.scrolledtext', 'tkinter.messagebox', 'tkinter.filedialog',
@@ -24,18 +31,18 @@ a = Analysis(
         'matplotlib.figure', 'matplotlib.colors', 'matplotlib.font_manager',
         'uvicorn', 'uvicorn.main', 'uvicorn.config', 'uvicorn.server',
         'fastapi', 'fastapi.middleware.cors', 'fastapi.responses', 'fastapi.staticfiles',
-        'pydantic', 'asyncio', 'jinja2',
+        'pydantic', 'asyncio', 'jinja2', 'python_multipart', 'multipart',
         
         # Project modules
         'serial_interface', 'data_processor', 'visualization', 'device_config', 'window_manager',
         'patient_manager_ui', 'sarcopenia_database', 'detection_wizard_ui',
-        'sarcneuro_service', 'logger_utils', 'date', 'port_manager', 'server_status',
+        'sarcneuro_service', 'logger_utils', 'date', 'analysis_job',
         'data_converter', 'patient_info_dialog', 'detection_step_ui',
         'multi_port_interface', 'integration_ui', 'run_detection_system'
     ],
     hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
+    hooksconfig={'matplotlib': {'backends': ['TkAgg']}},
+    runtime_hooks=['pyinstaller_portable.py'],
     excludes=['jupyter', 'notebook', 'IPython'],
     noarchive=False,
     optimize=0,
@@ -49,6 +56,7 @@ exe = EXE(
     a.datas,
     [],
     name='SarcopeniaApp',
+    icon='icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

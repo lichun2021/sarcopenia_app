@@ -6,6 +6,7 @@
 """
 
 import tkinter as tk
+import os
 from tkinter import ttk, messagebox
 from datetime import datetime
 from sarcopenia_database import db
@@ -18,6 +19,10 @@ class PatientManagerDialog:
         self.parent = parent
         self.select_mode = select_mode  # 是否为选择模式
         self.selected_patient = None
+        self.page = 1
+        self.page_size = 50
+        self._search_after_id = None
+        self._refresh_after_id = None
         
         # 创建对话框窗口 - 使用窗口管理器
         self.dialog = WindowManager.create_managed_window(parent, WindowLevel.MANAGEMENT, title)
@@ -86,7 +91,7 @@ class PatientManagerDialog:
         self.delete_btn.pack(side="left", padx=(0, 5))
         
         # 全选/取消全选按钮
-        self.select_all_btn = ttk.Button(button_frame, text="✅ 全选", command=self.toggle_select_all)
+        self.select_all_btn = ttk.Button(button_frame, text="✅ 全选本页", command=self.toggle_select_all)
         self.select_all_btn.pack(side="left", padx=(0, 5))
         
         # 刷新按钮
@@ -119,6 +124,14 @@ class PatientManagerDialog:
         
         list_frame.grid_rowconfigure(0, weight=1)
         list_frame.grid_columnconfigure(0, weight=1)
+        pager = ttk.Frame(list_frame)
+        pager.grid(row=1, column=0, sticky="e", pady=(5, 0))
+        self.previous_page = ttk.Button(pager, text="上一页", command=lambda: self.change_page(-1))
+        self.previous_page.pack(side="left")
+        self.page_label = ttk.Label(pager)
+        self.page_label.pack(side="left", padx=8)
+        self.next_page = ttk.Button(pager, text="下一页", command=lambda: self.change_page(1))
+        self.next_page.pack(side="left")
         
         # 绑定选择事件
         self.patient_tree.bind("<<TreeviewSelect>>", self.on_patient_select)
@@ -163,36 +176,25 @@ class PatientManagerDialog:
     
     def refresh_patient_list(self):
         """刷新患者列表"""
-        # 清空现有数据
+        keyword = self.search_var.get().strip()
+        patients, total, self.page = db.get_patient_page(keyword, self.page, self.page_size)
+        pages = max(1, (total + self.page_size - 1) // self.page_size)
+        self.page_label.config(text=f"第 {self.page} / {pages} 页，共 {total} 人")
+        self.previous_page.config(state="normal" if self.page > 1 else "disabled")
+        self.next_page.config(state="normal" if self.page < pages else "disabled")
+        self.selected_patient = None
         for item in self.patient_tree.get_children():
             self.patient_tree.delete(item)
-        
-        # 获取患者数据
-        keyword = self.search_var.get().strip()
-        if keyword:
-            patients = db.search_patients(keyword)
-        else:
-            patients = db.get_all_patients()
-        
         # 填充数据
         for patient in patients:
-            # 获取患者最新检测状态
-            latest_session = db.get_patient_latest_session(patient['id'])
-            if latest_session:
-                if latest_session['status'] == 'completed':
-                    # 检查是否有报告文件
-                    reports = db.find_session_reports(latest_session['id'])
-                    if reports:
-                        detection_status = "✅ 已完成(有报告)"
-                    else:
-                        detection_status = "⚠️ 已完成(无报告)"
-                elif latest_session['status'] == 'in_progress':
-                    progress = f"{latest_session['current_step']}/{latest_session['total_steps']}"
-                    detection_status = f"🔄 进行中({progress})"
-                elif latest_session['status'] == 'interrupted':
-                    detection_status = "❌ 已中断"
-                else:
-                    detection_status = "⏳ 未开始"
+            if patient['status'] == 'completed':
+                detection_status = "✅ 已完成(已登记报告)" if patient['has_report'] else "⚠️ 已完成(无登记报告)"
+            elif patient['status'] == 'in_progress':
+                detection_status = f"🔄 进行中({patient['current_step']}/{patient['total_steps']})"
+            elif patient['status'] == 'interrupted':
+                detection_status = "❌ 已中断"
+            elif patient['session_id']:
+                detection_status = "⏳ 未开始"
             else:
                 detection_status = "⏳ 未检测"
             
@@ -209,12 +211,20 @@ class PatientManagerDialog:
             # 将patient_id存储在tags中用于后续操作
             self.patient_tree.insert("", "end", values=values, tags=(patient['id'],))
     
+    def change_page(self, delta):
+        self.page += delta
+        self.refresh_patient_list()
+
     def on_search_change(self, event=None):
         """搜索框内容变化事件"""
         # 延迟搜索，避免频繁查询
-        if hasattr(self, '_search_after_id'):
+        self.page = 1
+        if self._search_after_id is not None:
             self.dialog.after_cancel(self._search_after_id)
-        self._search_after_id = self.dialog.after(300, self.refresh_patient_list)
+        def search():
+            self._search_after_id = None
+            self.refresh_patient_list()
+        self._search_after_id = self.dialog.after(300, search)
     
     def on_patient_select(self, event=None):
         """患者选择事件"""
@@ -223,9 +233,9 @@ class PatientManagerDialog:
         # 更新全选按钮状态
         all_items = self.patient_tree.get_children()
         if len(selection) == len(all_items) and len(all_items) > 0:
-            self.select_all_btn.config(text="❌ 取消全选")
+            self.select_all_btn.config(text="❌ 取消本页全选")
         else:
-            self.select_all_btn.config(text="✅ 全选")
+            self.select_all_btn.config(text="✅ 全选本页")
         
         if selection:
             # 如果选中多个患者
@@ -502,16 +512,16 @@ class PatientManagerDialog:
         if len(current_selection) == len(all_items):
             # 当前是全选状态，取消全选
             self.patient_tree.selection_remove(*all_items)
-            self.select_all_btn.config(text="✅ 全选")
+            self.select_all_btn.config(text="✅ 全选本页")
         else:
             # 当前不是全选状态，进行全选
             self.patient_tree.selection_set(all_items)
-            self.select_all_btn.config(text="❌ 取消全选")
+            self.select_all_btn.config(text="❌ 取消本页全选")
     
     def select_patient(self):
         """选择患者"""
         if self.selected_patient:
-            self.dialog.destroy()
+            self.close_dialog()
     
     def check_patient_today_completed(self, patient_id: int) -> bool:
         """检查患者当日是否有已完成的检测会话"""
@@ -546,49 +556,32 @@ class PatientManagerDialog:
         return False
     
     def cancel(self):
-        """取消选择"""
         self.selected_patient = None
-        self.dialog.destroy()
-    
+        self.close_dialog()
+
     def start_refresh_listener(self):
-        """启动刷新监听器，监听报告生成完成事件"""
-        self.last_refresh_time = 0
-        self.check_refresh_flag()
-    
-    def check_refresh_flag(self):
-        """定期检查刷新标记文件"""
+        self.dialog.protocol("WM_DELETE_WINDOW", self.cancel)
+        self._last_flag_version = self._refresh_flag_version()
+        self._refresh_after_id = self.dialog.after(2000, self.check_refresh_flag)
+
+    @staticmethod
+    def _refresh_flag_version():
         try:
-            import os
-            import time
-            refresh_flag_file = "patient_list_refresh.flag"
-            
-            if os.path.exists(refresh_flag_file):
-                # 读取文件内容
-                with open(refresh_flag_file, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                
-                # 解析刷新时间
-                for line in content.split('\n'):
-                    if line.startswith('refresh_time:'):
-                        refresh_time = float(line.split(':')[1])
-                        
-                        # 如果是新的刷新请求，执行刷新
-                        if refresh_time > self.last_refresh_time:
-                            self.last_refresh_time = refresh_time
-                            self.refresh_patient_list()
-                            print(f"[INFO] 检测到报告生成完成，已刷新患者列表")
-                            break
-            
-        except Exception as e:
-            # 静默处理错误，避免影响正常使用
-            pass
-        
-        # 如果对话框还存在，继续监听（每2秒检查一次）
-        if self.dialog.winfo_exists():
-            self.dialog.after(2000, self.check_refresh_flag)
-    
+            return os.stat("patient_list_refresh.flag").st_mtime_ns
+        except OSError:
+            return None
+
+    def check_refresh_flag(self):
+        current = self._refresh_flag_version()
+        if current is not None and current != self._last_flag_version:
+            self.refresh_patient_list()
+        self._last_flag_version = current
+        self._refresh_after_id = self.dialog.after(2000, self.check_refresh_flag)
+
     def close_dialog(self):
-        """关闭对话框"""
+        for callback in (self._search_after_id, self._refresh_after_id):
+            if callback is not None:
+                self.dialog.after_cancel(callback)
         self.dialog.destroy()
 
 

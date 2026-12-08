@@ -3,8 +3,6 @@ SarcNeuro Edge 独立分析引擎
 """
 import json
 import numpy as np
-import pandas as pd
-from datetime import datetime
 from typing import Dict, List, Tuple, Any, Optional
 from dataclasses import dataclass
 import logging
@@ -22,7 +20,17 @@ class PressurePoint:
     timestamp: str
     contact_area: int
     total_pressure: int
-    data: List[int]  # 32x32 = 1024个数据点
+    data: List[int]  # 按行存储，每帧 32 行
+
+    def center_of_pressure(self) -> Optional[Tuple[float, float]]:
+        matrix = np.asarray(self.data).reshape(32, -1)
+        total = matrix.sum()
+        if total == 0:
+            return None
+        rows, columns = matrix.shape
+        x = np.dot(matrix.sum(axis=0), np.arange(columns)) / total
+        y = np.dot(matrix.sum(axis=1), np.arange(rows)) / total
+        return float(x), float(y)
 
 @dataclass
 class PatientInfo:
@@ -228,6 +236,8 @@ class SarcNeuroAnalyzer:
                     timestamp = line[comma_positions[1]+1:comma_positions[2]]
                     contact_area = int(line[comma_positions[2]+1:comma_positions[3]])
                     total_pressure = int(line[comma_positions[3]+1:comma_positions[4]])
+                    if not np.isfinite(time_val) or min(max_pressure, contact_area, total_pressure) < 0:
+                        raise ValueError("时间或压力统计无效")
                     
                     # 第6个字段是JSON数组（从第5个逗号后到行尾）
                     json_data = line[comma_positions[4]+1:].strip()
@@ -242,18 +252,18 @@ class SarcNeuroAnalyzer:
                         data_array = json.loads(clean_json_data)
                         
                         # 更宽松的数据长度检查
-                        if len(data_array) == 0:
-                            self.logger.warning(f"行{i}: 压力数据为空数组，跳过")
-                            continue
-                        elif len(data_array) != 1024:  # 32x32
-                            self.logger.info(f"行{i}: 压力数据长度为{len(data_array)}，期望1024，但继续处理")
-                            # 如果数据不足1024，用0填充；如果超过，截取前1024个
-                            if len(data_array) < 1024:
-                                data_array.extend([0] * (1024 - len(data_array)))
-                            else:
-                                data_array = data_array[:1024]
-                            self.logger.info(f"行{i}: 数据已调整为1024个元素")
-                        
+                        if not isinstance(data_array, list) or not data_array:
+                            raise ValueError("压力帧为空")
+                        values = np.asarray(data_array)
+                        if (values.ndim != 1 or values.dtype.kind not in "iuf"
+                                or not np.isfinite(values).all() or values.min() < 0):
+                            raise ValueError("压力帧包含无效的数值")
+                        if len(data_array) < 1024:
+                            # 历史短帧以 32×32 网格解析，缺失尾部填零。
+                            data_array.extend([0] * (1024 - len(data_array)))
+                        elif len(data_array) not in (1024, 2048, 3072):
+                            raise ValueError(f"不支持的压力帧长度 {len(data_array)}")
+
                     except json.JSONDecodeError as e:
                         self.logger.error(f"行{i}: 压力数据JSON解析失败: {e}")
                         self.logger.error(f"行{i}: JSON数据内容: {json_data[:100]}...")
@@ -288,6 +298,8 @@ class SarcNeuroAnalyzer:
                     self.logger.error(f"第一行数据示例: {lines[1][:200]}...")
                 raise ValueError(error_msg)
             
+            if len({len(point.data) for point in pressure_points}) != 1:
+                raise ValueError("同一文件包含不同尺寸的压力帧")
             self.logger.info(f"成功解析{len(pressure_points)}个压力数据点")
             return pressure_points
             
@@ -344,7 +356,9 @@ class SarcNeuroAnalyzer:
             turn_time = self._estimate_turn_time(pressure_points)
             
             # 评估指标
-            asymmetry_index = abs(left_stride_speed - right_stride_speed) / max(left_stride_speed, right_stride_speed)
+            max_stride_speed = max(left_stride_speed, right_stride_speed)
+            asymmetry_index = (abs(left_stride_speed - right_stride_speed) / max_stride_speed
+                               if max_stride_speed > 0 else 0.0)
             stability_score = self._calculate_stability_score(pressure_points)
             rhythm_regularity = self._calculate_rhythm_regularity(pressure_points)
             
@@ -594,7 +608,7 @@ class SarcNeuroAnalyzer:
                 dy = cop_trajectory[i][1] - cop_trajectory[i-1][1]
                 total_cop_displacement += np.sqrt(dx*dx + dy*dy)
             
-            # 将像素距离转换为实际距离（假设32x32网格对应约30cm x 30cm）
+            # 每块 32×32 传感器按原有 30 cm 标定，相邻板沿列方向拼接。
             pixel_to_cm = 30.0 / 32.0  # 每像素约0.9375cm
             estimated_distance = total_cop_displacement * pixel_to_cm / 100  # 转换为米
             
@@ -636,11 +650,11 @@ class SarcNeuroAnalyzer:
                 valid_steps = 0
                 
                 for i in range(1, len(step_peaks)):
-                    x1, y1 = cop_trajectory[step_peaks[i-1]]
-                    x2, y2 = cop_trajectory[step_peaks[i]]
+                    x1, _ = cop_trajectory[step_peaks[i-1]]
+                    x2, _ = cop_trajectory[step_peaks[i]]
                     
                     # 计算步长（主要看前后方向的位移）
-                    step_distance = abs(y2 - y1) * (30.0 / 32.0)  # 转换为实际距离（cm）
+                    step_distance = abs(x2 - x1) * (30.0 / 32.0)  # 拼接板沿列方向延伸
                     
                     # 只计算合理的步长（20-100cm）
                     if 20 <= step_distance <= 100:
@@ -728,32 +742,13 @@ class SarcNeuroAnalyzer:
         right_foot_data = []
         
         for point in pressure_points:
-            # 计算压力中心的横向位置
-            data = np.array(point.data).reshape(32, 32)
-            y, x = np.meshgrid(range(32), range(32))
-            
-            total_pressure = np.sum(data)
-            if total_pressure > 0:
-                cop_x = np.sum(x * data) / total_pressure
-                
-                # 基于压力中心的X坐标分离左右脚
-                # 假设传感器中心为16，左侧<16，右侧>16
-                if cop_x < 16:
+            center = point.center_of_pressure()
+            if center is not None:
+                # 板在列方向拼接，行方向对应步道横向。
+                if center[1] < 16:
                     left_foot_data.append(point)
                 else:
                     right_foot_data.append(point)
-            else:
-                # 如果没有压力数据，交替分配
-                if len(left_foot_data) <= len(right_foot_data):
-                    left_foot_data.append(point)
-                else:
-                    right_foot_data.append(point)
-        
-        # 如果一侧数据过少，使用简单的交替分配
-        if len(left_foot_data) < len(pressure_points) * 0.2 or len(right_foot_data) < len(pressure_points) * 0.2:
-            left_foot_data = pressure_points[::2]
-            right_foot_data = pressure_points[1::2]
-            
         return left_foot_data, right_foot_data
     
     def _analyze_gait_phases(self, pressure_points: List[PressurePoint]) -> Tuple[float, float]:
@@ -914,19 +909,12 @@ class SarcNeuroAnalyzer:
         """计算压力中心轨迹"""
         trajectory = []
         for point in pressure_points:
-            # 计算32x32网格的重心
-            data = np.array(point.data).reshape(32, 32)
-            y, x = np.meshgrid(range(32), range(32))
-            
-            total_pressure = np.sum(data)
-            if total_pressure > 0:
-                cop_x = np.sum(x * data) / total_pressure
-                cop_y = np.sum(y * data) / total_pressure
-            else:
-                cop_x, cop_y = 16, 16  # 默认中心
-            
-            trajectory.append((cop_x, cop_y))
-        
+            center = point.center_of_pressure()
+            if center is None:
+                columns = len(point.data) // 32
+                center = ((columns - 1) / 2, (32 - 1) / 2)
+            trajectory.append(center)
+
         return trajectory
     
     def _calculate_cop_displacement(self, cop_trajectory: List[Tuple[float, float]]) -> float:
@@ -986,7 +974,7 @@ class SarcNeuroAnalyzer:
             return 0.0
         
         # 根据方向计算相应的稳定性指标
-        coords = [point[1] if direction in ["anterior", "posterior"] else point[0] for point in cop_trajectory]
+        coords = [point[0] if direction in ["anterior", "posterior"] else point[1] for point in cop_trajectory]
         
         return 100 - min(np.std(coords) * 10, 100)  # 标准差越小，稳定性越好
     
@@ -999,7 +987,7 @@ class SarcNeuroAnalyzer:
         balance_score = self._calculate_balance_score(balance_analysis)
         
         overall_score = gait_score * 0.6 + balance_score * 0.4
-        return round(overall_score, 1)
+        return round(min(100.0, max(0.0, overall_score)), 1)
     
     def _calculate_gait_score(self, gait_analysis: GaitAnalysis, patient_info: PatientInfo) -> float:
         """计算步态评分"""

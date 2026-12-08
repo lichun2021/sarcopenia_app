@@ -8,6 +8,9 @@
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox, filedialog
 import threading
+import queue
+from pathlib import Path
+from analysis_job import run_analysis
 import time
 import os
 import json
@@ -15,10 +18,9 @@ import sqlite3
 from datetime import datetime
 
 # 导入自定义模块
-from serial_interface import SerialInterface
 from data_processor import DataProcessor
 from visualization import HeatmapVisualizer
-from device_config import DeviceConfigDialog, DeviceManager
+from device_config import DeviceConfigDialog, DeviceManager, DeviceConnectionWorker, read_device_config
 from patient_manager_ui import PatientManagerDialog
 from sarcopenia_database import db
 from detection_wizard_ui import DetectionWizardDialog
@@ -67,6 +69,10 @@ class PressureSensorUI:
         
         # 初始化多设备管理器
         self.device_manager = DeviceManager()
+        self._connection_worker = None
+        self._connection_request = 0
+        self.device_connection_state = "idle"
+        self.device_connection_error = None
         self.serial_interface = None  # 将根据当前设备动态获取
         self.data_processor = DataProcessor(array_rows=32, array_cols=32)
         self.visualizer = None  # 在UI设置后创建
@@ -78,6 +84,7 @@ class PressureSensorUI:
         print("[DEBUG] 初始化SarcNeuro服务")
         self.sarcneuro_service = None
         self.init_sarcneuro_service()
+        self._analysis_cancel = None
         print("[DEBUG] SarcNeuro服务初始化完成")
         
         # 患者和检测管理
@@ -162,8 +169,6 @@ class PressureSensorUI:
         # 集成肌少症分析功能
         self.integrate_sarcneuro_analysis()
         
-        # 延迟2秒启动SarcNeuro Edge服务，避免影响UI启动速度
-        self.root.after(2000, self._delayed_start_sarcneuro_service)
         
         # 第四阶段：自动加载配置（600ms后）
         self.root.after(600, self._stage4_load_config)
@@ -195,230 +200,55 @@ class PressureSensorUI:
             self.status_bar.config(text="系统就绪", foreground='green')
     
     def auto_load_or_show_config(self):
-        """自动加载已保存的配置，如果没有则显示配置对话框"""
-        try:
-            # 直接加载配置数据，无需创建完整的对话框实例
-            from device_config import DeviceConfigDialog
-            import sqlite3
-            import os
-            
-            config_db = "device_config.db"
-            saved_config = None
-            
-            # 直接从数据库加载配置
-            if os.path.exists(config_db):
-                try:
-                    conn = sqlite3.connect(config_db, timeout=10.0)
-                    cursor = conn.cursor()
-                    
-                    # 尝试新的数据库架构
-                    try:
-                        cursor.execute('''
-                            SELECT device_id, ports, port, name, icon, array_size, com_ports, device_type 
-                            FROM device_configs
-                        ''')
-                        rows = cursor.fetchall()
-                        
-                        if rows:
-                            saved_config = {}
-                            import json
-                            for row in rows:
-                                device_id, ports_str, port, name, icon, array_size, com_ports, device_type = row
-                                
-                                # 解析端口列表
-                                try:
-                                    ports_list = json.loads(ports_str)
-                                except:
-                                    ports_list = [port] if port else []
-                                
-                                saved_config[device_id] = {
-                                    'ports': ports_list,
-                                    'port': port,
-                                    'name': name,
-                                    'icon': icon,
-                                    'array_size': array_size,
-                                    'com_ports': com_ports,
-                                    'device_type': device_type
-                                }
-                    except sqlite3.OperationalError:
-                        # 尝试旧的数据库架构
-                        cursor.execute('SELECT device_id, port, name, icon, array_size FROM device_configs')
-                        rows = cursor.fetchall()
-                        
-                        if rows:
-                            saved_config = {}
-                            for row in rows:
-                                device_id, port, name, icon, array_size = row
-                                saved_config[device_id] = {
-                                    'ports': [port] if port else [],
-                                    'port': port,
-                                    'name': name,
-                                    'icon': icon,
-                                    'array_size': array_size,
-                                    'com_ports': 1,
-                                    'device_type': 'single'
-                                }
-                    
-                    conn.close()
-                except Exception as e:
-                    print(f"加载配置数据库失败: {e}")
-                    saved_config = None
-            
-            if saved_config:
-                # 找到已保存的配置，直接加载
-                from logger_utils import log_info
-                log_info(f"检测到已保存的配置，包含 {len(saved_config)} 个设备，自动加载中...", "DEVICE")
-                self.log_message(f"[OK] 自动加载已保存的配置 ({len(saved_config)} 个设备)")
-                
-                # 直接设置设备配置，无需显示对话框
-                if self.serial_interface:
-                    current_port = self.serial_interface.get_current_port()
-                    if current_port:
-                        # 找到使用此端口的设备配置
-                        for device_id, config in saved_config.items():
-                            ports = config.get('ports', [])
-                            if current_port in ports:
-                                # 将现有接口添加到设备管理器
-                                self.device_manager.serial_interfaces[device_id] = self.serial_interface
-                                print(f"重用现有连接 {current_port} (设备: {config['name']})")
-                                break
-                
-                # 设置设备配置
-                self.device_manager.setup_devices(saved_config)
-                self.device_configured = True
-                
-                # 更新设备选择列表
-                self.update_device_list()
-                
-                # 自动选择第一个设备
-                device_list = self.device_manager.get_device_list()
-                if device_list:
-                    first_device_id = device_list[0][0]
-                    self.device_var.set(f"{saved_config[first_device_id]['icon']} {saved_config[first_device_id]['name']}")
-                    
-                    # 获取串口接口并设置设备模式
-                    self.serial_interface = self.device_manager.get_current_serial_interface()
-                    if self.serial_interface:
-                        device_type = saved_config[first_device_id].get('device_type', 'single')
-                        array_size = saved_config[first_device_id]['array_size']
-                        com_ports = saved_config[first_device_id].get('com_ports', 1)
-                        
-                        # 根据接口类型设置模式
-                        if com_ports > 1:
-                            # 多端口接口
-                            if hasattr(self.serial_interface, 'set_device_mode'):
-                                self.serial_interface.set_device_mode(device_type)
-                        else:
-                            # 单端口接口
-                            if hasattr(self.serial_interface, 'set_device_mode'):
-                                self.serial_interface.set_device_mode(device_type)
-                            elif array_size == '32x96' or device_type == 'walkway':
-                                # 向后兼容
-                                if hasattr(self.serial_interface, 'set_walkway_mode'):
-                                    self.serial_interface.set_walkway_mode(True)
-                        
-                        # 重要：根据设备配置自动调整热力图大小
-                        self.auto_config_array_size(array_size)
-                    
-                    self.on_device_changed(None)
-                
-                self.log_message("[OK] 设备配置自动加载完成！")
-                
-            else:
-                # 没有找到已保存的配置，显示配置对话框
-                print("[WARN] 未找到已保存的配置，显示配置对话框...")
-                self.log_message("[WARN] 首次启动，需要配置设备")
-                self.show_device_config()
-                
-        except Exception as e:
-            print(f"[ERROR] 自动加载配置失败: {e}")
-            self.log_message(f"[ERROR] 自动加载配置失败: {e}")
-            # 出错时显示配置对话框
+        """后台读取设备配置，Tk 线程负责展示结果。"""
+        from concurrent.futures import Future
+        pending = Future()
+        self._device_config_load = pending
+
+        def read_config():
+            try:
+                pending.set_result(read_device_config("device_config.db"))
+            except Exception as exc:
+                pending.set_exception(exc)
+
+        def apply_config():
+            if self._device_config_load is not pending:
+                return
+            if not pending.done():
+                self.root.after(30, apply_config)
+                return
+            self._device_config_load = None
+            try:
+                configs = pending.result()
+                if configs:
+                    self._apply_device_config(configs)
+                    self.log_message(f"[OK] 自动加载了 {len(configs)} 个设备配置")
+                    return
+            except Exception as exc:
+                self.log_message(f"[ERROR] 读取设备配置失败：{exc}")
             self.show_device_config()
-    
+
+        threading.Thread(target=read_config, daemon=True).start()
+        self.root.after(30, apply_config)
+
     def show_device_config(self):
         """显示设备配置对话框"""
-        # 获取当前正在使用的端口，避免重复检测
+        self._device_config_load = None
         skip_ports = []
-        
-        # 方法1：从设备管理器获取已配置的端口
-        if self.device_configured and self.device_manager:
-            current_device_info = self.device_manager.get_current_device_info()
-            if current_device_info:
-                # 添加当前设备使用的所有端口到跳过列表
-                ports = current_device_info.get('ports', [])
-                if ports:
-                    skip_ports.extend(ports)
-                elif current_device_info.get('port'):
-                    skip_ports.append(current_device_info['port'])
-        
-        # 方法2：从串口接口获取当前连接的端口
-        if self.serial_interface:
-            current_port = self.serial_interface.get_current_port()
-            if current_port and current_port not in skip_ports:
-                skip_ports.append(current_port)
-        
-        # 方法3：从设备管理器的所有串口接口获取端口
-        if self.device_manager and hasattr(self.device_manager, 'serial_interfaces'):
-            for serial_interface in self.device_manager.serial_interfaces.values():
-                if serial_interface:
-                    current_port = serial_interface.get_current_port()
-                    if current_port and current_port not in skip_ports:
-                        skip_ports.append(current_port)
-        
-        if skip_ports:
-            print(f"跳过检测端口: {skip_ports} (主程序正在使用)")
-        
-        config_dialog = DeviceConfigDialog(self.root, skip_port_detection=skip_ports)
-        device_configs = config_dialog.show_dialog()
+        if self.device_connection_state == "connecting" or self.is_running:
+            info = self.device_manager.get_current_device_info()
+            if info:
+                skip_ports = info.get('ports') or [info.get('port')]
+
+        try:
+            config_dialog = DeviceConfigDialog(self.root, skip_port_detection=skip_ports)
+            device_configs = config_dialog.show_dialog()
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showerror("设备配置", f"无法打开设备配置：{exc}", parent=self.root)
+            return
         
         if device_configs:
-            # 如果已有串口连接，将其传递给设备管理器以便重用
-            if self.serial_interface:
-                current_port = self.serial_interface.get_current_port()
-                if current_port:
-                    # 找到使用此端口的设备配置
-                    for device_id, config in device_configs.items():
-                        ports = config.get('ports', [])
-                        com_ports = config.get('com_ports', 1)
-                        
-                        if current_port in ports:
-                            # 检查是否为单端口设备
-                            if com_ports == 1:
-                                # 单端口设备：直接传递现有接口
-                                self.device_manager.serial_interfaces[device_id] = self.serial_interface
-                                print(f"传递现有单端口连接 {current_port} 给设备管理器 (设备: {config['name']})")
-                            else:
-                                # 多端口设备：不能直接使用现有单端口连接
-                                # 设备管理器的setup_devices会检测到现有连接并正确处理转换
-                                print(f"检测到多端口设备 {config['name']} 包含现有端口 {current_port}")
-                                print(f"将由设备管理器处理单端口到多端口的转换 (端口: {', '.join(ports)})")
-                            break
-            
-            # 设置设备配置
-            self.device_manager.setup_devices(device_configs)
-            self.device_configured = True
-            
-            # 更新设备选择列表
-            self.update_device_list()
-            
-            # 自动选择第一个设备
-            device_list = self.device_manager.get_device_list()
-            if device_list:
-                first_device_id = device_list[0][0]
-                self.device_var.set(f"{device_configs[first_device_id]['icon']} {device_configs[first_device_id]['name']}")
-                
-                # 获取串口接口并设置步道模式
-                self.serial_interface = self.device_manager.get_current_serial_interface()
-                array_size = device_configs[first_device_id]['array_size']
-                if array_size == '32x96':
-                    self.serial_interface.set_walkway_mode(True)
-                
-                # 重要：根据设备配置自动调整热力图大小
-                self.auto_config_array_size(array_size)
-                
-                self.on_device_changed(None)
-                
+            self._apply_device_config(device_configs)
             self.log_message("[OK] 设备配置完成！")
         else:
             # 用户取消配置，显示警告但不退出程序
@@ -436,208 +266,99 @@ class PressureSensorUI:
         else:
             self.device_combo.config(state="disabled")
     
+    def _apply_device_config(self, configs):
+        # 旧连接仍归工作线程所有，直到新请求接管并关闭它。
+        manager = DeviceManager()
+        manager.setup_devices(configs)
+        self.device_manager = manager
+        self.device_configured = bool(manager.devices)
+        self.update_device_list()
+        if manager.current_device:
+            self.select_device_for_step(manager.current_device)
+
     def on_device_changed(self, event):
-        """设备切换事件"""
-        if not self.device_configured:
-            return
-            
-        selected_display = self.device_var.get()
-        if not selected_display:
-            return
-            
-        # 找到对应的设备ID
-        device_list = self.device_manager.get_device_list()
-        for device_id, name, icon in device_list:
-            if f"{icon} {name}" == selected_display:
-                # 获取目标设备信息
-                target_device_configs = self.device_manager.devices
-                if device_id not in target_device_configs:
-                    self.log_message(f"[ERROR] 设备配置不存在: {name}")
-                    self.restore_current_device_selection()
-                    return
-                
-                # 获取设备端口配置
-                device_config = target_device_configs[device_id]
-                com_ports = device_config.get('com_ports', 1)
-                
-                if com_ports == 1:
-                    # 单端口设备
-                    target_port = device_config.get('port') or device_config.get('ports', [None])[0]
-                    
-                    # 检查目标端口是否存在和有效
-                    if not target_port or not self.check_port_availability(target_port):
-                        self.log_message(f"[ERROR] 设备端口无效或不存在: {name} ({target_port})")
-                        messagebox.showwarning("设备切换失败", 
-                                             f"无法切换到 {icon} {name}\n端口 {target_port} 不存在或无有效数据")
-                        self.restore_current_device_selection()
-                        return
-                else:
-                    # 多端口设备
-                    ports = device_config.get('ports', [])
-                    if not ports or len(ports) != com_ports:
-                        self.log_message(f"[ERROR] 多端口设备配置不完整: {name} (需要{com_ports}个端口，实际{len(ports)}个)")
-                        messagebox.showwarning("设备切换失败", 
-                                             f"无法切换到 {icon} {name}\n多端口设备配置不完整")
-                        self.restore_current_device_selection()
-                        return
-                    
-                    # 检查所有端口是否可用
-                    invalid_ports = []
-                    for port in ports:
-                        if not self.check_port_availability(port):
-                            invalid_ports.append(port)
-                    
-                    if invalid_ports:
-                        self.log_message(f"[ERROR] 多端口设备部分端口无效: {name} ({', '.join(invalid_ports)})")
-                        messagebox.showwarning("设备切换失败", 
-                                             f"无法切换到 {icon} {name}\n以下端口不存在或无有效数据:\n{', '.join(invalid_ports)}")
-                        self.restore_current_device_selection()
-                        return
-                
-                # 断开当前设备
-                if self.is_running:
-                    self.stop_connection()
-                
-                # 切换设备
-                self.device_manager.switch_device(device_id)
-                self.serial_interface = self.device_manager.get_current_serial_interface()
-                
-                # 调试输出：显示当前接口信息
-                if self.serial_interface:
-                    interface_type = type(self.serial_interface).__name__
-                    multi_config = getattr(self.serial_interface, 'multi_port_config', None)
-                    device_type = getattr(self.serial_interface, 'device_type', 'unknown')
-                
-                # 更新UI显示
-                device_info = self.device_manager.get_current_device_info()
-                if device_info:
-                    # 显示端口信息
-                    com_ports = device_info.get('com_ports', 1)
-                    if com_ports > 1:
-                        ports = device_info.get('ports', [])
-                        port_display = f"端口: {', '.join(ports)} ({com_ports}个)"
-                    else:
-                        port = device_info.get('port') or device_info.get('ports', ['未知'])[0]
-                        port_display = f"端口: {port}"
-                    self.port_info_label.config(text=port_display)
-                    
-                    # 自动根据设备类型配置数组大小
-                    self.auto_config_array_size(device_info['array_size'])
-                    
-                    # 强制更新热力图显示区域
-                    if self.visualizer and hasattr(self.visualizer, 'canvas'):
-                        # 确保画布更新
-                        self.visualizer.canvas.draw_idle()
-                    
-                    # 根据设备类型设置模式
-                    device_type = device_info.get('device_type', 'single')
-                    com_ports = device_info.get('com_ports', 1)
-                    array_size = device_info['array_size']
-                    
-                    if com_ports > 1:
-                        # 多端口设备
-                        if hasattr(self.serial_interface, 'set_device_mode'):
-                            self.serial_interface.set_device_mode(device_type)
-                        self.log_message(f"[OK] 已启用多端口模式（{com_ports}个端口数据合并）")
-                    elif array_size == '32x96' or device_type == 'walkway':
-                        # 单端口步道设备
-                        if hasattr(self.serial_interface, 'set_walkway_mode'):
-                            self.serial_interface.set_walkway_mode(True)
-                        elif hasattr(self.serial_interface, 'set_device_mode'):
-                            self.serial_interface.set_device_mode(device_type)
-                        self.log_message("[OK] 已启用步道模式（3帧数据合并）")
-                    else:
-                        # 普通单端口设备
-                        if hasattr(self.serial_interface, 'set_walkway_mode'):
-                            self.serial_interface.set_walkway_mode(False)
-                        elif hasattr(self.serial_interface, 'set_device_mode'):
-                            self.serial_interface.set_device_mode('single')
-                    
-                    # 更新标题
-                    self.root.title(f"智能肌少症检测系统 - {device_info['icon']} {device_info['name']}")
-                    
-                    # 显示切换日志
-                    com_ports = device_info.get('com_ports', 1)
-                    if com_ports > 1:
-                        ports = device_info.get('ports', [])
-                        port_display = ', '.join(ports)
-                    else:
-                        port_display = device_info.get('port') or device_info.get('ports', ['未知'])[0]
-                    
-                    self.log_message(f"[OK] 已切换到设备: {device_info['icon']} {device_info['name']} ({port_display})")
-                    
-                    # 延迟自动连接设备，给端口释放时间
-                    self.root.after(1000, self.auto_connect_device)  # 等待1秒后连接
-                    
+        selected = self.device_var.get()
+        for device_id, name, icon in self.device_manager.get_device_list():
+            if selected == f"{icon} {name}":
+                self.select_device_for_step(device_id)
                 break
-    
-    def check_port_availability(self, port_name):
-        """快速检查端口是否可用"""
-        try:
-            # 简化检测：只检查端口是否存在即可
-            from serial_interface import SerialInterface
-            temp_serial = SerialInterface()
-            ports = temp_serial.get_available_ports()
-            available_ports = [port['device'] for port in ports]
-            
-            return port_name in available_ports
-                
-        except Exception as e:
-            self.log_message(f"[ERROR] 检查端口失败: {e}")
+
+    def _display_selected_device(self, device_id):
+        info = self.device_manager.devices[device_id]
+        self.device_manager.current_device = device_id
+        self.serial_interface = self.device_manager.get_current_serial_interface()
+        self.device_var.set(f"{info['icon']} {info['name']}")
+        ports = info.get('ports') or [info.get('port')]
+        self.port_info_label.config(text=f"端口: {', '.join(ports)}")
+        self.auto_config_array_size(info['array_size'])
+        if self.visualizer and hasattr(self.visualizer, "canvas"):
+            self.visualizer.canvas.draw_idle()
+        self.root.title(f"智能肌少症检测系统 - {info['icon']} {info['name']}")
+
+    def select_device_for_step(self, device_id):
+        """在 Tk 线程选择设备。返回 True 表示已提交或已连接。"""
+        interface = self.device_manager.serial_interfaces.get(device_id)
+        if interface is None:
             return False
-    
-    def restore_current_device_selection(self):
-        """恢复当前设备选择"""
-        try:
-            if self.device_manager.current_device:
-                current_device_info = self.device_manager.get_current_device_info()
-                if current_device_info:
-                    current_display = f"{current_device_info['icon']} {current_device_info['name']}"
-                    self.device_var.set(current_display)
-        except:
-            pass
-    
+        if self.serial_interface is interface and self.device_manager.current_device == device_id:
+            if self.device_connection_state == "connecting" or (self.is_running and interface.is_connected()):
+                return True
+        self._display_selected_device(device_id)
+        self.auto_reconnect_enabled = True
+        self._request_device_connection()
+        return True
+
     def auto_connect_device(self):
-        """自动连接当前设备"""
-        if not self.device_configured or not self.serial_interface:
+        if self.device_configured and self.device_manager.current_device:
+            self.select_device_for_step(self.device_manager.current_device)
+
+    def _request_device_connection(self, force=False):
+        info = self.device_manager.get_current_device_info()
+        ports = info.get('ports') or [info['port']]
+        if self._connection_worker is None:
+            self._connection_worker = DeviceConnectionWorker()
+        self.is_running = False
+        self.device_connection_state = "connecting"
+        self._recovering_device = force
+        self.device_connection_error = None
+        self.status_label.config(text=f"正在连接 {info['name']}…", foreground="blue")
+        ticket = self._connection_worker.request(self.serial_interface, ports, force=force)
+        self._connection_request = ticket
+        self.root.after(30, self._poll_device_connection, ticket)
+
+    def _poll_device_connection(self, ticket):
+        if ticket != self._connection_request:
             return
-            
-        try:
-            device_info = self.device_manager.get_current_device_info()
-            if not device_info:
-                return
-                
-            # 显示设备端口信息
-            com_ports = device_info.get('com_ports', 1)
-            if com_ports > 1:
-                ports = device_info.get('ports', [])
-                port_display = ', '.join(ports)
+        result = self._connection_worker.result
+        if result is None or result[0] != ticket:
+            self.root.after(30, self._poll_device_connection, ticket)
+            return
+        _, active, error = result
+        self.device_connection_error = error
+        self.is_running = active is not None and active.is_connected()
+        if error:
+            # 目标 COM 不存在时，工作线程保留先前正常工作的设备。
+            for device_id, interface in self.device_manager.serial_interfaces.items():
+                if active is interface:
+                    self._display_selected_device(device_id)
+                    break
             else:
-                port_display = device_info.get('port') or device_info.get('ports', ['未知'])[0]
-            
-            self.log_message(f"[REFRESH] 自动连接设备: {device_info['icon']} {device_info['name']} ({port_display})")
-            
-            if self.device_manager.connect_current_device():
-                self.is_running = True
-                self.last_data_time = time.time()
-                self.device_lost_warned = False  # 重置警告状态
-                
-                # 更新UI状态
-                self.status_label.config(text="🟢 已连接", foreground="green")
-                self.log_message(f"[OK] 自动连接成功: {device_info['icon']} {device_info['name']}")
-                
-                # 连接成功后仍允许设备切换
-                if self.device_configured:
-                    self.device_combo.config(state="readonly")
-                
-            else:
-                self.status_label.config(text="[ERROR] 连接失败", foreground="red")
-                self.log_message(f"[ERROR] 自动连接失败: {device_info['icon']} {device_info['name']}")
-                
-        except Exception as e:
-            self.status_label.config(text="[ERROR] 连接错误", foreground="red")
-            self.log_message(f"[ERROR] 自动连接错误: {e}")
-    
+                self.is_running = False
+                if active is not None:
+                    self._connection_request = self._connection_worker.request(None, ())
+            self.device_connection_state = "failed"
+            self.status_label.config(text=f"连接失败：{error}", foreground="red")
+            self.log_message(f"[ERROR] 连接失败：{error}")
+            if self._recovering_device and self.auto_reconnect_enabled:
+                self.show_device_lost_warning(self.device_manager.get_current_device_info())
+            return
+        self.device_connection_state = "connected"
+        self.last_data_time = self.last_time = time.time()
+        self.last_frame_count = active.get_frame_count()
+        self.device_lost_warned = False
+        self.status_label.config(text="🟢 已连接", foreground="green")
+        self.log_message("[OK] 设备连接成功")
+
     def start_connection_monitor(self):
         """启动连接监控"""
         self.connection_monitor()
@@ -645,26 +366,12 @@ class PressureSensorUI:
     def connection_monitor(self):
         """连接监控和自动重连"""
         try:
-            if self.device_configured and self.is_running:
-                current_time = time.time()
-                
-                # 检查是否超过10秒没有数据
-                if current_time - self.last_data_time > 10:
-                    if not self.device_lost_warned:
-                        # 弹窗提示设备丢失
-                        device_info = self.device_manager.get_current_device_info()
-                        if device_info:
-                            self.device_lost_warned = True
-                            self.show_device_lost_warning(device_info)
-                    
-                    self.log_message("[WARN] 检测到连接异常，尝试重新连接...")
-                    
-                    # 断开当前连接
-                    self.stop_connection()
-                    
-                    # 等待一下再重连
-                    self.root.after(2000, self.auto_connect_device)
-                    
+            if self.device_configured and self.is_running and self.auto_reconnect_enabled:
+                if time.time() - self.last_data_time > 10 and not self.device_lost_warned:
+                    self.device_lost_warned = True
+                    self.log_message("[WARN] 数据接收超时，正在重新连接设备")
+                    self._request_device_connection(force=True)
+
         except Exception as e:
             self.log_message(f"[ERROR] 连接监控出错: {e}")
         
@@ -673,7 +380,11 @@ class PressureSensorUI:
     
     def show_device_lost_warning(self, device_info):
         """显示设备丢失警告"""
+        ticket = self._connection_request
+
         def show_warning():
+            if ticket != self._connection_request:
+                return
             # 显示设备端口信息
             com_ports = device_info.get('com_ports', 1)
             if com_ports > 1:
@@ -692,7 +403,11 @@ class PressureSensorUI:
                 f"点击'取消'停止重连"
             )
             
-            if not result:
+            if ticket != self._connection_request:
+                return
+            if result:
+                self._request_device_connection(force=True)
+            else:
                 # 用户选择取消，停止重连
                 self.auto_reconnect_enabled = False
                 self.stop_connection()
@@ -1639,32 +1354,13 @@ class PressureSensorUI:
             
             
     def stop_connection(self):
-        """停止连接"""
-        try:
-            self.is_running = False
-            
-            # 断开串口接口连接
-            if self.serial_interface:
-                try:
-                    self.serial_interface.disconnect()
-                except Exception as e:
-                    pass
-            
-            # 断开当前设备连接
-            if self.device_configured:
-                self.device_manager.disconnect_current_device()
-            
-            # 更新UI状态
-            self.status_label.config(text="⚫ 未连接", foreground="red")
-            self.log_message("[INFO] 连接已断开")
-            
-            # 重新启用设备选择
-            if self.device_configured:
-                self.device_combo.config(state="readonly")
-            
-        except Exception as e:
-            self.log_message(f"[ERROR] 断开连接时出错: {e}")
-        
+        self.is_running = False
+        self.device_connection_state = "idle"
+        if self._connection_worker is not None:
+            self._connection_request = self._connection_worker.request(None, ())
+        self.status_label.config(text="⚫ 未连接", foreground="red")
+        self.log_message("[INFO] 连接已断开")
+
     def start_update_loop(self):
         """启动数据更新循环"""
         self.update_data()
@@ -1734,19 +1430,6 @@ class PressureSensorUI:
                         # 更新统计显示和日志
                         self.update_statistics_display(statistics)
                         self.log_processed_data(processed_data)
-                        
-                        # 通知检测向导有新数据（如果向导正在运行且在记录数据）- 优化检查
-                        if hasattr(self, '_active_detection_wizard') and self._active_detection_wizard and getattr(self._active_detection_wizard, '_recording_data', False):
-                            # 只有在真正需要时才调用
-                            try:
-                                self._active_detection_wizard.write_csv_data_row(processed_data)
-                            except Exception as e:
-                                # 减少错误日志频率
-                                if not hasattr(self, '_wizard_error_count'):
-                                    self._wizard_error_count = 0
-                                self._wizard_error_count += 1
-                                if self._wizard_error_count % 100 == 0:  # 每100次错误才记录一次
-                                    self.log_ai_message(f"[WARNING] 向导数据写入错误: {e}")
                         
                         # 显示丢弃的帧数（如果有）- 已禁用日志
                         dropped_frames = len(frame_data_list) - 1
@@ -1917,14 +1600,6 @@ class PressureSensorUI:
             # 不影响主程序运行，继续使用原有功能
             self.sarcneuro_panel = None
     
-    def _delayed_start_sarcneuro_service(self):
-        """延迟启动SarcNeuro Edge服务"""
-        try:
-            self.init_sarcneuro_service()
-            self.log_message("🚀 SarcNeuro Edge服务已在后台启动")
-        except Exception as e:
-            self.log_message(f"⚠️ SarcNeuro Edge服务启动失败: {e}")
-    
     def _cleanup_expired_sessions(self):
         """清理过期的会话数据"""
         try:
@@ -1948,7 +1623,7 @@ class PressureSensorUI:
             
         try:
             # 使用标准服务管理器
-            self.sarcneuro_service = SarcNeuroEdgeService(port=8000)
+            self.sarcneuro_service = SarcNeuroEdgeService()
             self.data_converter = SarcopeniaDataConverter()
             print("[OK] SarcNeuro Edge 服务初始化完成")
         except Exception as e:
@@ -2215,548 +1890,90 @@ class PressureSensorUI:
         
         return result.get('patient_info', None)
     
-    def create_loading_dialog(self, title, message):
-        """创建加载中对话框"""
-        class LoadingDialog:
-            def __init__(self, parent, title, message):
-                self.dialog = WindowManager.create_managed_window(parent, WindowLevel.DIALOG,
-                                                               title, (400, 200))
-                self.dialog.transient(parent)
-                
-                # 禁用关闭按钮
-                self.dialog.protocol("WM_DELETE_WINDOW", lambda: None)
-                
-                # 主框架
-                main_frame = ttk.Frame(self.dialog, padding="20")
-                main_frame.pack(fill=tk.BOTH, expand=True)
-                
-                # 标题
-                title_label = ttk.Label(main_frame, text=title, 
-                                      font=('Microsoft YaHei UI', 14, 'bold'))
-                title_label.pack(pady=(0, 10))
-                
-                # 消息框架 - 固定2行高度
-                message_frame = ttk.Frame(main_frame)
-                message_frame.pack(pady=(0, 15), fill=tk.X)
-                message_frame.pack_propagate(False)  # 阻止子控件改变框架大小
-                message_frame.config(height=50)  # 固定高度约为2行文字
-                
-                self.message_label = ttk.Label(message_frame, text=message,
-                                             font=('Microsoft YaHei UI', 10),
-                                             wraplength=350, justify=tk.CENTER,
-                                             anchor=tk.CENTER)
-                self.message_label.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
-                
-                # 进度条（支持两种模式）
-                self.progress = ttk.Progressbar(main_frame, mode='determinate',
-                                              length=300, maximum=100)
-                self.progress.pack(pady=(0, 10))
-                self.progress['value'] = 0
-                
-                # 添加一个标识来控制是否使用动画
-                self._use_animation = True
-                self._animation_value = 0
-                self._start_progress_animation()
-                
-                # 提示文本
-                tip_label = ttk.Label(main_frame, text="⚠️ 请勿关闭此窗口",
-                                    font=('Microsoft YaHei UI', 9),
-                                    foreground='#ff6b35')
-                tip_label.pack()
-                
-                # 设置为模态
-                self.dialog.grab_set()
-                self.dialog.update()
-            
-            def _start_progress_animation(self):
-                """启动进度动画"""
-                def animate():
-                    if self._use_animation and hasattr(self, 'progress'):
-                        # 模拟进度增长（在没有实际进度时）
-                        self._animation_value = (self._animation_value + 1) % 100
-                        if self._animation_value < 90:  # 不让动画到达100%
-                            self.progress['value'] = self._animation_value
-                        self.dialog.after(200, animate)  # 每200ms更新一次
-                
-                animate()
-            
-            def update_message(self, new_message):
-                """更新消息文本"""
-                self.message_label.config(text=new_message)
-                self.dialog.update()
-            
-            def update_progress(self, value):
-                """更新进度条值"""
-                if hasattr(self, 'progress'):
-                    self._use_animation = False  # 停止动画
-                    self.progress['value'] = min(100, max(0, value))
-                    self.dialog.update()
-            
-            def close(self):
-                """关闭对话框"""
-                self._use_animation = False
-                self.dialog.grab_release()
-                self.dialog.destroy()
-        
-        return LoadingDialog(self.root, title, message)
-    
-    def send_multi_file_analysis_with_loading(self, csv_files, patient_info, title="AI分析中"):
-        """发送多文件分析请求到 sarcneuro-edge（带loading界面）"""
-        try:
-            import requests
-            
-            # 创建加载对话框
-            loading_dialog = self.create_loading_dialog(title, "正在提交数据到AI分析服务...\n请勿重复点击或关闭窗口")
-            
+    def _start_report_job(self, paths, patient, session_id=None, missing_steps=()):
+        """Run file and network I/O in the worker. Only the Tk loop touches widgets."""
+        if self._analysis_cancel is not None:
+            messagebox.showinfo("报告生成中", "已有报告正在生成，请等待当前任务结束。")
+            return
+        if not self.sarcneuro_service:
+            messagebox.showerror("分析不可用", "本地分析服务未初始化。")
+            return
+
+        events = queue.Queue()
+        cancel = threading.Event()
+        paths = tuple(paths)
+        patient = dict(patient)
+        dialog = WindowManager.create_managed_window(
+            self.root, WindowLevel.DIALOG, "生成分析报告", (420, 180))
+        dialog.transient(self.root)
+        label = ttk.Label(dialog, text="正在准备分析")
+        label.pack(padx=20, pady=14)
+        bar = ttk.Progressbar(dialog, maximum=100, length=340)
+        bar.pack(padx=20, fill="x")
+
+        def stop_waiting():
+            cancel.set()
+            dialog.withdraw()
+
+        ttk.Button(dialog, text="停止等待", command=stop_waiting).pack(pady=12)
+        dialog.protocol("WM_DELETE_WINDOW", stop_waiting)
+        self._analysis_cancel = cancel
+        self.generate_report_btn.config(state="disabled")
+
+        def progress(message, value):
+            events.put(("progress", (message, value)))
+
+        def worker():
             try:
-                return self._send_multi_file_analysis_internal(csv_files, patient_info, loading_dialog)
-            finally:
-                # 关闭加载对话框
-                loading_dialog.close()
-                
-        except Exception as e:
-            self.log_ai_message(f"[ERROR] 多文件分析失败: {e}")
-            return {'status': 'error', 'message': str(e)}
-    
-    def send_multi_file_analysis(self, csv_files, patient_info):
-        """发送多文件分析请求到 sarcneuro-edge（兼容原方法）"""
-        return self.send_multi_file_analysis_with_loading(csv_files, patient_info, "AI分析中")
-    
-    def _send_multi_file_analysis_internal(self, csv_files, patient_info, loading_dialog=None):
-        """内部方法：发送多文件分析请求"""
-        try:
-            import requests
-            
-            # 准备多文件上传数据
-            files = []
-            for csv_file in csv_files:
-                files.append(('files', (csv_file['filename'], csv_file['content'], 'text/csv')))
-            
-            # 准备表单数据
-            form_data = {
-                'patient_name': patient_info['name'],
-                'patient_age': str(patient_info['age']),
-                'patient_gender': patient_info['gender'],
-                'patient_height': patient_info.get('height', ''),
-                'patient_weight': patient_info.get('weight', ''),
-                'test_type': patient_info.get('test_type', 'COMPREHENSIVE')
-            }
-            
-            # 调试：打印实际发送的请求参数
-            self.log_ai_message(f"[DEBUG send_multi_file_analysis] 文件列表:")
-            for i, (field, (filename, content, content_type)) in enumerate(files):
-                content_preview = content[:100] + "..." if len(content) > 100 else content
-                self.log_ai_message(f"  文件{i+1}: {filename} ({len(content)}字符) - {content_preview}")
-            self.log_ai_message(f"[DEBUG send_multi_file_analysis] 表单数据: {form_data}")
-            
-            # 更新加载对话框文本
-            if loading_dialog:
-                loading_dialog.update_message("正在上传数据到服务器...")
-                loading_dialog.update_progress(10)  # 上传开始时设为10%
-            
-            # 发送到 standalone_upload 的 /upload 接口
-            response = requests.post(
-                f"{self.sarcneuro_service.base_url}/upload",
-                files=files,
-                data=form_data,
-                timeout=300  # 5分钟超时
-            )
-            
-            if loading_dialog:
-                loading_dialog.update_progress(20)  # 上传完成设为20%
-            
-            if response.status_code == 200:
-                upload_result = response.json()
-                task_id = upload_result.get('task_id')
-                
-                if task_id:
-                    # 轮询任务状态（传递loading对话框用于更新进度）
-                    return self.poll_analysis_result_with_dialog(task_id, loading_dialog)
-                else:
-                    raise Exception("未获得任务ID")
-            else:
-                raise Exception(f"上传失败: HTTP {response.status_code}")
-                
-        except Exception as e:
-            self.log_ai_message(f"[ERROR] 多文件分析失败: {e}")
-            return {'status': 'error', 'message': str(e)}
-    
-    def poll_analysis_result_with_dialog(self, task_id, loading_dialog):
-        """轮询分析结果（使用现有的loading对话框）"""
-        import requests
-        import time
-        
-        try:
-            max_attempts = 60  # 最多等待10分钟
-            attempt = 0
-            
-            while attempt < max_attempts:
-                try:
-                    response = requests.get(f"{self.sarcneuro_service.base_url}/status/{task_id}")
-                    
-                    if response.status_code == 200:
-                        status_data = response.json()
-                        status = status_data.get('status')
-                        progress = status_data.get('progress', 0)
-                        
-                        # 更新加载对话框
-                        loading_dialog.update_message(f"分析进度: {progress}%\n状态: {status}")
-                        loading_dialog.update_progress(progress)  # 更新进度条
-                        
-                        self.log_ai_message(f"[STATUS] 分析进度: {progress}% - {status}")
-                        
-                        if status == "COMPLETED":
-                            # 调试：记录服务返回的完整状态数据
-                            self.log_ai_message(f"[DEBUG] SarcNeuro服务状态数据字段: {list(status_data.keys())}")
-                            self.log_ai_message(f"[DEBUG] comprehensive_report_url: {status_data.get('comprehensive_report_url')}")
-                            
-                            loading_dialog.update_message("分析完成！正在生成报告...")
-                            loading_dialog.update_progress(100)  # 设置为100%
-                            
-                            # 分析完成，构造结果
-                            result = {
-                                'status': 'success',
-                                'data': {
-                                    'overall_score': status_data.get('overall_score', 85),
-                                    'risk_level': status_data.get('risk_level', 'LOW'),
-                                    'confidence': status_data.get('confidence', 0.75),
-                                    'analysis_summary': '多文件综合分析完成',
-                                    'report_url': status_data.get('comprehensive_report_url'),
-                                    'task_id': task_id,
-                                    'analysis_id': status_data.get('comprehensive_report_id', task_id),
-                                    'test_id': task_id,
-                                    'results': status_data.get('results', [])
-                                }
-                            }
-                            return result
-                        elif status == "FAILED":
-                            result = {
-                                'status': 'error',
-                                'message': '分析任务失败'
-                            }
-                            return result
-                        
-                        # 继续等待
-                        time.sleep(2)  # 等待2秒，更频繁轮询
-                        attempt += 1
+                data, path = run_analysis(self.sarcneuro_service, paths, patient, cancel, progress, missing_steps)
+                if session_id is not None and not db.save_session_report(session_id, path, data):
+                    raise RuntimeError(f"报告已保存到 {path}，但未能关联到原检测会话。")
+                events.put(("done", (data, path)))
+            except Exception as exc:
+                events.put(("error", str(exc)))
+
+        def poll():
+            while not events.empty():
+                kind, value = events.get_nowait()
+                if kind == "progress":
+                    message, percent = value
+                    label.config(text=message)
+                    if percent is not None:
+                        bar["value"] = percent
+                    continue
+                self._analysis_cancel = None
+                self.generate_report_btn.config(state="normal")
+                dialog.destroy()
+                if kind == "done" and session_id is not None:
+                    self.notify_patient_list_refresh()
+                if not cancel.is_set():
+                    if kind == "error":
+                        messagebox.showerror("报告生成失败", value)
                     else:
-                        raise Exception(f"状态查询失败: HTTP {response.status_code}")
-                        
-                except Exception as e:
-                    self.log_ai_message(f"[WARN] 状态查询错误: {e}")
-                    time.sleep(2)  # 错误时也缩短等待时间
-                    attempt += 1
-        
-        finally:
-            # 确保关闭loading对话框
-            loading_dialog.close()
-        
-        return {'status': 'error', 'message': '分析超时'}
-    
-    def poll_analysis_result(self, task_id):
-        """轮询分析结果（兼容方法，创建自己的loading对话框）"""
-        # 创建加载对话框
-        loading_dialog = self.create_loading_dialog("AI分析中", "正在进行AI分析...\n这可能需要几分钟时间")
-        
-        try:
-            return self.poll_analysis_result_with_dialog(task_id, loading_dialog)
-        finally:
-            loading_dialog.close()
-    
-    def import_csv_for_analysis(self):
-        """导入CSV文件进行AI分析并生成报告"""
-        print("[DEBUG] import_csv_for_analysis开始执行")
-        if not SARCNEURO_AVAILABLE or not self.sarcneuro_service:
-            print("[DEBUG] SARCNEURO不可用，显示错误并返回")
-            messagebox.showerror("功能不可用", "SarcNeuro Edge AI分析功能不可用\n请检查相关模块是否正确安装")
-            return
-        
-        # 选择CSV文件（支持多选）
-        print("[DEBUG] 打开文件选择对话框")
-        file_paths = filedialog.askopenfilenames(
-            title="选择压力传感器CSV数据文件（可多选）",
-            filetypes=[
-                ("CSV files", "*.csv"),
-                ("All files", "*.*")
-            ],
-            initialdir="."
-        )
-        
-        print(f"[DEBUG] 选择的文件: {file_paths}")
-        if not file_paths:
-            print("[DEBUG] 用户取消选择，返回")
-            return
-        
-        # 显示患者信息收集对话框（传入第一个文件用于解析）
-        print("[DEBUG] 显示患者信息对话框")
-        patient_info = self.show_patient_info_dialog(file_paths[0])
-        print(f"[DEBUG] 患者信息收集结果: {patient_info is not None}")
-        if not patient_info:
-            print("[DEBUG] 用户取消患者信息输入，返回")
-            return  # 用户取消了输入
-        
-        # 如果选择了多个文件，显示文件列表确认
-        if len(file_paths) > 1:
-            print(f"[DEBUG] 多文件模式，共{len(file_paths)}个文件")
-            files_list = "\n".join([f"• {os.path.basename(f)}" for f in file_paths])
-            confirm_msg = f"确认分析以下 {len(file_paths)} 个CSV文件？\n\n{files_list}\n\n患者：{patient_info['name']}\n测试项目：{', '.join(patient_info['test_names'])}"
-            
-            confirm_result = messagebox.askyesno("确认多文件分析", confirm_msg)
-            print(f"[DEBUG] 多文件确认结果: {confirm_result}")
-            if not confirm_result:
-                print("[DEBUG] 用户取消多文件分析，返回")
+                        self.show_analysis_complete_dialog(*value)
                 return
-        
-        # 在后台线程中处理分析
-        def analyze_csv():
-            try:
-                print("[DEBUG] 进入analyze_csv函数")
-                # 更新状态
-                self.log_ai_message("[SCAN] 正在分析CSV文件...")
-                self.root.config(cursor="wait")
-                
-                print(f"[DEBUG] 检查服务状态: is_running={self.sarcneuro_service.is_running}")
-                # 启动服务（如果未启动）
-                if not self.sarcneuro_service.is_running:
-                    print("[DEBUG] 服务未运行，尝试启动...")
-                    self.log_ai_message("[START] 启动 SarcNeuro Edge 分析服务...")
-                    start_result = self.sarcneuro_service.start_service()
-                    print(f"[DEBUG] 服务启动结果: {start_result}")
-                    if not start_result:
-                        print("[DEBUG] 服务启动失败，抛出异常")
-                        raise Exception("无法启动 SarcNeuro Edge 服务")
-                else:
-                    print("[DEBUG] 服务已运行，跳过启动")
-                
-                # 读取所有CSV文件
-                import pandas as pd
-                import json
-                import os
-                
-                all_csv_data = []
-                total_rows = 0
-                
-                for i, file_path in enumerate(file_paths):
-                    self.log_ai_message(f"[FILE] 读取文件 {i+1}/{len(file_paths)}: {os.path.basename(file_path)}")
-                    
-                    df = pd.read_csv(file_path)
-                    if 'data' not in df.columns:
-                        raise Exception(f"CSV文件格式错误：{os.path.basename(file_path)} 必须包含'data'列")
-                    
-                    # 转换为CSV字符串
-                    csv_content = df.to_csv(index=False)
-                    all_csv_data.append({
-                        'filename': os.path.basename(file_path),
-                        'content': csv_content,
-                        'rows': len(df)
-                    })
-                    total_rows += len(df)
-                    
-                    self.log_ai_message(f"[DATA] {os.path.basename(file_path)}: {len(df)} 行数据")
-                
-                self.log_ai_message(f"[INFO] 总计 {len(file_paths)} 个文件，{total_rows} 行数据")
-                
-                # 解析压力数据
-                frames = []
-                metadata = []  # 存储每帧的元数据
-                
-                for idx, row in df.iterrows():
-                    try:
-                        # 解析压力数据数组
-                        if pd.isna(row['data']) or row['data'] == '':
-                            continue
-                            
-                        data_array = json.loads(row['data'])
-                        if len(data_array) in [256, 1024, 2048, 3072]:  # 支持16x16, 32x32, 32x64, 32x96
-                            frames.append(data_array)
-                            
-                            # 收集元数据
-                            frame_meta = {
-                                'timestamp': row.get('time', ''),
-                                'area': row.get('area', 0),
-                                'total_pressure': row.get('press', 0),
-                                'frame_index': idx
-                            }
-                            metadata.append(frame_meta)
-                    except Exception as e:
-                        # 跳过无效行，但记录警告
-                        if idx < 5:  # 只显示前5个错误
-                            self.log_ai_message(f"[WARN] 第{idx}行数据解析失败: {str(e)[:50]}")
-                        continue
-                
-                if not frames:
-                    raise Exception("CSV文件中没有有效的压力数据")
-                
-                # 数据统计分析
-                total_frames = len(frames)
-                array_size = len(frames[0]) if frames else 0
-                
-                # 计算数据质量指标
-                valid_frames = sum(1 for meta in metadata if meta['total_pressure'] > 0)
-                contact_ratio = (valid_frames / total_frames * 100) if total_frames > 0 else 0
-                
-                # 计算平均接触面积和压力
-                avg_area = sum(meta['area'] for meta in metadata) / len(metadata) if metadata else 0
-                avg_pressure = sum(meta['total_pressure'] for meta in metadata) / len(metadata) if metadata else 0
-                
-                # 确定传感器阵列类型
-                if array_size == 256:
-                    array_type = "16×16"
-                elif array_size == 1024:
-                    array_type = "32×32"
-                elif array_size == 2048:
-                    array_type = "32×64"
-                elif array_size == 3072:
-                    array_type = "32×96"
-                else:
-                    array_type = f"未知({array_size}点)"
-                
-                self.log_ai_message(f"[OK] 成功解析 {total_frames} 帧压力数据")
-                self.log_ai_message(f"📐 传感器阵列: {array_type} ({array_size}个传感点)")
-                self.log_ai_message(f"📏 平均接触面积: {avg_area:.1f} 像素")
-                self.log_ai_message(f"⚖️ 平均总压力: {avg_pressure:.1f}")
-                
-                # 时间范围分析
-                if metadata and metadata[0]['timestamp'] and metadata[-1]['timestamp']:
-                    start_time = metadata[0]['timestamp']
-                    end_time = metadata[-1]['timestamp']
-                    self.log_ai_message(f"⏰ 采集时间: {start_time} ~ {end_time}")
-                
-                # 发送多文件分析请求到新的API接口
-                self.log_ai_message("[AI] 发送多文件AI分析请求...")
-                self.log_ai_message("[WAIT] AI分析正在进行中，请耐心等待...")
-                self.log_ai_message("[STATUS] 分析状态：正在处理多个CSV文件...")
-                
-                # 使用新的多文件分析API
-                self.log_ai_message(f"[DEBUG CSV导入] 上传文件数量: {len(all_csv_data)}")
-                for i, csv_file in enumerate(all_csv_data):
-                    self.log_ai_message(f"[DEBUG CSV导入] 文件{i+1}: {csv_file['filename']} ({csv_file['rows']}行)")
-                self.log_ai_message(f"[DEBUG CSV导入] 患者信息: {patient_info}")
-                result = self.send_multi_file_analysis(all_csv_data, patient_info)
-                
-                self.log_ai_message("📍 分析状态：检查分析结果...")
-                
-                # 检查分析结果
-                self.log_ai_message("📍 分析状态：检查分析结果...")
-                
-                if result and result.get('status') == 'success':
-                    analysis_data = result['data']
-                    self.log_ai_message("[OK] AI分析完成！")
-                    
-                    # 显示分析结果摘要
-                    overall_score = analysis_data.get('overall_score', 0)
-                    risk_level = analysis_data.get('risk_level', 'UNKNOWN')
-                    confidence = analysis_data.get('confidence', 0)
-                    
-                    self.log_ai_message(f"[DATA] 综合评分: {overall_score:.1f}/100")
-                    self.log_ai_message(f"[WARN] 风险等级: {risk_level}")
-                    self.log_ai_message(f"🎯 置信度: {confidence:.1%}")
-                    
-                    # 分析成功，获取完整结果并生成报告
-                    analysis_id = analysis_data.get('analysis_id')
-                    test_id = analysis_data.get('test_id')
-                    
-                    if analysis_id and test_id:
-                        try:
-                            self.log_ai_message(f"[INFO] 获取分析详细结果 (analysis_id: {analysis_id})")
-                            
-                            # 调用 /api/analysis/results/{analysis_id} 获取完整结果
-                            detailed_result = self.get_analysis_result(analysis_id)
-                            
-                            if detailed_result:
-                                # 详细记录返回的数据结构
-                                self.log_ai_message(f"[DEBUG] 详细结果字段: {list(detailed_result.keys())}")
-                                self.log_ai_message(f"[DEBUG] report_url: {detailed_result.get('report_url')}")
-                                self.log_ai_message(f"[DEBUG] comprehensive_report_url: {detailed_result.get('comprehensive_report_url')}")
-                                
-                                # 检查是否已有报告URL (优先检查report_url，否则检查comprehensive_report_url)
-                                report_url = detailed_result.get('report_url') or detailed_result.get('comprehensive_report_url')
-                                if report_url:
-                                    self.log_ai_message(f"📄 获取到HTML报告链接: {report_url}")
-                                    # 下载HTML内容并保存到我们的目录结构
-                                    local_report_path = self.download_and_save_html_report(report_url, patient_info)
-                                    if local_report_path:
-                                        self.log_ai_message(f"📄 HTML报告已保存: {local_report_path}")
-                                        # 显示成功对话框，传递本地报告路径
-                                        self.root.after(0, lambda: self.show_analysis_complete_dialog(analysis_data, local_report_path))
-                                    else:
-                                        self.log_ai_message("[WARN] HTML报告保存失败")
-                                        self.root.after(0, lambda: self.show_analysis_complete_dialog(analysis_data, None))
-                                else:
-                                    self.log_ai_message("[WARN] 未找到报告链接")
-                                    # 仍然显示分析完成，但没有报告
-                                    self.root.after(0, lambda: self.show_analysis_complete_dialog(analysis_data, None))
-                            else:
-                                raise Exception("无法获取分析详细结果")
-                                
-                        except Exception as report_error:
-                            self.log_ai_message(f"[WARN] 报告生成失败: {report_error}")
-                            self.log_ai_message("[OK] 但AI分析已成功完成！")
-                            
-                            # 报告生成失败，但分析成功
-                            success_msg = f"""[OK] AI分析成功完成！
+            self.root.after(80, poll)
 
-[DATA] 分析结果：
-• 综合评分：{overall_score:.1f}/100  
-• 风险等级：{risk_level}
-• 置信度：{confidence:.1%}
+        threading.Thread(target=worker, name="report-analysis", daemon=True).start()
+        self.root.after(0, poll)
 
-[WARN] 注意：报告生成失败，但AI分析数据完整。"""
-                            
-                            self.root.after(0, lambda: messagebox.showinfo("分析完成", success_msg))
-                    else:
-                        self.log_ai_message("[WARN] 分析结果中缺少analysis_id或test_id")
-                        
-                        success_msg = f"""[OK] AI分析成功完成！
+    def import_csv_for_analysis(self):
+        if not self.sarcneuro_service:
+            messagebox.showerror("分析不可用", "本地分析服务未初始化。")
+            return
+        paths = filedialog.askopenfilenames(title="选择压力传感器 CSV 文件",
+                                           filetypes=[("CSV 文件", "*.csv"), ("所有文件", "*.*")])
+        if not paths:
+            return
+        patient = self.show_patient_info_dialog(paths[0])
+        if not patient:
+            return
+        if len(paths) > 1:
+            files = "\n".join(os.path.basename(path) for path in paths)
+            if not messagebox.askyesno("确认多文件分析", f"为 {patient['name']} 分析以下文件？\n\n{files}"):
+                return
+        self._start_report_job(paths, patient)
 
-[DATA] 分析结果：
-• 综合评分：{overall_score:.1f}/100  
-• 风险等级：{risk_level}
-• 置信度：{confidence:.1%}
-
-[WARN] 注意：无法生成报告（缺少必要ID）。"""
-                        
-                        self.root.after(0, lambda: messagebox.showinfo("分析完成", success_msg))
-                    
-                    # 分析成功，直接返回，不要继续到异常处理
-                    return
-                    
-                else:
-                    # 分析失败的详细信息
-                    if result is None:
-                        error_msg = "AI分析服务无响应 - 可能是服务超时或崩溃"
-                        self.log_ai_message("[ERROR] 分析结果为空，服务可能无响应")
-                    elif result.get('status') != 'success':
-                        error_msg = result.get('message', '未知分析错误')
-                        self.log_ai_message(f"[ERROR] 分析失败: {error_msg}")
-                        # 如果有详细错误信息，也打印出来
-                        if 'error' in result:
-                            self.log_ai_message(f"[SCAN] 错误详情: {result['error']}")
-                    else:
-                        error_msg = "分析结果格式异常"
-                        self.log_ai_message(f"[ERROR] 结果格式异常: {result}")
-                    
-                    # 只有真正分析失败才显示错误
-                    self.log_ai_message(f"[ERROR] CSV分析失败: {error_msg}")
-                    self.root.after(0, lambda: messagebox.showerror("分析失败", f"CSV分析失败: {error_msg}"))
-                
-            except Exception as e:
-                # 只有程序异常才到这里
-                print(f"[DEBUG] analyze_csv发生异常: {e}")
-                import traceback
-                print(f"[DEBUG] 异常堆栈: {traceback.format_exc()}")
-                error_msg = f"程序异常: {str(e)}"
-                self.log_ai_message(f"[ERROR] {error_msg}")
-                self.root.after(0, lambda: messagebox.showerror("程序错误", error_msg))
-            
-            finally:
-                self.root.after(0, lambda: self.root.config(cursor=""))
-        
-        # 启动分析线程
-        print("[DEBUG] 启动分析线程")
-        threading.Thread(target=analyze_csv, daemon=True).start()
-        print("[DEBUG] 分析线程已启动，import_csv_for_analysis函数结束")
-    
     def generate_pdf_report(self):
         """生成当前数据的报告"""
         if not SARCNEURO_AVAILABLE or not self.sarcneuro_service:
@@ -2782,56 +1999,44 @@ class PressureSensorUI:
         self.collect_and_analyze_data(patient_info)
     
     def start_sarcneuro_service(self):
-        """启动SarcNeuro Edge服务"""
-        if not SARCNEURO_AVAILABLE or not self.sarcneuro_service:
-            messagebox.showerror("服务不可用", "SarcNeuro Edge 服务不可用")
-            return
-        
-        def start_service():
-            try:
-                self.log_ai_message("[START] 启动 SarcNeuro Edge 服务...")
-                if self.sarcneuro_service.start_service():
-                    self.log_ai_message("[OK] SarcNeuro Edge 服务启动成功！")
-                    status = self.sarcneuro_service.get_service_status()
-                    self.root.after(0, lambda: messagebox.showinfo("服务启动成功", 
-                        f"SarcNeuro Edge 服务已启动\n\n端口: {status['port']}\n进程ID: {status.get('process_id', 'N/A')}"))
-                else:
-                    self.log_ai_message("[ERROR] SarcNeuro Edge 服务启动失败")
-                    self.root.after(0, lambda: messagebox.showerror("启动失败", "无法启动 SarcNeuro Edge 服务\n请检查端口是否被占用"))
-            except Exception as e:
-                self.log_ai_message(f"[ERROR] 服务启动异常: {e}")
-                self.root.after(0, lambda: messagebox.showerror("启动异常", f"服务启动时发生异常:\n{e}"))
-        
-        threading.Thread(target=start_service, daemon=True).start()
-    
+        self._request_service_status(start=True)
+
     def show_analysis_history(self):
         """显示分析历史"""
         messagebox.showinfo("分析历史", "分析历史功能正在开发中\n\n当前会话的分析结果将显示在日志中\n未来版本将提供完整的历史记录管理")
     
     def show_service_status(self):
-        """显示AI服务状态"""
-        if not SARCNEURO_AVAILABLE or not self.sarcneuro_service:
-            messagebox.showwarning("服务不可用", "SarcNeuro Edge AI分析功能不可用\n请检查相关模块是否正确安装")
+        self._request_service_status(start=False)
+
+    def _request_service_status(self, start):
+        service = self.sarcneuro_service
+        if not service:
+            messagebox.showwarning("服务不可用", "本地分析服务未初始化。")
             return
-        
-        try:
-            status = self.sarcneuro_service.get_service_status()
-            is_running = "🟢 运行中" if status['is_running'] else "🔴 未启动"
-            
-            status_info = f"""🧠 SarcNeuro Edge AI 服务状态
+        result = queue.Queue()
 
-[START] 运行状态: {is_running}
-🌐 服务端口: {status['port']}
-🔗 服务地址: {status['base_url']}
-🆔 进程ID: {status.get('process_id', 'N/A')}
+        def check():
+            try:
+                if start and not service.start_service():
+                    raise RuntimeError("无法启动本地分析服务，请检查端口及日志。")
+                result.put((service.get_service_status(), None))
+            except Exception as exc:
+                result.put((None, str(exc)))
 
-{'[OK] 服务正常运行，可以进行AI分析' if status['is_running'] else '[WARN] 服务未启动，将在需要时自动启动'}"""
-            
-            messagebox.showinfo("AI服务状态", status_info)
-            
-        except Exception as e:
-            messagebox.showerror("状态查询失败", f"无法获取服务状态:\n{e}")
-    
+        def display():
+            if result.empty():
+                self.root.after(100, display)
+                return
+            status, error = result.get_nowait()
+            if error:
+                messagebox.showerror("分析服务", error)
+            else:
+                state = "运行中" if status['is_running'] else "未启动"
+                messagebox.showinfo("分析服务", f"状态  {state}\n服务地址  {status['base_url']}")
+
+        threading.Thread(target=check, daemon=True).start()
+        self.root.after(0, display)
+
     def generate_analysis_pdf(self, analysis_data, patient_info, source_file, metadata=None):
         """生成分析报告文件"""
         try:
@@ -3052,164 +2257,23 @@ class PressureSensorUI:
             self.log_ai_message(f"[ERROR] 报告生成详细错误: {e}")
             raise
     
-    def download_and_save_html_report(self, report_url, patient_info):
-        """下载HTML报告并保存到我们的目录结构"""
-        try:
-            import requests
-            from datetime import datetime
-            import os
-            import sys
-            
-            if not self.sarcneuro_service or not self.sarcneuro_service.is_running:
-                raise Exception("SarcNeuro Edge服务未运行")
-            
-            # 构建完整的下载URL
-            base_url = self.sarcneuro_service.base_url
-            full_url = f"{base_url}{report_url}"
-            
-            self.log_ai_message(f"🔗 下载HTML报告: {full_url}")
-            
-            # 下载HTML内容
-            response = requests.get(full_url, timeout=30)
-            if response.status_code != 200:
-                raise Exception(f"下载失败: HTTP {response.status_code}")
-            
-            html_content = response.text
-            
-            # 获取exe所在目录
-            if getattr(sys, 'frozen', False):
-                # 打包后的环境，使用exe所在目录
-                exe_dir = os.path.dirname(sys.executable)
-                base_dir = exe_dir
-            else:
-                # 开发环境
-                base_dir = os.getcwd()
-            
-            # 创建按日期组织的目录结构
-            today = datetime.now().strftime("%Y-%m-%d")
-            report_dir = os.path.join(base_dir, "tmp", today, "reports")
-            os.makedirs(report_dir, exist_ok=True)
-            
-            # 生成本地文件名
-            patient_name = patient_info.get('name', '未知患者')
-            test_type_raw = patient_info.get('test_type', 'COMPREHENSIVE')
-            
-            # 将英文测试类型转换为中文
-            test_type_map = {
-                'COMPREHENSIVE': '综合分析',
-                'BALANCE': '平衡测试', 
-                'GAIT': '步态分析',
-                'STRENGTH': '力量测试',
-                'FLEXIBILITY': '柔韧性测试'
-            }
-            test_type = test_type_map.get(test_type_raw, test_type_raw)
-            
-            timestamp = datetime.now().strftime("%H%M%S")
-            filename = f"{patient_name}-{test_type}-综合报告-{timestamp}.html"
-            
-            # 保存到本地
-            local_path = os.path.join(report_dir, filename)
-            with open(local_path, 'w', encoding='utf-8') as f:
-                f.write(html_content)
-            
-            self.log_ai_message(f"💾 HTML报告已保存到: {local_path}")
-            return local_path
-            
-        except Exception as e:
-            self.log_ai_message(f"[ERROR] HTML报告保存失败: {e}")
-            return None
+    def show_analysis_complete_dialog(self, data, path):
+        score = data.get("overall_score")
+        confidence = data.get("confidence")
+        score_text = f"{score:.1f}/100" if isinstance(score, (int, float)) else "无数据"
+        confidence_text = f"{confidence:.1%}" if isinstance(confidence, (int, float)) else "无数据"
+        risks = {"LOW": "低风险", "MEDIUM": "中风险", "HIGH": "高风险", "CRITICAL": "严重风险"}
+        risk_text = risks.get(data.get("risk_level"), data.get("risk_level") or "无数据")
+        title = "部分文件分析完成" if data["status"] == "PARTIAL" else "分析完成"
+        lines = [f"综合评分  {score_text}", f"风险等级  {risk_text}", f"置信度  {confidence_text}"]
+        for item in data.get("results", []):
+            if item.get("status") == "FAILED":
+                lines.append(f"分析失败  {item.get('filename', '')}（{item.get('error', '无详细信息')}）")
+        lines.extend(["", f"报告已保存到 {path}", "是否现在打开？"])
+        if messagebox.askyesno(title, "\n".join(lines)):
+            import webbrowser
+            webbrowser.open(Path(path).resolve().as_uri())
 
-    def get_analysis_result(self, analysis_id):
-        """调用sarcneuro-edge API获取分析详细结果"""
-        try:
-            import requests
-            
-            if not self.sarcneuro_service or not self.sarcneuro_service.is_running:
-                raise Exception("SarcNeuro Edge服务未运行")
-            
-            base_url = self.sarcneuro_service.base_url
-            
-            # 调用 /api/analysis/results/{analysis_id}
-            response = requests.get(
-                f"{base_url}/api/analysis/results/{analysis_id}",
-                timeout=30,
-                headers={"Content-Type": "application/json"}
-            )
-            
-            if response.status_code != 200:
-                raise Exception(f"获取分析结果失败: HTTP {response.status_code} - {response.text}")
-            
-            result = response.json()
-            if result.get('status') != 'success':
-                raise Exception(f"获取分析结果失败: {result.get('message', '未知错误')}")
-            
-            self.log_ai_message("[OK] 成功获取分析详细结果")
-            return result
-            
-        except requests.exceptions.Timeout:
-            raise Exception("获取分析结果请求超时")
-        except requests.exceptions.RequestException as e:
-            raise Exception(f"网络请求失败: {e}")
-        except Exception as e:
-            self.log_ai_message(f"[ERROR] 获取分析结果错误: {e}")
-            raise
-    
-    def show_analysis_complete_dialog(self, analysis_data, report_path, is_patient_linked=False):
-        """显示分析完成对话框
-        
-        Args:
-            analysis_data: 分析结果数据
-            report_path: 报告文件路径
-            is_patient_linked: 是否与患者账号关联（默认False，CSV导入时为False，检测会话时为True）
-        """
-        overall_score = analysis_data.get('overall_score', 0)
-        risk_level = analysis_data.get('risk_level', 'UNKNOWN')
-        confidence = analysis_data.get('confidence', 0)
-        
-        # 检查报告文件类型
-        import os
-        if report_path:
-            file_ext = os.path.splitext(report_path)[1].lower()
-            file_type = "报告" if file_ext == ".pdf" else "HTML报告" if file_ext == ".html" else "报告文件"
-            filename = os.path.basename(report_path)
-        else:
-            file_ext = ""
-            file_type = "分析报告"
-            filename = "未保存"
-        
-        message = f"""🧠 AI分析完成！
-
-[DATA] 分析结果:
-• 综合评分: {overall_score:.1f}/100
-• 风险等级: {risk_level}
-• 置信度: {confidence:.1%}
-
-[INFO] {file_type}已生成: {filename}
-
-是否立即打开报告文件？"""
-        
-        # 只有在与患者账号关联时才通知患者管理界面刷新列表状态
-        if is_patient_linked:
-            self.notify_patient_list_refresh()
-        
-        result = messagebox.askyesno("分析完成", message)
-        if result and report_path:
-            try:
-                import os
-                import subprocess
-                import platform
-                
-                if platform.system() == "Windows":
-                    os.startfile(report_path)  # Windows
-                elif platform.system() == "Darwin":
-                    subprocess.run(['open', report_path])  # macOS
-                else:
-                    subprocess.run(['xdg-open', report_path])  # Linux
-            except Exception as e:
-                messagebox.showinfo("打开文件", f"请手动打开报告文件:\n{report_path}")
-        elif result and not report_path:
-            messagebox.showinfo("提示", "报告文件未保存，请检查分析服务状态或重试分析")
-    
     def notify_patient_list_refresh(self):
         """通知患者管理界面刷新列表状态"""
         try:
@@ -3255,23 +2319,18 @@ class PressureSensorUI:
                 except:
                     pass
             
-            # 停止肌少症分析服务
-            if hasattr(self, 'sarcneuro_panel') and self.sarcneuro_panel:
-                try:
-                    if self.sarcneuro_panel.sarcneuro_service:
-                        self.sarcneuro_panel.sarcneuro_service.stop_service()
-                except:
-                    pass
-            
-            # 停止菜单栏的 SarcNeuro 服务
-            if hasattr(self, 'sarcneuro_service') and self.sarcneuro_service:
-                try:
-                    self.sarcneuro_service.stop_service()
-                except:
-                    pass
-            
-            print("[DEBUG] 开始停止连接...")
-            self.stop_connection()
+            if self._analysis_cancel is not None:
+                self._analysis_cancel.set()
+            services = {self.sarcneuro_service,
+                        getattr(getattr(self, "sarcneuro_panel", None), "sarcneuro_service", None)}
+            for service in services:
+                if service:
+                    threading.Thread(target=service.stop_service, name="analysis-service-stop",
+                                     daemon=False).start()
+            self.is_running = False
+            self._connection_request = -1
+            if self._connection_worker is not None:
+                self._connection_worker.close()
             print("[DEBUG] 调用root.quit()...")
             self.root.quit()
             print("[DEBUG] 调用root.destroy()...")
@@ -3313,48 +2372,7 @@ class PressureSensorUI:
     
     def get_all_today_sessions(self):
         """获取所有患者的当天会话"""
-        try:
-            # 获取所有患者
-            patients = db.get_all_patients()
-            today = datetime.now().strftime('%Y-%m-%d')
-            all_today_sessions = []
-            
-            print(f"[DEBUG] 检查当天会话，今天日期: {today}")
-            
-            for patient in patients:
-                sessions = db.get_patient_test_sessions(patient['id'])
-                print(f"[DEBUG] 患者 {patient['name']} 有 {len(sessions)} 个会话")
-                
-                for s in sessions:
-                    # 解析会话创建时间
-                    created_time = s['created_time']
-                    print(f"[DEBUG] 会话创建时间: {created_time}")
-                    
-                    # 处理ISO格式的时间
-                    if 'T' in created_time:
-                        session_date = created_time.split('T')[0]
-                    else:
-                        session_date = created_time.split(' ')[0] if ' ' in created_time else created_time
-                    
-                    print(f"[DEBUG] 解析的日期: {session_date}, 比较: {session_date == today}")
-                    
-                    if session_date == today:
-                        # 添加患者信息到会话
-                        s['patient_name'] = patient['name']
-                        s['patient_id'] = patient['id']
-                        s['patient_gender'] = patient['gender']
-                        s['patient_age'] = patient['age']
-                        all_today_sessions.append(s)
-            
-            print(f"[DEBUG] 找到 {len(all_today_sessions)} 个当天会话")
-            
-            # 按创建时间排序
-            all_today_sessions.sort(key=lambda x: x['created_time'], reverse=True)
-            return all_today_sessions
-            
-        except Exception as e:
-            print(f"[ERROR] 获取当天所有会话失败: {e}")
-            return []
+        return db.get_sessions_on_date(datetime.now().date())
     
     def create_session_manager_dialog(self, sessions):
         """创建检测会话管理对话框"""
@@ -4171,7 +3189,7 @@ class PressureSensorUI:
                     if messagebox.askyesno("检测完成", 
                                          f"患者 {self.current_patient['name']} 的检测已完成！\n\n"
                                          "是否要进行AI分析并生成报告？"):
-                        self.start_ai_analysis_for_session(current_session['id'])
+                        self.generate_report_for_session(current_session['id'])
                     
                 
                 elif current_session['status'] == 'interrupted':
@@ -4189,190 +3207,6 @@ class PressureSensorUI:
             
         except Exception as e:
             print(f"[ERROR] 检查检测完成状态失败: {e}")
-    
-    def start_ai_analysis_for_session(self, session_id):
-        """为指定会话启动AI分析"""
-        try:
-            # 临时设置会话ID用于分析
-            original_session = self.current_session
-            self.current_session = {'id': session_id}
-            
-            # 启动AI分析
-            self.start_ai_analysis()
-            
-            # 恢复原会话
-            self.current_session = original_session
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"启动AI分析失败：{e}")
-            print(f"[ERROR] 启动AI分析失败: {e}")
-    
-    def start_sarcneuro_analysis_for_session(self):
-        """使用SarcNeuro Edge API为检测会话进行分析"""
-        try:
-            # 启动服务（如果未启动）
-            if not self.sarcneuro_service.is_running:
-                self.log_ai_message("[START] 启动 SarcNeuro Edge 分析服务...")
-                if not self.sarcneuro_service.start_service():
-                    raise Exception("无法启动 SarcNeuro Edge 服务")
-            
-            # 获取会话的检测数据
-            session_steps = db.get_session_steps(self.current_session['id'])
-            if not session_steps:
-                raise Exception("没有找到检测数据")
-            
-            # 准备患者信息（与导入CSV相同的格式）
-            # 性别字段转换：中文转英文，匹配CSV导入的格式
-            gender_map = {'男': 'MALE', '女': 'FEMALE'}
-            patient_gender = gender_map.get(self.current_patient['gender'], self.current_patient['gender'])
-            
-            patient_info = {
-                'name': self.current_patient['name'],
-                'age': self.current_patient['age'],
-                'gender': patient_gender,  # 使用转换后的英文性别
-                'height': str(self.current_patient.get('height', '')),  # 转为字符串
-                'weight': str(self.current_patient.get('weight', '')),  # 转为字符串
-                'test_type': 'COMPREHENSIVE',
-                'test_names': [f"第{step['step_number']}步检测" for step in session_steps if step['status'] == 'completed']
-            }
-            
-            # 创建临时CSV文件用于上传
-            import tempfile
-            import csv
-            temp_files = []
-            
-            try:
-                missing_files = []  # 记录丢失的文件
-                for step in session_steps:
-                    if step['status'] == 'completed':
-                        if step['data_file_path'] and os.path.exists(step['data_file_path']):
-                            # 直接使用现有的CSV文件
-                            temp_files.append(step['data_file_path'])
-                            self.log_ai_message(f"[OK] 找到数据文件: {os.path.basename(step['data_file_path'])}")
-                        else:
-                            # 记录丢失的文件信息
-                            missing_files.append({
-                                'step_number': step['step_number'],
-                                'step_name': step['step_name'],
-                                'original_path': step['data_file_path']
-                            })
-                            self.log_ai_message(f"[WARN] 步骤{step['step_number']}数据文件丢失: {step['data_file_path'] or '未记录路径'}")
-                
-                # 如果有丢失的文件，询问用户是否手动选择
-                if missing_files:
-                    manually_selected_files = self.ask_for_missing_files(missing_files)
-                    if manually_selected_files:
-                        temp_files.extend(manually_selected_files)
-                
-                if not temp_files:
-                    raise Exception("没有有效的检测数据可供分析，请确保CSV数据文件存在")
-                
-                self.log_ai_message(f"[INFO] 准备上传 {len(temp_files)} 个检测数据文件到SarcNeuro Edge")
-                
-                # 读取CSV文件内容，准备上传数据
-                all_csv_data = []
-                for file_path in temp_files:
-                    try:
-                        with open(file_path, 'r', encoding='utf-8') as f:
-                            csv_content = f.read()
-                        all_csv_data.append({
-                            'filename': os.path.basename(file_path),
-                            'content': csv_content,
-                            'rows': len(csv_content.split('\n')) - 1  # 减去标题行
-                        })
-                        self.log_ai_message(f"[DATA] 读取文件: {os.path.basename(file_path)}")
-                    except Exception as e:
-                        self.log_ai_message(f"[ERROR] 读取文件失败 {file_path}: {e}")
-                        continue
-                
-                if not all_csv_data:
-                    raise Exception("无法读取检测数据文件")
-                
-                # 使用与导入CSV相同的上传逻辑
-                self.log_ai_message(f"[DEBUG 会话分析] 上传文件数量: {len(all_csv_data)}")
-                for i, csv_file in enumerate(all_csv_data):
-                    self.log_ai_message(f"[DEBUG 会话分析] 文件{i+1}: {csv_file['filename']} ({csv_file['rows']}行)")
-                self.log_ai_message(f"[DEBUG 会话分析] 患者信息: {patient_info}")
-                
-                # 为会话分析也创建loading对话框
-                result = self.send_multi_file_analysis_with_loading(all_csv_data, patient_info, "会话分析中")
-                
-                if result and result.get('status') == 'success':
-                    analysis_data = result['data']
-                    
-                    self.log_ai_message("[OK] AI分析完成！")
-                    
-                    # 显示分析结果摘要
-                    overall_score = analysis_data.get('overall_score', 0)
-                    risk_level = analysis_data.get('risk_level', 'UNKNOWN')
-                    confidence = analysis_data.get('confidence', 0)
-                    
-                    self.log_ai_message(f"[DATA] 综合评分: {overall_score:.1f}/100")
-                    self.log_ai_message(f"[WARN] 风险等级: {risk_level}")
-                    self.log_ai_message(f"🎯 置信度: {confidence:.1%}")
-                    
-                    # 首先检查 analysis_data 是否已包含报告URL（和CSV导入一样）
-                    report_url = analysis_data.get('report_url')
-                    if report_url:
-                        self.log_ai_message(f"📄 从分析结果获取到HTML报告链接: {report_url}")
-                        # 下载HTML内容并保存到我们的目录结构
-                        local_report_path = self.download_and_save_html_report(report_url, patient_info)
-                        if local_report_path:
-                            self.log_ai_message(f"📄 HTML报告已保存: {local_report_path}")
-                            # 显示成功对话框，传递本地报告路径（这是检测会话，与患者关联）
-                            self.show_analysis_complete_dialog(analysis_data, local_report_path, is_patient_linked=True)
-                        else:
-                            self.log_ai_message("[WARN] HTML报告保存失败")
-                            self.show_analysis_complete_dialog(analysis_data, None, is_patient_linked=True)
-                    else:
-                        # 如果 analysis_data 中没有报告URL，再尝试获取详细结果（备用方案）
-                        analysis_id = analysis_data.get('analysis_id')
-                        test_id = analysis_data.get('test_id')
-                        
-                        if analysis_id and test_id:
-                            self.log_ai_message(f"[INFO] 获取分析详细结果 (analysis_id: {analysis_id})")
-                            
-                            # 调用 /api/analysis/results/{analysis_id} 获取完整结果
-                            detailed_result = self.get_analysis_result(analysis_id)
-                            
-                            if detailed_result:
-                                # 详细记录返回的数据结构
-                                self.log_ai_message(f"[DEBUG] 详细结果字段: {list(detailed_result.keys())}")
-                                self.log_ai_message(f"[DEBUG] report_url: {detailed_result.get('report_url')}")
-                                self.log_ai_message(f"[DEBUG] comprehensive_report_url: {detailed_result.get('comprehensive_report_url')}")
-                                
-                                # 检查是否已有报告URL (优先检查report_url，否则检查comprehensive_report_url)
-                                report_url = detailed_result.get('report_url') or detailed_result.get('comprehensive_report_url')
-                                if report_url:
-                                    self.log_ai_message(f"📄 获取到HTML报告链接: {report_url}")
-                                    # 下载HTML内容并保存到我们的目录结构
-                                    local_report_path = self.download_and_save_html_report(report_url, patient_info)
-                                    if local_report_path:
-                                        self.log_ai_message(f"📄 HTML报告已保存: {local_report_path}")
-                                        # 显示成功对话框，传递本地报告路径（这是检测会话，与患者关联）
-                                        self.show_analysis_complete_dialog(analysis_data, local_report_path, is_patient_linked=True)
-                                    else:
-                                        self.log_ai_message("[WARN] HTML报告保存失败")
-                                        self.show_analysis_complete_dialog(analysis_data, None, is_patient_linked=True)
-                                else:
-                                    self.log_ai_message("[WARN] 未找到报告链接")
-                                    self.show_analysis_complete_dialog(analysis_data, None, is_patient_linked=True)
-                            else:
-                                raise Exception("无法获取分析详细结果")
-                        else:
-                            self.log_ai_message("[WARN] 分析结果中缺少必要的ID信息")
-                            self.show_analysis_complete_dialog(analysis_data, None, is_patient_linked=True)
-                else:
-                    raise Exception(f"分析失败: {result.get('message', '未知错误')}")
-                        
-            finally:
-                # 注意：这里不需要清理文件，因为我们使用的是实际的数据文件
-                # 如果以后需要创建临时文件，可以在这里添加清理逻辑
-                pass
-                        
-        except Exception as e:
-            self.log_ai_message(f"[ERROR] SarcNeuro Edge分析失败: {e}")
-            raise
     
     def ask_for_missing_files(self, missing_files):
         """询问用户手动选择丢失的CSV文件"""
@@ -4400,162 +3234,35 @@ class PressureSensorUI:
         if not file_paths:
             return []
         
-        selected_files = []
-        
-        # 如果选择的文件数量不匹配，给出提示
-        if len(file_paths) != len(missing_files):
-            msg = f"您选择了 {len(file_paths)} 个文件，但缺失 {len(missing_files)} 个文件。\n\n是否继续使用已选择的文件？未匹配的步骤将被跳过。"
-            if not messagebox.askyesno("文件数量不匹配", msg):
-                return self.ask_for_missing_files(missing_files)  # 重新选择
-        
-        # 验证每个选择的文件并分配给对应步骤
-        for i, file_path in enumerate(file_paths):
-            if i >= len(missing_files):
-                break  # 超出缺失文件数量
-                
-            missing_file = missing_files[i]
-            
-            try:
-                # 简单验证CSV文件格式
-                import pandas as pd
-                df = pd.read_csv(file_path)
-                if 'data' not in df.columns:
-                    self.log_ai_message(f"[WARN] 文件 {os.path.basename(file_path)} 缺少'data'列，但仍将使用")
-                
-                selected_files.append(file_path)
-                self.log_ai_message(f"[OK] 手动选择文件: {os.path.basename(file_path)} -> 步骤{missing_file['step_number']}({missing_file['step_name']})")
-                
-            except Exception as e:
-                self.log_ai_message(f"[ERROR] 无法读取文件 {os.path.basename(file_path)}: {e}")
-                # 询问是否跳过此文件
-                if messagebox.askyesno("文件读取错误", f"无法读取文件 {os.path.basename(file_path)}：\n{e}\n\n是否跳过此文件？"):
-                    continue
-                else:
-                    return self.ask_for_missing_files(missing_files)  # 重新选择所有文件
-        
-        return selected_files
-    
+        return list(file_paths[:missing_count])
+
     def generate_report_for_patient(self):
-        """为当前选中的患者生成报告"""
-        try:
-            # 防止重复点击
-            if hasattr(self, '_generating_report') and self._generating_report:
-                messagebox.showwarning("提示", "正在生成报告中，请勿重复点击")
-                return
-            
-            # 检查是否选中了患者
-            if not self.current_patient:
-                messagebox.showwarning("提示", "请先选择一个患者")
-                return
-            
-            # 查找该患者的已完成检测会话
-            completed_sessions = self.get_patient_completed_sessions(self.current_patient['id'])
-            
-            if not completed_sessions:
-                messagebox.showwarning("提示", f"患者 {self.current_patient['name']} 还没有完成的检测记录")
-                return
-            
-            # 如果有多个完成的会话，让用户选择
-            if len(completed_sessions) > 1:
-                session_id = self.select_session_for_report(completed_sessions)
-                if not session_id:
-                    return  # 用户取消选择
-            else:
-                session_id = completed_sessions[0]['id']
-            
-            # 设置生成标志并禁用按钮
-            self._generating_report = True
-            self.generate_report_btn.config(state="disabled", text="📊 生成中...")
-            
-            # 为选中的会话生成报告
-            self.generate_report_for_session(session_id)
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"生成报告失败：{e}")
-            print(f"[ERROR] 生成报告失败: {e}")
-        finally:
-            # 恢复按钮状态
-            self._generating_report = False
-            if hasattr(self, 'generate_report_btn'):
-                self.generate_report_btn.config(state="normal", text="📊 生成报告")
-    
+        if not self.current_patient:
+            messagebox.showwarning("生成报告", "请先选择患者。")
+            return
+        self.generate_report_for_patient_id(self.current_patient["id"])
+
     def generate_report_for_patient_id(self, patient_id):
-        """为指定患者ID生成报告"""
-        try:
-            # 获取患者信息
-            patient = db.get_patient_by_id(patient_id)
-            if not patient:
-                messagebox.showerror("错误", "未找到指定的患者")
-                return
-            
-            # 查找该患者的已完成检测会话
-            completed_sessions = self.get_patient_completed_sessions(patient_id)
-            
-            if not completed_sessions:
-                messagebox.showwarning("提示", f"患者 {patient['name']} 还没有完成的检测记录")
-                return
-            
-            # 如果有多个完成的会话，让用户选择
-            if len(completed_sessions) > 1:
-                session_id = self.select_session_for_report(completed_sessions)
-                if not session_id:
-                    return  # 用户取消选择
-            else:
-                session_id = completed_sessions[0]['id']
-            
-            # 临时设置为当前患者以便生成报告
-            original_patient = self.current_patient
-            self.current_patient = patient
-            
-            try:
-                # 为选中的会话生成报告
-                self.generate_report_for_session(session_id)
-            finally:
-                # 恢复原患者
-                self.current_patient = original_patient
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"生成报告失败：{e}")
-            print(f"[ERROR] 生成报告失败: {e}")
-    
+        sessions = self.get_patient_completed_sessions(patient_id)
+        if not sessions:
+            messagebox.showinfo("生成报告", "该患者没有可生成报告的已完成检测。")
+            return
+        session_id = sessions[0]["id"] if len(sessions) == 1 else self.select_session_for_report(sessions)
+        if session_id is not None:
+            self.generate_report_for_session(session_id)
+
     def get_patient_completed_sessions(self, patient_id):
-        """获取患者的已完成检测会话"""
-        try:
-            conn = sqlite3.connect(db.db_path)
-            cursor = conn.cursor()
-            
-            # 查询已完成的检测会话
-            cursor.execute('''
-                SELECT s.*, 
-                       COUNT(st.id) as total_steps,
-                       COUNT(CASE WHEN st.status = 'completed' THEN 1 END) as completed_steps
-                FROM test_sessions s
-                LEFT JOIN test_steps st ON s.id = st.session_id
-                WHERE s.patient_id = ? AND s.status = 'completed'
-                GROUP BY s.id
-                HAVING completed_steps >= 3
-                ORDER BY s.created_time DESC
-            ''', (patient_id,))
-            
-            sessions = []
-            for row in cursor.fetchall():
-                sessions.append({
-                    'id': row[0],
-                    'patient_id': row[1], 
-                    'session_name': row[2],
-                    'status': row[3],
-                    'created_time': row[4],
-                    'total_steps': row[6],
-                    'completed_steps': row[7]
-                })
-            
-            conn.close()
-            return sessions
-            
-        except Exception as e:
-            print(f"[ERROR] 查询已完成会话失败: {e}")
-            return []
-    
+        from contextlib import closing
+        with closing(sqlite3.connect(db.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT s.id, s.session_name, s.created_time, COUNT(st.id) AS completed_steps
+                FROM test_sessions AS s JOIN test_steps AS st ON st.session_id = s.id
+                WHERE s.patient_id = ? AND s.status = 'completed' AND st.status = 'completed'
+                GROUP BY s.id HAVING COUNT(st.id) >= 3 ORDER BY s.created_time DESC, s.id DESC
+            """, (patient_id,))
+            return [dict(row) for row in rows]
+
     def select_session_for_report(self, sessions):
         """让用户选择要生成报告的检测会话"""
         # 创建选择对话框
@@ -4622,22 +3329,30 @@ class PressureSensorUI:
         return selected_session_id
     
     def generate_report_for_session(self, session_id):
-        """为指定的检测会话生成报告"""
-        try:
-            # 临时设置会话ID和患者信息
-            original_session = self.current_session
-            self.current_session = {'id': session_id}
-            
-            # 启动AI分析（会调用SarcNeuro Edge API）
-            self.start_ai_analysis()
-            
-            # 恢复原会话
-            self.current_session = original_session
-            
-        except Exception as e:
-            self.current_session = original_session  # 确保恢复原会话
-            raise
-    
+        """Resolve patient and files together, independently of the current UI selection."""
+        session = db.get_test_session_by_id(session_id)
+        patient = db.get_patient_by_id(session["patient_id"]) if session else None
+        if not patient:
+            messagebox.showerror("无法生成报告", "未找到该会话的患者档案。")
+            return
+        paths = []
+        missing = []
+        for step in db.get_session_steps(session_id):
+            if step["status"] != "completed":
+                continue
+            path = step.get("data_file_path")
+            if path and os.path.isfile(path):
+                paths.append(path)
+            else:
+                missing.append(step)
+        replacements = self.ask_for_missing_files(missing) if missing else []
+        paths.extend(replacements)
+        if not paths:
+            messagebox.showwarning("无法生成报告", "本次检测没有可用的数据文件。")
+            return
+        missing_names = [s["step_name"] for s in missing[len(replacements):]]
+        self._start_report_job(paths, patient, session_id, missing_names)
+
     def add_log(self, message):
         """添加日志信息（如果有日志控件的话）"""
         try:
@@ -4657,26 +3372,11 @@ class PressureSensorUI:
     
     # ==================== AI分析和报告生成 ====================
     def start_ai_analysis(self):
-        """开始AI分析并生成报告"""
-        try:
-            if not self.current_session or not self.current_patient:
-                messagebox.showerror("错误", "没有有效的检测会话或患者信息")
-                return
-            
-            # 检查是否有可用的AI分析服务
-            if not SARCNEURO_AVAILABLE or not self.sarcneuro_service:
-                messagebox.showwarning("AI服务不可用", 
-                                     "AI分析服务不可用，无法生成智能报告。\n\n"
-                                     "您可以手动导出检测数据进行分析。")
-                return
-            
-            # 只使用SarcNeuro Edge API进行分析
-            self.start_sarcneuro_analysis_for_session()
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"AI分析失败：{e}")
-            print(f"[ERROR] AI分析失败: {e}")
-    
+        if self.current_session:
+            self.generate_report_for_session(self.current_session["id"])
+        else:
+            messagebox.showwarning("生成报告", "请先选择检测会话。")
+
     def open_website(self):
         """打开官方网站"""
         import webbrowser
@@ -4709,4 +3409,4 @@ def main():
     print("[DEBUG] mainloop结束，程序退出")
 
 if __name__ == "__main__":
-    main() 
+    main()

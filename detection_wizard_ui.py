@@ -7,11 +7,102 @@
 
 import tkinter as tk
 from tkinter import ttk, messagebox
+import csv
+import json
+import queue
+import re
 import threading
 import time
-import os
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
+from data_processor import DataProcessor
 from sarcopenia_database import db
+
+
+class StepRecorder:
+    """接收线程仅入队。工作线程负责逐帧转换、写文件并在结束时关闭文件。"""
+
+    def __init__(self, path, interface, device_info):
+        self.path = path
+        self.partial_path = path.with_suffix('.csv.partial')
+        self.interface = interface
+        self.generation = interface.connection_generation
+        self.pair_drops_at_start = sum(interface.pair_dropped.copy().values())
+        rows, cols = map(int, device_info['array_size'].split('x'))
+        self.processor = DataProcessor(rows, cols)
+        self.single_port = device_info.get('com_ports', 1) == 1
+        self.started_at = datetime.now()
+        self.started_monotonic = time.monotonic()
+        self.frames = queue.Queue(maxsize=512)
+        self.stopping = threading.Event()
+        self.done = threading.Event()
+        self.rows = 0
+        self.error = None
+        self.commit_requested = False
+        self.worker = threading.Thread(target=self._write, name='step-csv-writer', daemon=False)
+
+    def start(self):
+        self.worker.start()
+        self.interface.set_frame_listener(self.accept)
+
+    def accept(self, frame):
+        if self.error or self.stopping.is_set() or frame['captured_monotonic'] < self.started_monotonic:
+            return
+        if frame['connection_generation'] != self.generation:
+            self.error = "采集中设备重新连接，请重新执行此步"
+            return
+        try:
+            self.frames.put_nowait(frame)
+        except queue.Full:
+            self.error = "写入队列已满，未能保存全部采集帧，请重新执行此步"
+
+    def stop(self, complete=False):
+        self.interface.set_frame_listener(None)
+        self.pair_drops = max(0, sum(self.interface.pair_dropped.copy().values()) - self.pair_drops_at_start)
+        self.commit_requested = complete
+        self.stopping.set()
+
+    def _write(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.partial_path.open('x', newline='', encoding='utf-8') as output:
+                writer = csv.writer(output)
+                writer.writerow(['time', 'max', 'timestamp', 'area', 'press', 'data'])
+                while not self.stopping.is_set() or not self.frames.empty():
+                    try:
+                        frame = self.frames.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if len(frame['data']) != self.processor.total_points:
+                        raise ValueError("收到的帧尺寸与本步骤配置不符")
+                    if self.single_port:
+                        result = self.processor.process_frame_data(frame)
+                        if 'error' in result:
+                            raise ValueError(result['error'])
+                        matrix = result['matrix_2d']
+                        stats = result['statistics']
+                    else:
+                        # 多口接口已逐板完成 JQ 与横向拼接，包括旧版三口步道。
+                        values, _ = self.processor.prepare_data(frame['data'])
+                        matrix = values.reshape(self.processor.array_rows, self.processor.array_cols)
+                        stats = self.processor.calculate_statistics(matrix)
+                    elapsed = frame['captured_monotonic'] - self.started_monotonic
+                    timestamp = self.started_at + timedelta(seconds=elapsed)
+                    wall_time = frame.get('timestamp') or timestamp.strftime('%H:%M:%S.%f')[:-3]
+                    csv_timestamp = f"{timestamp:%Y/%m/%d} {wall_time.replace('.', ':')}"
+                    values = matrix.ravel().tolist()
+                    writer.writerow((elapsed, stats['max_value'], csv_timestamp,
+                                     stats['contact_area'], stats['sum_value'], json.dumps(values, separators=(',', ':'))))
+                    self.rows += 1
+            if self.commit_requested and not self.error and self.rows:
+                self.partial_path.rename(self.path)
+            elif not self.rows:
+                self.partial_path.unlink()
+        except Exception as exc:
+            self.error = f"保存检测数据失败：{exc}"
+        finally:
+            self.done.set()
+
 
 class DetectionWizardDialog:
     """检测向导对话框 - 翻页式6步检测"""
@@ -31,51 +122,15 @@ class DetectionWizardDialog:
         self.session_info = session_info
         self.total_steps = 6
         
-        # 从会话信息中恢复当前步骤
-        if session_info and 'id' in session_info:
-            # 获取已完成的步骤信息
-            session_steps = db.get_session_steps(session_info['id'])
-            
-            print(f"[DEBUG] 会话步骤数据: {len(session_steps)} 个步骤")
-            for step in session_steps:
-                print(f"[DEBUG] 步骤{step['step_number']}: {step['step_name']} - 状态: {step['status']}")
-            
-            # 找到最后一个已完成步骤的下一步
-            last_completed_step = 0
-            for step in session_steps:
-                if step['status'] == 'completed':
-                    last_completed_step = max(last_completed_step, step['step_number'])
-            
-            # 如果有已完成的步骤，从下一步开始；否则从第1步开始
-            if last_completed_step > 0 and last_completed_step < self.total_steps:
-                self.current_step = last_completed_step + 1
-            elif last_completed_step >= self.total_steps:
-                # 所有步骤都完成了
-                self.current_step = self.total_steps
-            else:
-                self.current_step = 1
-            
-            print(f"[DEBUG] 恢复会话：最后完成步骤={last_completed_step}, 当前步骤={self.current_step}")
-            
-            # 恢复已完成步骤的结果
-            self.step_results = {}
-            for step in session_steps:
-                if step['status'] == 'completed':
-                    self.step_results[step['step_number']] = {
-                        'status': 'completed',
-                        'data_file': step.get('data_file', ''),
-                        'start_time': step.get('start_time', ''),
-                        'end_time': step.get('end_time', '')
-                    }
-        else:
-            print(f"[DEBUG] 新建会话，从第1步开始")
-            self.current_step = 1
-            self.step_results = {}
+        steps = db.get_session_steps(session_info['id'])
+        self.step_ids = {step['step_number']: step['id'] for step in steps}
+        self.step_results = {step['step_number']: step for step in steps if step['status'] == 'completed'}
+        self.current_step = next((n for n in range(1, self.total_steps + 1) if n not in self.step_results), self.total_steps)
         self.is_running = False
-        self.start_time = None
-        self.timer_thread = None
-        self.auto_finish = False
-        self._recording_data = False  # CSV数据记录状态
+        self.recorder = None
+        self._callback = None
+        self._finishing = False
+        self._waiting_device = False
         
         # 将自己注册到主界面作为活动检测向导
         if self.main_ui and hasattr(self.main_ui, '_active_detection_wizard'):
@@ -153,6 +208,7 @@ class DetectionWizardDialog:
         
         # 绑定关闭事件
         self.dialog.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.dialog.bind("<Destroy>", self._on_destroy, add="+")
         
         # 居中显示并显示窗口
         self.center_window()
@@ -347,530 +403,236 @@ class DetectionWizardDialog:
         self.time_progress['value'] = 0
         self.data_info_label.config(text="📊 数据记录：未开始")
         
-        # 更新按钮状态
         self.prev_btn.config(state="normal" if self.current_step > 1 else "disabled")
-        
-        # 检查当前步骤是否已完成，决定下一步按钮状态
-        if self.current_step in self.step_results and self.step_results[self.current_step]['status'] == 'completed':
-            # 如果当前步骤已完成，可以进入下一步
-            self.next_btn.config(state="normal" if self.current_step < self.total_steps else "disabled")
-            self.start_btn.config(state="disabled", text="✅ 已完成")
-            self.finish_btn.config(state="disabled")
-        else:
-            # 未完成的步骤
-            self.next_btn.config(state="disabled")
-            # 如果设备未配置，禁用开始按钮
-            if not device_configured:
-                self.start_btn.config(state="disabled", text="❌ 设备未配置")
-            else:
-                self.start_btn.config(state="normal", text="🚀 开始检测")
-            self.finish_btn.config(state="disabled")
-        
-        # 重置运行状态
-        self.is_running = False
-        self.start_time = None
-        self.auto_finish = step_config.get('auto_finish', False)
-    
+        completed = self.current_step in self.step_results
+        self.next_btn.config(text="完成检测" if self.current_step == self.total_steps else "下一步 ▶️",
+                             state="normal" if completed else "disabled")
+        self.start_btn.config(text="✅ 已完成" if completed else "🚀 开始检测",
+                              state="normal" if device_configured and not completed else "disabled")
+        self.finish_btn.config(state="disabled")
+        if completed:
+            self.status_label.config(text="✅ 步骤已完成")
+
+    def _device_key(self):
+        return {'坐垫': 'cushion', '脚垫': 'footpad', '步道': 'walkway_dual'}[self.steps_config[self.current_step]['device']]
+
     def check_device_configured(self):
-        """检查当前步骤所需设备是否已配置"""
-        try:
-            # 获取当前步骤的设备类型
-            step_device_map = {
-                1: '坐垫',   # 静坐检测
-                2: '坐垫',   # 起坐测试  
-                3: '脚垫',   # 静态站立
-                4: '脚垫',   # 前后脚站立
-                5: '脚垫',   # 双脚前后站立
-                6: '步道'    # 4.5米步道折返
-            }
-            
-            current_device_type = step_device_map.get(self.current_step, '未知')
-            
-            # 检查设备管理器中的设备配置
-            if hasattr(self.main_ui, 'device_manager') and self.main_ui.device_manager:
-                device_manager = self.main_ui.device_manager
-                
-                # 设备类型映射到配置键
-                device_type_mapping = {
-                    '坐垫': 'cushion',
-                    '脚垫': 'footpad', 
-                    '步道': 'walkway_dual'
-                }
-                
-                required_device_key = device_type_mapping.get(current_device_type)
-                if required_device_key and required_device_key in device_manager.devices:
-                    return True, current_device_type
-                else:
-                    return False, current_device_type
-            
-            return False, current_device_type
-            
-        except Exception as e:
-            print(f"[ERROR] 检查设备配置失败: {e}")
-            return False, "未知"
-    
+        name = self.steps_config[self.current_step]['device']
+        configured = self.main_ui is not None and self._device_key() in self.main_ui.device_manager.devices
+        return configured, name
+
+    def _ready_interface(self):
+        ui = self.main_ui
+        if (ui and ui.device_manager.current_device == self._device_key() and ui.is_running
+                and ui.serial_interface and ui.serial_interface.is_connected()):
+            return ui.serial_interface
+        return None
+
+    def _cancel_callback(self):
+        if self._callback is not None:
+            self.dialog.after_cancel(self._callback)
+            self._callback = None
+
+    def _schedule(self, delay, action):
+        self._cancel_callback()
+        def invoke():
+            self._callback = None
+            action()
+        self._callback = self.dialog.after(delay, invoke)
+
     def start_current_step(self):
-        """开始当前步骤"""
-        try:
-            # 检查设备配置
-            device_configured, device_type = self.check_device_configured()
-            if not device_configured:
-                messagebox.showerror(
-                    "设备未配置",
-                    f"当前步骤需要使用【{device_type}】设备，但尚未配置。\n\n"
-                    f"请先在设备管理中配置{device_type}设备后再开始检测。\n\n"
-                    f"检测向导将关闭。"
-                )
-                # 更新会话状态并关闭检测向导
-                self.on_device_error_close()
-                self.dialog.destroy()
-                return
-            
-            self.is_running = True
-            self.start_time = datetime.now()
-            
-            # 更新数据库
-            session_steps = db.get_session_steps(self.session_info['id'])
-            step_id = None
-            for step in session_steps:
-                if step['step_number'] == self.current_step:
-                    step_id = step['id']
-                    break
-            
-            if step_id:
-                db.update_test_step_status(
-                    step_id, 
-                    'in_progress', 
-                    start_time=self.start_time.isoformat()
-                )
-            
-            # 更新界面状态
-            self.status_label.config(text="🔄 检测进行中", foreground="#ff9800")
-            self.start_btn.config(state="disabled")
-            self.finish_btn.config(state="normal")
-            self.data_info_label.config(text="📊 数据记录：进行中...")
-            
-            # 创建数据文件
-            self.create_data_file()
-            
-            # 告诉主界面当前步骤正在运行，需要记录数据
-            self._recording_data = True
-            
-            # 启动计时器
-            self.start_timer()
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"开始检测失败：{e}")
-            print(f"[ERROR] 开始检测失败: {e}")
-    
-    def pause_current_step(self):
-        """暂停当前步骤"""
-        if self.is_running:
-            self.is_running = False
-            self.pause_btn.config(text="▶️ 继续")
-            self.status_label.config(text="⏸️ 检测暂停", foreground="#2196f3")
-            self.data_info_label.config(text="📊 数据记录：已暂停")
-        else:
-            self.is_running = True
-            self.pause_btn.config(text="⏸️ 暂停")
-            self.status_label.config(text="🔄 检测进行中", foreground="#ff9800")
-            self.data_info_label.config(text="📊 数据记录：进行中...")
-    
-    def finish_current_step(self):
-        """完成当前步骤"""
-        try:
-            self.is_running = False
-            end_time = datetime.now()
-            
-            # 停止数据记录
-            self._recording_data = False
-            
-            # 更新数据库
-            session_steps = db.get_session_steps(self.session_info['id'])
-            step_id = None
-            for step in session_steps:
-                if step['step_number'] == self.current_step:
-                    step_id = step['id']
-                    break
-            
-            if step_id:
-                data_file_path = getattr(self, 'current_data_file', None)
-                db.update_test_step_status(
-                    step_id, 
-                    'completed', 
-                    data_file_path=data_file_path,
-                    end_time=end_time.isoformat(),
-                    notes=f"手动完成，用时：{(end_time - self.start_time).seconds}秒"
-                )
-            
-            # 记录结果
-            self.step_results[self.current_step] = {
-                'status': 'completed',
-                'start_time': self.start_time,
-                'end_time': end_time,
-                'data_file': getattr(self, 'current_data_file', None)
-            }
-            
-            # 更新界面状态
-            self.status_label.config(text="✅ 步骤完成", foreground="#4caf50")
-            self.time_progress['value'] = self.time_progress['maximum']
-            self.data_info_label.config(text=f"📊 数据记录：已保存 {getattr(self, 'current_data_file', 'N/A')}")
-            
-            # 更新按钮状态
-            self.start_btn.config(state="disabled")
-            self.finish_btn.config(state="disabled")
-            
-            # 启用下一步按钮或显示完成
-            if self.current_step < self.total_steps:
-                self.next_btn.config(state="normal")
-                
-                # 检查是否是自动完成
-                if hasattr(self, '_auto_finishing') and self._auto_finishing:
-                    # 自动完成时直接跳转到下一步，不询问
-                    self.dialog.after(500, self.auto_next_step)
-                else:
-                    # 手动完成时询问是否自动跳转到下一步
-                    if messagebox.askyesno("步骤完成", f"第{self.current_step}步检测完成！\n\n是否自动进入下一步？"):
-                        # 延迟500ms后自动跳转到下一步
-                        self.dialog.after(500, self.auto_next_step)
+        if self.recorder or self._waiting_device or self._finishing or self.current_step in self.step_results:
+            return
+        configured, name = self.check_device_configured()
+        if not configured or not self.main_ui.select_device_for_step(self._device_key()):
+            messagebox.showwarning("设备未就绪", f"请检查{name}的设备配置。", parent=self.dialog)
+            return
+        self.start_btn.config(state="disabled")
+        self.status_label.config(text=f"正在连接{name}…")
+        self._waiting_device = True
+        deadline = time.monotonic() + 15
+        def check():
+            interface = self._ready_interface()
+            if interface:
+                self._waiting_device = False
+                self._begin_recording(interface)
+            elif self.main_ui.device_connection_state == 'failed' or time.monotonic() >= deadline:
+                self._waiting_device = False
+                self.update_step_content()
+                reason = self.main_ui.device_connection_error or "连接超时"
+                messagebox.showwarning("设备未就绪", f"{name}：{reason}，请检查后重试。", parent=self.dialog)
             else:
-                messagebox.showinfo("检测完成", "🎉 所有检测步骤已完成！\n\n即将生成分析报告。")
-                self.complete_all_steps()
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"完成步骤失败：{e}")
-            print(f"[ERROR] 完成步骤失败: {e}")
-    
-    def skip_current_step(self):
-        """跳过当前步骤"""
-        if messagebox.askyesno("确认跳过", f"确定要跳过第{self.current_step}步检测吗？"):
-            try:
-                # 更新数据库
-                session_steps = db.get_session_steps(self.session_info['id'])
-                step_id = None
-                for step in session_steps:
-                    if step['step_number'] == self.current_step:
-                        step_id = step['id']
-                        break
-                
-                if step_id:
-                    db.update_test_step_status(
-                        step_id, 
-                        'skipped', 
-                        notes="用户选择跳过此步骤"
-                    )
-                
-                # 记录结果
-                self.step_results[self.current_step] = {
-                    'status': 'skipped',
-                    'start_time': None,
-                    'end_time': None,
-                    'data_file': None
-                }
-                
-                # 停止当前计时
-                self.is_running = False
-                
-                # 下一步或完成
-                if self.current_step < self.total_steps:
-                    self.next_step()
-                else:
-                    self.complete_all_steps()
-                    
-            except Exception as e:
-                messagebox.showerror("错误", f"跳过步骤失败：{e}")
-                print(f"[ERROR] 跳过步骤失败: {e}")
-    
-    def prev_step(self):
-        """上一步"""
-        if self.current_step > 1:
-            if self.is_running:
-                if not messagebox.askyesno("确认", "当前步骤正在进行中，确定要返回上一步吗？"):
-                    return
-                self.is_running = False
-            
-            self.current_step -= 1
+                self._schedule(100, check)
+        check()
+
+    def _begin_recording(self, interface):
+        now = datetime.now()
+        config = self.steps_config[self.current_step]
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', self.patient_info['name'])
+        filename = f"{name}-第{self.current_step}步-{config['name']}-{now:%Y%m%d_%H%M%S_%f}.csv"
+        path = Path('tmp') / now.date().isoformat() / 'detection_data' / filename
+        try:
+            if not db.update_test_step_status(self.step_ids[self.current_step], 'in_progress', start_time=now.isoformat()):
+                raise RuntimeError("无法更新步骤状态")
+            self.recorder = StepRecorder(path, interface, self.main_ui.device_manager.get_current_device_info())
+            self.recorder.start()
+        except Exception as exc:
+            if self.recorder:
+                self.recorder.stop()
+                self.recorder = None
+            if self.current_step in self.step_ids:
+                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
             self.update_step_content()
-    
+            messagebox.showerror("开始检测失败", str(exc), parent=self.dialog)
+            return
+        self.is_running = True
+        self.status_label.config(text="🔄 检测进行中")
+        self.finish_btn.config(state="normal")
+        self.data_info_label.config(text="正在记录设备帧")
+        self._timer_tick()
+
+    def _device_lost(self):
+        interface = self._ready_interface()
+        return interface is not self.recorder.interface or interface.connection_generation != self.recorder.generation
+
+    def _timer_tick(self):
+        recorder = self.recorder
+        if not self.is_running or not recorder:
+            return
+        if self._device_lost():
+            recorder.error = recorder.error or "设备连接已中断，请重新执行此步"
+        if recorder.error:
+            self.finish_current_step()
+            return
+        elapsed = int(time.monotonic() - recorder.started_monotonic)
+        config = self.steps_config[self.current_step]
+        remaining = max(0, config['duration'] - elapsed)
+        self.elapsed_label.config(text=f"{elapsed//60:02d}:{elapsed%60:02d}")
+        self.remaining_label.config(text=f"{remaining//60:02d}:{remaining%60:02d}")
+        self.time_progress['value'] = min(config['duration'], elapsed)
+        if remaining == 0 and config['auto_finish']:
+            self.finish_current_step(automatic=True)
+        else:
+            self._schedule(250, self._timer_tick)
+
+    def _drain_recording(self, complete, on_done):
+        """先摘除当前设备的回调，等待后台写盘收尾，再执行导航或提交步骤。"""
+        self._cancel_callback()
+        self._waiting_device = False
+        recorder = self.recorder
+        if recorder is None:
+            on_done(None)
+            return
+        self._finishing = True
+        self.is_running = False
+        self.prev_btn.config(state="disabled")
+        self.next_btn.config(state="disabled")
+        self.finish_btn.config(state="disabled")
+        self.status_label.config(text="正在保存采集数据…")
+        recorder.stop(complete)
+        def check():
+            if not recorder.done.is_set():
+                self._schedule(25, check)
+                return
+            self.recorder = None
+            self._finishing = False
+            on_done(recorder)
+        check()
+
+    def finish_current_step(self, automatic=False):
+        if not self.is_running or self._finishing:
+            return
+        if self._device_lost():
+            self.recorder.error = self.recorder.error or "设备连接已中断，请重新执行此步"
+        def saved(recorder):
+            if recorder.error or not recorder.rows:
+                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
+                self.update_step_content()
+                messagebox.showwarning("请重新检测", recorder.error or "未收到压力帧，请检查设备后重新执行此步。", parent=self.dialog)
+                return
+            notes = f"已保存 {recorder.rows} 帧，未配对帧 {recorder.pair_drops}"
+            if not db.update_test_step_status(self.step_ids[self.current_step], 'completed',
+                    data_file_path=str(recorder.path), end_time=datetime.now().isoformat(), notes=notes):
+                self.update_step_content()
+                messagebox.showerror("保存步骤失败", f"数据已写入 {recorder.path}，会话进度未保存。", parent=self.dialog)
+                return
+            self.step_results[self.current_step] = {'status': 'completed', 'data_file_path': str(recorder.path)}
+            self.update_step_content()
+            self.data_info_label.config(text=notes)
+            if self.current_step == self.total_steps:
+                self.complete_all_steps()
+            elif automatic or messagebox.askyesno("步骤完成", "是否进入下一步？", parent=self.dialog):
+                self._schedule(500, self.next_step)
+        self._drain_recording(True, saved)
+
+    def _leave_step(self, action):
+        if self._finishing:
+            return
+        if self.is_running:
+            # 模态确认框仍运行 Tk 事件循环。暂停计时，避免确认期间自动完成并跳页。
+            self._cancel_callback()
+            if not messagebox.askyesno("离开检测", "本步采集尚未完成，确定离开并保留已完成的步骤？", parent=self.dialog):
+                self._timer_tick()
+                return
+        def left(recorder):
+            if recorder:
+                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
+            action()
+        self._drain_recording(False, left)
+
+    def prev_step(self):
+        if self.current_step > 1:
+            def previous():
+                self.current_step -= 1
+                self.update_step_content()
+            self._leave_step(previous)
+
     def next_step(self):
-        """下一步"""
-        if self.current_step < self.total_steps:
+        if self._finishing or self.current_step not in self.step_results:
+            return
+        self._cancel_callback()
+        if self.current_step == self.total_steps:
+            self.complete_all_steps()
+        else:
             self.current_step += 1
             self.update_step_content()
-    
+
     def complete_all_steps(self):
-        """完成所有步骤"""
-        try:
-            # 更新会话状态
-            db.update_test_session_progress(
-                self.session_info['id'], 
-                self.total_steps, 
-                'completed'
-            )
-            
-            messagebox.showinfo("检测完成", 
-                              f"患者 {self.patient_info['name']} 的检测已全部完成！\n\n"
-                              f"完成步骤：{len([r for r in self.step_results.values() if r['status'] == 'completed'])}/{self.total_steps}\n"
-                              "是否要进行AI分析并生成报告？")
-            
+        missing = next((n for n in range(1, self.total_steps + 1) if n not in self.step_results), None)
+        if missing:
+            self.current_step = missing
+            self.update_step_content()
+            return
+        if db.update_test_session_progress(self.session_info['id'], self.total_steps, 'completed'):
             self.dialog.destroy()
-            
-        except Exception as e:
-            messagebox.showerror("错误", f"完成检测失败：{e}")
-            print(f"[ERROR] 完成检测失败: {e}")
-    
+        else:
+            messagebox.showerror("保存进度失败", "请重试完成检测。", parent=self.dialog)
+
     def exit_wizard(self):
-        """退出向导"""
-        if self.is_running:
-            if not messagebox.askyesno("确认退出", "检测正在进行中，确定要退出吗？\n\n已完成的步骤将被保存。"):
-                return
-        
-        try:
-            # 保存当前进度
-            if self.step_results:
-                db.update_test_session_progress(
-                    self.session_info['id'], 
-                    max(self.step_results.keys()) if self.step_results else 0, 
-                    'interrupted'
-                )
-            
-            self.is_running = False
-            self.dialog.destroy()
-            
-        except Exception as e:
-            print(f"[ERROR] 退出向导失败: {e}")
-            self.dialog.destroy()
-    
-    def create_data_file(self):
-        """创建当前步骤的数据文件"""
-        try:
-            import csv
-            
-            # 创建按日期组织的数据目录
-            today = datetime.now().strftime("%Y-%m-%d")
-            data_dir = os.path.join("tmp", today, "detection_data")
-            os.makedirs(data_dir, exist_ok=True)
-            
-            # 生成文件名 - 使用患者姓名
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            step_config = self.steps_config[self.current_step]
-            patient_name = self.patient_info['name']
-            filename = f"{patient_name}-第{self.current_step}步-{step_config['name']}-{timestamp}.csv"
-            self.current_data_file = os.path.join(data_dir, filename)
-            
-            # 创建CSV文件并写入正确的头格式
-            with open(self.current_data_file, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                # 写入CSV头：time,max,timestamp,area,press,data
-                writer.writerow(['time', 'max', 'timestamp', 'area', 'press', 'data'])
-            
-            # 初始化CSV相关变量
-            self._csv_start_time = datetime.now()
-            
-        except Exception as e:
-            print(f"[ERROR] 创建数据文件失败: {e}")
-            self.current_data_file = None
-    
-    def write_csv_data_row(self, processed_data):
-        """写入CSV数据行"""
-        try:
-            # 只有在记录状态且有数据文件时才写入
-            if not getattr(self, '_recording_data', False):
-                return
-            if not hasattr(self, 'current_data_file') or not self.current_data_file:
-                return
-            
-            # 检查当前设备是否匹配当前步骤所需的设备
-            device_configured, required_device_type = self.check_device_configured()
-            if not device_configured:
-                print(f"[WARNING] 当前步骤需要{required_device_type}设备，但未配置，跳过数据记录")
-                return
-            
-            import csv
-            import time
-            
-            # 计算经过时间
-            if hasattr(self, '_csv_start_time'):
-                elapsed_time = (datetime.now() - self._csv_start_time).total_seconds()
+        def leave():
+            if db.update_test_session_progress(self.session_info['id'], len(self.step_results), 'interrupted'):
+                self.dialog.destroy()
             else:
-                elapsed_time = 0
-            
-            # 提取数据
-            stats = processed_data['statistics']
-            matrix_data = processed_data['matrix_2d']
-            frame_info = processed_data['original_frame']
-            
-            max_value = stats['max_value']
-            # 格式化timestamp为 2025/6/17 14:43:28:219 格式
-            if 'timestamp' in frame_info and frame_info['timestamp']:
-                # 如果是datetime对象
-                if hasattr(frame_info['timestamp'], 'strftime'):
-                    timestamp = frame_info['timestamp'].strftime("%Y/%m/%d %H:%M:%S:%f")[:-3]
-                else:
-                    # 如果是字符串，尝试解析然后重新格式化
-                    try:
-                        if isinstance(frame_info['timestamp'], str):
-                            # 尝试解析现有的时间戳格式
-                            dt = datetime.strptime(frame_info['timestamp'], "%H:%M:%S.%f")
-                            # 添加当前日期
-                            dt = dt.replace(year=datetime.now().year, month=datetime.now().month, day=datetime.now().day)
-                            timestamp = dt.strftime("%Y/%m/%d %H:%M:%S:%f")[:-3]
-                        else:
-                            timestamp = str(frame_info['timestamp'])
-                    except:
-                        timestamp = datetime.now().strftime("%Y/%m/%d %H:%M:%S:%f")[:-3]
-            else:
-                # 使用当前时间
-                timestamp = datetime.now().strftime("%Y/%m/%d %H:%M:%S:%f")[:-3]
-            
-            area = stats.get('contact_area', 0)
-            press = stats['sum_value']
-            
-            # 将2D矩阵转换为1D数组字符串，去掉空格
-            data_array = matrix_data.flatten().tolist()
-            data_str = str(data_array).replace(' ', '')
-            
-            # 写入CSV行
-            with open(self.current_data_file, 'a', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                writer.writerow([elapsed_time, max_value, timestamp, area, press, data_str])
-                
-        except Exception as e:
-            print(f"[ERROR] 写入CSV数据失败: {e}")
-            import traceback
-            traceback.print_exc()
-    
-    def start_timer(self):
-        """启动计时器"""
-        def timer_thread():
-            while self.is_running and self.start_time:
-                try:
-                    # 计算已用时间
-                    elapsed = (datetime.now() - self.start_time).seconds
-                    elapsed_minutes = elapsed // 60
-                    elapsed_seconds = elapsed % 60
-                    
-                    # 计算剩余时间
-                    step_config = self.steps_config[self.current_step]
-                    total_duration = step_config['duration']
-                    remaining = max(0, total_duration - elapsed)
-                    remaining_minutes = remaining // 60
-                    remaining_seconds = remaining % 60
-                    
-                    # 在主线程中更新界面
-                    self.dialog.after(0, lambda: self.update_timer_display(
-                        elapsed_minutes, elapsed_seconds, remaining_minutes, remaining_seconds, elapsed, total_duration
-                    ))
-                    
-                    # 检查是否到时间且需要自动结束
-                    if elapsed >= total_duration and self.auto_finish:
-                        self.dialog.after(0, self.auto_finish_step)
-                        break
-                    
-                    time.sleep(1)
-                    
-                except Exception as e:
-                    print(f"[ERROR] 计时器错误: {e}")
-                    break
-        
-        self.timer_thread = threading.Thread(target=timer_thread, daemon=True)
-        self.timer_thread.start()
-    
-    def update_timer_display(self, elapsed_min, elapsed_sec, remaining_min, remaining_sec, elapsed, total):
-        """更新计时器显示"""
-        try:
-            self.elapsed_label.config(text=f"{elapsed_min:02d}:{elapsed_sec:02d}")
-            self.remaining_label.config(text=f"{remaining_min:02d}:{remaining_sec:02d}")
-            
-            # 更新进度条
-            if total > 0:
-                progress = min(total, elapsed)
-                self.time_progress['value'] = progress
-            
-            # 如果时间到了，提示
-            if elapsed >= total:
-                self.status_label.config(text="⏰ 时间已到", foreground="#ff5722")
-                if not self.auto_finish:
-                    self.data_info_label.config(text="📊 数据记录：时间已到，可手动完成")
-            
-        except Exception as e:
-            print(f"[ERROR] 更新计时器显示失败: {e}")
-    
-    def auto_finish_step(self):
-        """自动完成步骤（用于定时步骤）"""
-        if self.is_running:
-            # 直接完成当前步骤，设置标记表示这是自动完成
-            self._auto_finishing = True
-            self.finish_current_step()
-            # 不要立即重置标记，让auto_next_step完成后再重置
-    
-    def auto_next_step(self):
-        """自动跳转到下一步"""
-        try:
-            if self.current_step < self.total_steps:
-                self.next_step()
-            # 重置自动完成标记
-            if hasattr(self, '_auto_finishing'):
-                self._auto_finishing = False
-        except Exception as e:
-            print(f"[ERROR] 自动跳转下一步失败: {e}")
-            # 即使出错也要重置标记
-            if hasattr(self, '_auto_finishing'):
-                self._auto_finishing = False
-    
+                self.update_step_content()
+                messagebox.showerror("保存进度失败", "请重试退出。", parent=self.dialog)
+        self._leave_step(leave)
+
     def on_closing(self):
-        """窗口关闭事件"""
         self.exit_wizard()
-    
-    def on_device_error_close(self):
-        """因设备错误关闭窗口"""
-        try:
-            # 更新会话状态为中断，并记录原因
-            if hasattr(self, 'session_info') and self.session_info:
-                # 获取已完成的步骤数
-                completed_steps = len([r for r in self.step_results.values() if r['status'] == 'completed'])
-                
-                # 更新会话状态
-                db.update_test_session_progress(
-                    self.session_info['id'], 
-                    self.current_step - 1,  # 当前步骤未完成
-                    'interrupted'
-                )
-            
-            self.is_running = False
-            # 不调用 exit_wizard，直接关闭
-            
-        except Exception as e:
-            print(f"[ERROR] 设备错误关闭失败: {e}")
-    
+
+    def _on_destroy(self, event):
+        if event.widget is self.dialog:
+            self._cancel_callback()
+            if self.recorder:
+                # 主窗口退出会直接销毁向导；仍要摘回调、排空队列并保留可恢复的会话。
+                if not self.recorder.stopping.is_set():
+                    self.recorder.stop()
+                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
+                db.update_test_session_progress(self.session_info['id'], len(self.step_results), 'interrupted')
+
     def check_initial_device_status(self):
-        """初始检查设备状态"""
-        try:
-            # 统计所有步骤的设备配置状态
-            missing_devices = []
-            for step_num in range(1, self.total_steps + 1):
-                # 临时切换到该步骤检查设备
-                current_step_backup = self.current_step
-                self.current_step = step_num
-                device_configured, device_type = self.check_device_configured()
-                self.current_step = current_step_backup
-                
-                if not device_configured:
-                    step_name = self.steps_config[step_num]['name']
-                    missing_devices.append(f"第{step_num}步 ({step_name}): 需要{device_type}设备")
-            
-            # 如果有缺失的设备，给出提示
-            if missing_devices:
-                missing_list = "\n".join(missing_devices)
-                messagebox.showwarning(
-                    "设备配置不完整",
-                    f"以下检测步骤缺少必要的设备配置：\n\n{missing_list}\n\n"
-                    f"缺少设备的步骤将无法进行检测。\n"
-                    f"建议先完成设备配置后再开始检测。"
-                )
-                
-        except Exception as e:
-            print(f"[ERROR] 检查初始设备状态失败: {e}")
+        if not self.check_device_configured()[0]:
+            messagebox.showwarning("设备未配置", "请先配置本步骤需要的设备。已完成的步骤将保留。", parent=self.dialog)
 
 
 # 测试代码

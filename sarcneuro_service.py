@@ -10,7 +10,6 @@ import sys
 import threading
 import logging
 import json
-import signal
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from datetime import datetime
@@ -76,12 +75,6 @@ else:
 
 logger = logging.getLogger(__name__)
 
-# 可配置的日志函数
-def force_log(message):
-    """可配置的日志记录 - 使用统一日志系统"""
-    from logger_utils import log_info
-    log_info(message, "SERVICE")
-
 class SarcNeuroEdgeService:
     """SarcNeuro Edge 服务管理器"""
     
@@ -98,7 +91,8 @@ class SarcNeuroEdgeService:
             self.data_dir.mkdir(exist_ok=True)
         else:
             # 开发环境
-            self.service_dir = Path(service_dir)
+            directory = Path(service_dir)
+            self.service_dir = (directory if directory.is_dir() else Path(__file__).parent / directory).resolve()
             self.data_dir = self.service_dir
             
         self.process = None
@@ -107,7 +101,10 @@ class SarcNeuroEdgeService:
         self.startup_timeout = app_config['startup_timeout']
         self.health_check_interval = 30  # 30秒健康检查间隔
         self._monitor_thread = None
-        self._stop_monitor = False
+        self._server = None
+        self._lifecycle_lock = threading.Lock()
+        self._stop_requested = threading.Event()
+        self._monitor_stop = threading.Event()
         self._pause_monitoring = False  # 暂停监控标志
         
         # 检查服务目录
@@ -120,266 +117,91 @@ class SarcNeuroEdgeService:
             raise FileNotFoundError(f"standalone_upload.py 不存在: {standalone_script}")
             
     def start_service(self) -> bool:
-        """启动 SarcNeuro Edge 服务"""
-        try:
-            print(f"[DEBUG_SERVICE] start_service开始执行")
-            # 强制打印调试信息
-            force_log(f"start_service called, is_running={self.is_running}")
-            
-            # 先进行健康检查，看服务是否已经在运行
-            print(f"[DEBUG_SERVICE] 检查健康状态...")
-            force_log(f"先检查服务健康状态...")
-            health_result = self._check_service_health()
-            print(f"[DEBUG_SERVICE] 健康检查结果: {health_result}")
-            if health_result:
-                print(f"[DEBUG_SERVICE] 服务已健康，返回True")
-                force_log(f"服务已在运行且健康，直接使用现有服务")
-                self.is_running = True
-                self._start_monitor()
-                return True
-            
-            # 如果内部标记为运行中但健康检查失败，重置状态
-            if self.is_running:
-                print(f"[DEBUG_SERVICE] 服务标记为运行但不健康，重置状态")
-                force_log("服务标记为运行但健康检查失败，重置状态")
-                self.is_running = False
-                
-            print(f"[DEBUG_SERVICE] 开始启动服务，端口{self.port}")
-            force_log(f"正在启动 SarcNeuro Edge 服务 (端口 {self.port})...")
-            
-            # 检查端口是否被占用（但服务不健康）
-            port_in_use = self._is_port_in_use()
-            print(f"[DEBUG_SERVICE] 端口占用检查: {port_in_use}")
-            if port_in_use:
-                print(f"[DEBUG_SERVICE] 端口被占用，返回False，这可能导致程序退出")
-                logger.warning(f"端口 {self.port} 已被占用但服务不健康")
-                return False
-            
-            # 启动前检查
-            force_log(f"服务目录: {self.service_dir}")
-            force_log(f"数据目录: {getattr(self, 'data_dir', 'N/A')}")
-            force_log(f"Python可执行文件: {sys.executable}")
-            force_log(f"当前工作目录: {os.getcwd()}")
-            force_log(f"是否打包环境: {getattr(sys, 'frozen', False)}")
-            
-            # 对于打包环境，尝试直接在主进程中启动服务
-            if getattr(sys, 'frozen', False):
-                force_log(f"打包环境：尝试在主进程中启动服务，端口: {self.port}")
-                
-                # 检查是否已有线程在运行
-                if hasattr(self, 'process') and self.process and hasattr(self.process, 'is_alive') and self.process.is_alive():
-                    force_log("服务线程已在运行，跳过重复启动")
-                    return False
-                
-                try:
-                    # 设置环境变量
-                    os.environ["SARCNEURO_DATA_DIR"] = str(self.data_dir)
-                    force_log(f"设置环境变量 SARCNEURO_DATA_DIR = {self.data_dir}")
-                    
-                    # 添加sarcneuro-edge到Python路径
-                    if str(self.service_dir) not in sys.path:
-                        sys.path.insert(0, str(self.service_dir))
-                    
-                    force_log(f"导入路径已添加: {self.service_dir}")
-                    
-                    # 在线程中启动FastAPI服务
-                    import threading
-                    def run_fastapi():
-                        try:
-                            force_log("开始导入standalone_upload...")
-                            from standalone_upload import app
-                            force_log("成功导入app")
-                            
-                            import uvicorn
-                            force_log(f"启动uvicorn服务器在端口 {self.port}")
-                            
-                            # 在打包环境中禁用uvicorn的日志配置
-                            if getattr(sys, 'frozen', False):
-                                # 完全禁用uvicorn日志配置
-                                uvicorn.run(
-                                    app, 
-                                    host="127.0.0.1", 
-                                    port=self.port, 
-                                    log_config=None,  # 禁用日志配置
-                                    access_log=False,  # 禁用访问日志
-                                    use_colors=False   # 禁用颜色
-                                )
-                            else:
-                                # 开发环境正常启动
-                                uvicorn.run(app, host="127.0.0.1", port=self.port, log_level="error")
-                        except Exception as e:
-                            force_log(f"FastAPI启动失败: {e}")
-                            import traceback
-                            error_trace = traceback.format_exc()
-                            force_log(f"错误堆栈: {error_trace}")
-                    
-                    server_thread = threading.Thread(target=run_fastapi, daemon=True)
-                    server_thread.start()
-                    self.process = server_thread
-                    force_log("FastAPI服务线程已启动")
-                    
-                except Exception as e:
-                    force_log(f"主进程启动失败: {e}")
-                    return False
-                
-            else:
-                # 开发环境使用子进程
-                logger.info(f"开发环境：使用子进程启动服务，端口: {self.port}")
-                python_exe = sys.executable
-                cmd = [python_exe, "standalone_upload.py"]
-                
-                # 设置环境变量
-                env = os.environ.copy()
-                env["PYTHONPATH"] = str(self.service_dir)
-                
-                # 启动子进程
-                startupinfo = None
-                if sys.platform.startswith('win'):
-                    startupinfo = subprocess.STARTUPINFO()
-                    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    startupinfo.wShowWindow = subprocess.SW_HIDE
-                
-                self.process = subprocess.Popen(
-                    cmd,
-                    cwd=str(self.service_dir),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    startupinfo=startupinfo,
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform.startswith('win') else 0
-                )
-            
-            # 等待服务启动
-            logger.info("等待服务启动...")
-            start_time = time.time()
-            check_count = 0
-            
-            while time.time() - start_time < self.startup_timeout:
-                check_count += 1
-                elapsed = time.time() - start_time
-                
-                # 检查进程是否还在运行
-                if getattr(sys, 'frozen', False):
-                    # 打包环境检查线程状态
-                    if hasattr(self.process, 'is_alive') and not self.process.is_alive():
-                        logger.error("服务线程已退出")
-                        return False
-                else:
-                    # 开发环境检查进程状态
-                    if self.process.poll() is not None:
-                        stdout, stderr = self.process.communicate()
-                        exit_code = self.process.returncode
-                        logger.error(f"服务启动失败，进程已退出 (退出码: {exit_code})")
-                        logger.error(f"使用的命令: {' '.join(cmd)}")
-                        logger.error(f"工作目录: {str(self.service_dir)}")
-                        logger.error(f"环境变量 PYTHONPATH: {env.get('PYTHONPATH')}")
-                        if stdout:
-                            logger.info(f"标准输出: {stdout.decode('utf-8', errors='ignore')}")
-                        if stderr:
-                            logger.error(f"错误输出: {stderr.decode('utf-8', errors='ignore')}")
-                        return False
-                
-                # 每10秒打印一次进度
-                if check_count % 5 == 0:
-                    logger.info(f"等待服务响应... ({elapsed:.1f}s/{self.startup_timeout}s)")
-                
-                # 检查服务健康状态
+        with self._lifecycle_lock:
+            self._stop_requested.clear()
+            try:
                 if self._check_service_health():
-                    logger.info("SarcNeuro Edge 服务启动成功!")
                     self.is_running = True
                     self._start_monitor()
                     return True
-                
-                time.sleep(2)
-            
-            # 启动超时，获取进程输出用于调试
-            logger.error(f"服务启动超时 ({self.startup_timeout}秒)")
-            if self.process and self.process.poll() is None:
-                logger.info("进程仍在运行，尝试获取输出...")
-                # 尝试获取部分输出（非阻塞）
-                try:
-                    if sys.platform != 'win32':
-                        import select
-                        ready, _, _ = select.select([self.process.stdout], [], [], 0.1)
-                        if ready:
-                            output = self.process.stdout.read(1024)
-                            if output:
-                                logger.info(f"进程输出: {output.decode('utf-8', errors='ignore')}")
-                except:
-                    pass
-            
-            self.stop_service()
-            return False
-            
-        except Exception as e:
-            print(f"[DEBUG_SERVICE] start_service发生异常: {e}")
-            force_log(f"启动服务时发生异常: {e}")
-            import traceback
-            error_trace = traceback.format_exc()
-            print(f"[DEBUG_SERVICE] 异常堆栈: {error_trace}")
-            force_log(f"异常堆栈: {error_trace}")
-            return False
-    
-    def stop_service(self):
-        """停止 SarcNeuro Edge 服务"""
-        try:
-            print("[DEBUG_SERVICE] stop_service被调用")
-            logger.info("正在停止 SarcNeuro Edge 服务...")
-            
-            # 停止监控线程
-            print("[DEBUG_SERVICE] 停止监控线程")
-            self._stop_monitor = True
-            if self._monitor_thread and self._monitor_thread.is_alive():
-                self._monitor_thread.join(timeout=5)
-            
-            # 尝试优雅关闭
-            try:
-                response = requests.post(f"{self.base_url}/system/shutdown", timeout=5)
-                if response.status_code == 200:
-                    logger.info("服务已优雅关闭")
-                    time.sleep(2)
-            except:
-                pass
-            
-            # 强制终止进程
-            if self.process and self.process.poll() is None:
-                if sys.platform.startswith('win'):
-                    # Windows
-                    self.process.terminate()
+                self.is_running = False
+                if self.process is not None:
+                    self._stop_owned_server()
+                if self._stop_requested.is_set():
+                    return False
+                if getattr(sys, "frozen", False):
+                    os.environ["SARCNEURO_DATA_DIR"] = str(self.data_dir)
+                    if str(self.service_dir) not in sys.path:
+                        sys.path.insert(0, str(self.service_dir))
+                    import uvicorn
+                    from standalone_upload import app
+                    config = uvicorn.Config(app, host="127.0.0.1", port=self.port,
+                                            log_config=None, access_log=False, use_colors=False)
+                    self._server = uvicorn.Server(config)
+                    self.process = threading.Thread(target=self._server.run, daemon=True)
+                    self.process.start()
                 else:
-                    # Unix/Linux
-                    self.process.send_signal(signal.SIGTERM)
-                
-                # 等待进程退出
-                try:
-                    self.process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    # 强制杀死
-                    self.process.kill()
-                    self.process.wait()
-                
-                logger.info("服务进程已终止")
-            
-            self.is_running = False
-            self.process = None
-            
-        except Exception as e:
-            logger.error(f"停止服务时发生异常: {e}")
-    
-    def _is_port_in_use(self) -> bool:
-        """检查端口是否被占用"""
-        try:
-            response = requests.get(f"{self.base_url}/health", timeout=2)
-            return response.status_code == 200
-        except:
+                    cmd = [sys.executable, "-m", "uvicorn", "standalone_upload:app",
+                           "--host", "127.0.0.1", "--port", str(self.port)]
+                    self.process = subprocess.Popen(
+                        cmd, cwd=self.service_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                deadline = time.monotonic() + self.startup_timeout
+                while time.monotonic() < deadline and not self._stop_requested.is_set():
+                    alive = (self.process.is_alive() if self._server is not None
+                             else self.process.poll() is None)
+                    if not alive:
+                        break
+                    if self._check_service_health():
+                        self.is_running = True
+                        self._start_monitor()
+                        return True
+                    self._stop_requested.wait(0.25)
+                self._stop_owned_server()
+            except Exception:
+                logger.exception("启动本地分析服务失败")
+                self._stop_owned_server()
             return False
-    
+
+    def _stop_owned_server(self):
+        if self.process is None:
+            return
+        if self._server is not None:
+            self._server.should_exit = True
+            self.process.join(timeout=5)
+            if self.process.is_alive():
+                self._server.force_exit = True
+                self.process.join(timeout=2)
+            if self.process.is_alive():
+                raise RuntimeError("本地分析服务线程尚未退出")
+        elif self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self._server = None
+        self.process = None
+
+    def stop_service(self):
+        self._stop_requested.set()
+        with self._lifecycle_lock:
+            self._monitor_stop.set()
+            self.is_running = False
+            self._stop_owned_server()
+
+    def _request(self, method, url, **options):
+        with requests.Session() as http:
+            http.trust_env = False
+            return http.request(method, url, **options)
+
     def _check_service_health(self) -> bool:
         """检查服务健康状态"""
         try:
             logger.debug(f"检查服务健康状态: {self.base_url}/health")
             # 缩短健康检查的超时时间到5秒
-            response = requests.get(f"{self.base_url}/health", timeout=5)
+            response = self._request("GET", f"{self.base_url}/health", timeout=5)
             logger.debug(f"健康检查响应: 状态码={response.status_code}")
             
             if response.status_code == 200:
@@ -404,43 +226,27 @@ class SarcNeuroEdgeService:
             return False
     
     def _start_monitor(self):
-        """启动服务监控线程"""
-        if self._monitor_thread and self._monitor_thread.is_alive():
+        if self._monitor_thread and self._monitor_thread.is_alive() and not self._monitor_stop.is_set():
             return
-        
-        self._stop_monitor = False
-        self._monitor_thread = threading.Thread(target=self._monitor_service, daemon=True)
+        self._monitor_stop = threading.Event()
+        self._monitor_thread = threading.Thread(target=self._monitor_service,
+                                                args=(self._monitor_stop,), daemon=True)
         self._monitor_thread.start()
-    
-    def _monitor_service(self):
-        """监控服务状态"""
-        consecutive_failures = 0
-        max_failures = 5  # 增加到5次失败才标记为不可用
-        
-        while not self._stop_monitor and self.is_running:
-            try:
-                time.sleep(self.health_check_interval)
-                
-                # 如果监控被暂停，跳过健康检查
-                if self._pause_monitoring:
-                    logger.debug("监控已暂停，跳过健康检查")
-                    continue
-                
-                if self._check_service_health():
-                    consecutive_failures = 0
-                else:
-                    consecutive_failures += 1
-                    logger.warning(f"服务健康检查失败 ({consecutive_failures}/{max_failures})")
-                    
-                    if consecutive_failures >= max_failures:
-                        logger.error("服务连续健康检查失败，标记为不可用")
+
+    def _monitor_service(self, stop):
+        failures = 0
+        while not stop.wait(self.health_check_interval):
+            if self._pause_monitoring:
+                continue
+            if self._check_service_health():
+                failures = 0
+            else:
+                failures += 1
+                if failures >= 5:
+                    if not stop.is_set():
                         self.is_running = False
-                        break
-                        
-            except Exception as e:
-                logger.error(f"监控服务时出错: {e}")
-                consecutive_failures += 1
-    
+                    return
+
     def analyze_data(
         self, 
         csv_data: str, 
@@ -478,7 +284,7 @@ class SarcNeuroEdgeService:
             }
             
             # 发送请求
-            response = requests.post(
+            response = self._request("POST",
                 f"{self.base_url}/api/analysis/analyze",
                 json=request_data,
                 timeout=180,  # 增加到3分钟超时
@@ -514,7 +320,7 @@ class SarcNeuroEdgeService:
             return None
         
         try:
-            response = requests.get(
+            response = self._request("GET",
                 f"{self.base_url}/api/analysis/results/{analysis_id}",
                 timeout=10
             )
@@ -535,12 +341,12 @@ class SarcNeuroEdgeService:
             "is_running": self.is_running,
             "port": self.port,
             "base_url": self.base_url,
-            "process_id": self.process.pid if self.process else None
+            "process_id": getattr(self.process, "pid", None)
         }
         
         if self.is_running:
             try:
-                response = requests.get(f"{self.base_url}/system/status", timeout=5)
+                response = self._request("GET", f"{self.base_url}/health", timeout=5)
                 if response.status_code == 200:
                     status["service_info"] = response.json()
             except:
@@ -554,7 +360,7 @@ class SarcNeuroEdgeService:
             return False
         
         try:
-            response = requests.get(f"{self.base_url}/health", timeout=5)
+            response = self._request("GET", f"{self.base_url}/health", timeout=5)
             return response.status_code == 200
         except:
             return False

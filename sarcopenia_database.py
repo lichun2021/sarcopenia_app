@@ -6,10 +6,11 @@
 """
 
 import sqlite3
-import os
 import json
-from datetime import datetime
-from typing import List, Dict, Optional, Tuple
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import List, Dict, Optional
 
 class SarcopeniaDatabase:
     """肌少症检测系统统一数据库管理类"""
@@ -121,6 +122,14 @@ class SarcopeniaDatabase:
                 )
             ''')
             
+            cursor.execute('CREATE INDEX IF NOT EXISTS patient_list_order ON patients(is_active, updated_time DESC, id DESC)')
+            # 旧会话用空格、新会话用 T 分隔日期和时间。统一排序表达式可复用索引。
+            cursor.execute("""CREATE INDEX IF NOT EXISTS session_by_patient_time
+                ON test_sessions(patient_id, replace(created_time, ' ', 'T') DESC, id DESC)""")
+            cursor.execute('CREATE INDEX IF NOT EXISTS session_by_date ON test_sessions(created_time DESC, id DESC)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS step_by_session ON test_steps(session_id, step_number)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS report_by_session ON analysis_results(session_id, ai_report_path)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS report_by_path ON analysis_results(ai_report_path)')
             conn.commit()
             print("[INFO] 肌少症检测系统数据库初始化完成")
             
@@ -185,6 +194,41 @@ class SarcopeniaDatabase:
         finally:
             conn.close()
     
+    def get_patient_page(self, keyword: str, page: int, page_size: int = 50):
+        """返回当前页患者及其最近会话、报告登记状态和总人数。页码从 1 开始。"""
+        where = "p.is_active = 1"
+        params = ()
+        if keyword:
+            where += " AND (p.name LIKE ? OR p.phone LIKE ? OR p.notes LIKE ?)"
+            params = (f"%{keyword}%",) * 3
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            total = conn.execute(f"SELECT count(*) FROM patients p WHERE {where}", params).fetchone()[0]
+            page = max(1, min(page, (total + page_size - 1) // page_size))
+            rows = conn.execute(f'''
+                SELECT p.*, s.id AS session_id, s.status, s.current_step, s.total_steps,
+                       EXISTS (SELECT 1 FROM analysis_results a WHERE a.session_id = s.id
+                               AND a.ai_report_path IS NOT NULL AND a.ai_report_path != '') AS has_report
+                FROM patients p LEFT JOIN test_sessions s ON s.id = (
+                    SELECT id FROM test_sessions WHERE patient_id = p.id
+                    ORDER BY replace(created_time, ' ', 'T') DESC, id DESC LIMIT 1
+                )
+                WHERE {where} ORDER BY p.updated_time DESC, p.id DESC LIMIT ? OFFSET ?
+            ''', (*params, page_size, (page - 1) * page_size))
+            return [dict(row) for row in rows], total, page
+
+    def get_sessions_on_date(self, day: date) -> List[Dict]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute('''
+                SELECT s.*, p.name AS patient_name, p.gender AS patient_gender, p.age AS patient_age
+                FROM test_sessions s JOIN patients p ON p.id = s.patient_id
+                WHERE p.is_active = 1 AND s.created_time >= ? AND s.created_time < ?
+                ORDER BY replace(s.created_time, ' ', 'T') DESC, s.id DESC
+            ''', (day.isoformat(), (day + timedelta(days=1)).isoformat()))
+            return [dict(row) for row in rows]
+
     def get_patient_by_id(self, patient_id: int) -> Optional[Dict]:
         """根据ID获取患者档案"""
         conn = sqlite3.connect(self.db_path)
@@ -412,7 +456,7 @@ class SarcopeniaDatabase:
                        created_time, completed_time, notes
                 FROM test_sessions
                 WHERE patient_id = ?
-                ORDER BY created_time DESC
+                ORDER BY replace(created_time, ' ', 'T') DESC, id DESC
             ''', (patient_id,))
             
             columns = [desc[0] for desc in cursor.description]
@@ -519,6 +563,9 @@ class SarcopeniaDatabase:
             if notes:
                 update_fields.append("notes = ?")
                 values.append(notes)
+
+            if status == 'pending':
+                update_fields.extend(["data_file_path = NULL", "start_time = NULL", "end_time = NULL"])
             
             values.append(step_id)
             
@@ -529,6 +576,13 @@ class SarcopeniaDatabase:
             ''', values)
             
             success = cursor.rowcount > 0
+            if success and status in ('in_progress', 'completed'):
+                cursor.execute('''
+                    UPDATE test_sessions SET status = 'in_progress',
+                        current_step = (SELECT count(*) FROM test_steps
+                                        WHERE session_id = test_sessions.id AND status = 'completed')
+                    WHERE id = (SELECT session_id FROM test_steps WHERE id = ?) AND status != 'completed'
+                ''', (step_id,))
             conn.commit()
             return success
             
@@ -575,7 +629,7 @@ class SarcopeniaDatabase:
                        created_time, completed_time
                 FROM test_sessions
                 WHERE patient_id = ?
-                ORDER BY created_time DESC
+                ORDER BY replace(created_time, ' ', 'T') DESC, id DESC
             ''', (patient_id,))
             
             rows = cursor.fetchall()
@@ -610,7 +664,7 @@ class SarcopeniaDatabase:
                        created_time, completed_time
                 FROM test_sessions
                 WHERE patient_id = ?
-                ORDER BY created_time DESC
+                ORDER BY replace(created_time, ' ', 'T') DESC, id DESC
                 LIMIT 1
             ''', (patient_id,))
             
@@ -626,81 +680,58 @@ class SarcopeniaDatabase:
         finally:
             conn.close()
     
-    def find_session_reports(self, session_id: int) -> List[str]:
-        """查找会话相关的报告文件"""
-        import glob
-        import os
-        
-        report_files = []
-        
-        # 首先查询数据库中存储的报告路径
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
+    def save_session_report(self, session_id: int, report_path: str, analysis_data: Optional[Dict] = None) -> bool:
+        """登记已下载的报告；同一会话的同一文件可安全重试。"""
+        path = Path(report_path).resolve()
+        if not path.is_file():
+            return False
+        base = Path(self.db_path).resolve().parent
+        stored_path = str(path.relative_to(base)) if path.is_relative_to(base) else str(path)
+        payload = analysis_data or {}
         try:
-            # 从分析结果表中查找报告路径
-            cursor.execute('''
-                SELECT ai_report_path FROM analysis_results 
-                WHERE session_id = ? AND ai_report_path IS NOT NULL
-            ''', (session_id,))
-            
-            db_reports = cursor.fetchall()
-            for (report_path,) in db_reports:
-                if report_path and os.path.exists(report_path):
-                    report_files.append(report_path)
-        except Exception as e:
-            print(f"[DEBUG] 数据库查询报告路径失败: {e}")
-        finally:
-            conn.close()
-        
-        # 如果数据库中没有找到，使用文件系统搜索
-        if not report_files:
-            report_patterns = [
-                f"*{session_id}*.html",
-                f"comprehensive_report_*.html",  # 修改模式以匹配综合报告
-                f"*综合报告*.html",
-                f"*分析报告*.html"
-            ]
-            
-            # 在多个可能的目录中搜索
-            search_dirs = [
-                ".",
-                "analysis_reports",
-                "reports", 
-                "sarcneuro_data/reports",
-                "sarcneuro-edge/reports"
-            ]
-            
-            # 按日期搜索
-            from datetime import datetime
-            today = datetime.now().strftime("%Y-%m-%d")
-            search_dirs.extend([
-                today,
-                f"tmp/{today}",
-                f"{today}/analysis_reports"
-            ])
-            
-            for search_dir in search_dirs:
-                if os.path.exists(search_dir):
-                    for pattern in report_patterns:
-                        files = glob.glob(os.path.join(search_dir, pattern))
-                        # 对于综合报告，按修改时间排序，获取最新的
-                        if pattern.startswith("comprehensive_report_") and files:
-                            files.sort(key=os.path.getmtime, reverse=True)
-                            # 只取最新的一个综合报告
-                            report_files.extend(files[:1])
-                        else:
-                            report_files.extend(files)
-        
-        # 去重并返回
-        return list(set(report_files))
-    
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("SELECT 1 FROM test_sessions WHERE id = ?", (session_id,)).fetchone():
+                    return False
+                match = conn.execute(
+                    "SELECT session_id FROM analysis_results WHERE ai_report_path IN (?, ?)",
+                    (stored_path, str(path))
+                ).fetchall()
+                if match:
+                    return all(row[0] == session_id for row in match)
+                conn.execute('''INSERT INTO analysis_results
+                    (session_id, analysis_type, analysis_data, ai_report_path, confidence_score, created_time)
+                    VALUES (?, ?, ?, ?, ?, ?)''',
+                    (session_id, 'COMPREHENSIVE', json.dumps(payload, ensure_ascii=False),
+                     stored_path, payload.get('confidence'), datetime.now().isoformat()))
+            return True
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            print(f"[ERROR] 登记检测报告失败: {exc}")
+            return False
+
+    def find_session_reports(self, session_id: int) -> List[str]:
+        """仅返回已登记给本会话且仍存在的报告文件，包括旧库中的相对路径。"""
+        base = Path(self.db_path).resolve().parent
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            rows = conn.execute('''SELECT ai_report_path FROM analysis_results
+                WHERE session_id = ? AND ai_report_path IS NOT NULL AND ai_report_path != ''
+                ORDER BY created_time DESC, id DESC''', (session_id,))
+            paths = []
+            for (path,) in rows:
+                resolved = base / path
+                if resolved.is_file():
+                    paths.append(str(resolved))
+            return list(dict.fromkeys(paths))
+
     def delete_test_session(self, session_id: int) -> bool:
         """删除检测会话及其所有步骤"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         
         try:
+            cursor.execute('DELETE FROM analysis_results WHERE session_id = ?', (session_id,))
+            cursor.execute('''DELETE FROM test_data_files WHERE step_id IN (
+                SELECT id FROM test_steps WHERE session_id = ?)''', (session_id,))
             # 先删除所有步骤
             cursor.execute('DELETE FROM test_steps WHERE session_id = ?', (session_id,))
             

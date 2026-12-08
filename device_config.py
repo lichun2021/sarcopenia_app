@@ -9,11 +9,42 @@ from tkinter import ttk, messagebox
 import threading
 import time
 import queue
+import json
+from contextlib import closing
+from pathlib import Path
 import sqlite3
 import os
 from datetime import datetime
 from serial_interface import SerialInterface
 from window_manager import WindowManager, WindowLevel, setup_management_window
+
+def read_device_config(config_db):
+    """以只读方式读取当前或旧版配置。"""
+    path = Path(config_db)
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not conn.execute("PRAGMA table_info(device_configs)").fetchone():
+            return {}
+        conn.row_factory = sqlite3.Row
+        configs = {}
+        for row in conn.execute("SELECT * FROM device_configs"):
+            data = dict(row)
+            port = data.get("port")
+            try:
+                ports = json.loads(data.get("ports") or "[]")
+            except (ValueError, TypeError):
+                ports = []
+            if not isinstance(ports, list) or not ports:
+                ports = [port] if port else []
+            count = data.get("com_ports") or len(ports) or 1
+            mode = data.get("device_type") or {2: "dual_1024", 3: "triple_1024"}.get(count, "single")
+            if count == 1 and data["array_size"] == "32x96":
+                mode = "walkway"
+            configs[data["device_id"]] = dict(name=data["name"], icon=data["icon"], array_size=data["array_size"],
+                                               port=port, ports=ports, com_ports=count, device_type=mode)
+        return configs
+
 
 class DeviceConfigDialog:
     """设备配置引导对话框"""
@@ -25,6 +56,8 @@ class DeviceConfigDialog:
         self.device_configs = {}
         self.scanning = True
         self._refreshing = False
+        self._stop_probes = threading.Event()
+        self._probing = set()
         
         # 设备类型定义
         self.device_types = {
@@ -101,6 +134,7 @@ class DeviceConfigDialog:
                     update_type, data = self.update_queue.get_nowait()
                     if update_type == "port_status":
                         port_name, status = data
+                        self._probing.discard(port_name)
                         self.port_data_status[port_name] = status
                         self.update_ports_display()
                         # 实时更新所有使用该端口的设备状态
@@ -138,6 +172,7 @@ class DeviceConfigDialog:
     
     def on_dialog_close(self):
         """对话框关闭事件"""
+        self._stop_probes.set()
         self.scanning = False
         try:
             if self.dialog and self.dialog.winfo_exists():
@@ -146,136 +181,32 @@ class DeviceConfigDialog:
             pass
     
     def init_database(self):
-        """初始化SQLite数据库"""
-        try:
-            conn = sqlite3.connect(self.config_db, timeout=10.0)
-            cursor = conn.cursor()
-            
-            # 检查是否需要升级数据库架构
-            cursor.execute("PRAGMA table_info(device_configs)")
-            columns = [column[1] for column in cursor.fetchall()]
-            
-            needs_upgrade = ('ports' not in columns or 'com_ports' not in columns or 'device_type' not in columns)
-            
-            if needs_upgrade:
-                print("🔄 检测到旧版数据库，正在升级架构...")
-                
-                # 备份旧数据
-                old_data = []
-                try:
-                    cursor.execute('SELECT * FROM device_configs')
-                    old_data = cursor.fetchall()
-                except:
-                    pass
-                
-                # 删除旧表并创建新表
-                cursor.execute('DROP TABLE IF EXISTS device_configs')
-                
-                # 创建新的设备配置表（支持多端口）
-                cursor.execute('''
-                    CREATE TABLE device_configs (
-                        device_id TEXT PRIMARY KEY,
-                        ports TEXT NOT NULL,
-                        port TEXT,
-                        name TEXT NOT NULL,
-                        icon TEXT NOT NULL,
-                        array_size TEXT NOT NULL,
-                        com_ports INTEGER NOT NULL,
-                        device_type TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
-                    )
-                ''')
-                
-                print("✅ 数据库架构升级完成")
-            else:
-                # 表已存在且架构正确
-                cursor.execute('''
-                    CREATE TABLE IF NOT EXISTS device_configs (
-                        device_id TEXT PRIMARY KEY,
-                        ports TEXT NOT NULL,
-                        port TEXT,
-                        name TEXT NOT NULL,
-                        icon TEXT NOT NULL,
-                        array_size TEXT NOT NULL,
-                        com_ports INTEGER NOT NULL,
-                        device_type TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
-                    )
-                ''')
-            
-            # 创建配置元数据表
-            cursor.execute('''
-                CREATE TABLE IF NOT EXISTS config_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-            ''')
-            
-            conn.commit()
-            conn.close()
-        except Exception as e:
-            print(f"初始化数据库失败: {e}")
-            # 如果初始化失败，尝试删除损坏的数据库文件
-            try:
-                import os
-                if os.path.exists(self.config_db):
-                    os.remove(self.config_db)
-                    print("🗑️ 已删除损坏的数据库文件，将重新创建")
-                    # 递归调用重新初始化
-                    self.init_database()
-            except Exception as cleanup_error:
-                print(f"清理数据库文件失败: {cleanup_error}")
-    
+        # 只添加缺少的列，整个迁移可回滚；旧端口、时间戳和扩展列均保留。
+        with closing(sqlite3.connect(self.config_db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""CREATE TABLE IF NOT EXISTS device_configs (
+                device_id TEXT PRIMARY KEY, ports TEXT NOT NULL, port TEXT,
+                name TEXT NOT NULL, icon TEXT NOT NULL, array_size TEXT NOT NULL,
+                com_ports INTEGER NOT NULL, device_type TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(device_configs)")}
+            additions = {"ports": "TEXT NOT NULL DEFAULT '[]'", "com_ports": "INTEGER NOT NULL DEFAULT 1",
+                         "device_type": "TEXT NOT NULL DEFAULT 'single'", "created_at": "TEXT NOT NULL DEFAULT ''",
+                         "updated_at": "TEXT NOT NULL DEFAULT ''"}
+            for name, definition in additions.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE device_configs ADD COLUMN {name} {definition}")
+            if "ports" not in columns:
+                for device_id, port in conn.execute("SELECT device_id, port FROM device_configs"):
+                    conn.execute("UPDATE device_configs SET ports=? WHERE device_id=?",
+                                 (json.dumps([port] if port else []), device_id))
+            conn.execute("""CREATE TABLE IF NOT EXISTS config_metadata (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+
     def load_saved_config(self):
-        """从SQLite数据库加载保存的配置"""
-        try:
-            if not os.path.exists(self.config_db):
-                return None
-                
-            conn = sqlite3.connect(self.config_db, timeout=10.0)
-            cursor = conn.cursor()
-            
-            # 查询所有设备配置
-            cursor.execute('''
-                SELECT device_id, ports, port, name, icon, array_size, com_ports, device_type 
-                FROM device_configs
-            ''')
-            rows = cursor.fetchall()
-            
-            config_data = {}
-            for row in rows:
-                device_id, ports_str, port, name, icon, array_size, com_ports, device_type = row
-                
-                # 解析端口列表
-                import json
-                try:
-                    ports_list = json.loads(ports_str)
-                except:
-                    ports_list = [port] if port else []
-                
-                config_data[device_id] = {
-                    'ports': ports_list,
-                    'port': port,
-                    'name': name,
-                    'icon': icon,
-                    'array_size': array_size,
-                    'com_ports': com_ports,
-                    'device_type': device_type
-                }
-            
-            conn.close()
-            
-            # 验证配置数据的有效性
-            if config_data and self.validate_config_data(config_data):
-                return config_data
-                
-        except Exception as e:
-            print(f"从数据库加载配置失败: {e}")
-        return None
-    
+        configs = read_device_config(self.config_db)
+        return configs if self.validate_config_data(configs) else None
+
     def validate_config_data(self, config_data):
         """验证配置数据的有效性"""
         try:
@@ -351,44 +282,8 @@ class DeviceConfigDialog:
                             # 触发端口检测
                             self.log_message(f"🔍 检测已保存的 {device_name} 端口{port_index+1} {port} 有效性...")
                             
-                            def trigger_check(dev_id, p_idx, port_name, dev_name):
-                                def check_validity():
-                                    try:
-                                        result = self.check_port_validity_1024(port_name)
-                                        self.port_data_status[port_name] = result
-                                        
-                                        # 在主线程中更新UI
-                                        def update_ui():
-                                            self.update_device_status_display(dev_id)
-                                            self.update_ports_display()
-                                            self.log_message(f"✅ {dev_name} 端口{p_idx+1} {port_name} 检测完成: {result}")
-                                        
-                                        try:
-                                            self.dialog.after(0, update_ui)
-                                        except:
-                                            pass
-                                            
-                                    except Exception as e:
-                                        error_result = f"❌ 检测失败: {str(e)[:20]}..."
-                                        self.port_data_status[port_name] = error_result
-                                        
-                                        def update_error():
-                                            self.update_device_status_display(dev_id)
-                                            self.log_message(f"❌ {dev_name} 端口{p_idx+1} {port_name} 检测失败: {str(e)}")
-                                        
-                                        try:
-                                            self.dialog.after(0, update_error)
-                                        except:
-                                            pass
-                                
-                                # 启动检测线程
-                                check_thread = threading.Thread(target=check_validity, daemon=True)
-                                check_thread.start()
-                            
-                            # 延迟触发检测（避免UI阻塞）
-                            delay = 100 + port_index * 50  # 为每个端口错开检测时间
-                            self.dialog.after(delay, lambda d=device_id, i=port_index, p=port, n=device_name: trigger_check(d, i, p, n))
-                    
+                            self._probe_port(port)
+
                     # 设置检测中状态
                     device_row['status_label'].config(text="🔍 检测中...", foreground="blue")
                     
@@ -419,51 +314,50 @@ class DeviceConfigDialog:
     def save_config(self, config_data):
         """保存配置到SQLite数据库"""
         try:
-            conn = sqlite3.connect(self.config_db, timeout=10.0)
-            cursor = conn.cursor()
-            
-            # 清空现有配置
-            cursor.execute('DELETE FROM device_configs')
-            
-            # 插入新配置
-            current_time = datetime.now().isoformat()
-            import json
-            
-            for device_id, config in config_data.items():
-                # 准备端口数据
-                ports_list = config.get('ports', [])
-                if not ports_list and config.get('port'):
-                    ports_list = [config['port']]
-                
-                ports_json = json.dumps(ports_list)
-                single_port = ports_list[0] if len(ports_list) == 1 else None
-                
+            with closing(sqlite3.connect(self.config_db, timeout=10.0)) as conn, conn:
+                cursor = conn.cursor()
+                port_required = any(row[1] == "port" and row[3]
+                                    for row in cursor.execute("PRAGMA table_info(device_configs)"))
+
+                # 清空现有配置
+                cursor.execute('DELETE FROM device_configs')
+
+                # 插入新配置
+                current_time = datetime.now().isoformat()
+
+                for device_id, config in config_data.items():
+                    # 准备端口数据
+                    ports_list = config.get('ports', [])
+                    if not ports_list and config.get('port'):
+                        ports_list = [config['port']]
+
+                    ports_json = json.dumps(ports_list)
+                    single_port = ports_list[0] if ports_list and (len(ports_list) == 1 or port_required) else None
+
+                    cursor.execute('''
+                        INSERT INTO device_configs
+                        (device_id, ports, port, name, icon, array_size, com_ports, device_type, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (
+                        device_id,
+                        ports_json,
+                        single_port,
+                        config['name'],
+                        config['icon'],
+                        config['array_size'],
+                        config.get('com_ports', 1),
+                        config.get('device_type', 'single'),
+                        current_time,
+                        current_time
+                    ))
+
+                # 更新元数据
                 cursor.execute('''
-                    INSERT INTO device_configs 
-                    (device_id, ports, port, name, icon, array_size, com_ports, device_type, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    device_id,
-                    ports_json,
-                    single_port,
-                    config['name'],
-                    config['icon'],
-                    config['array_size'],
-                    config.get('com_ports', 1),
-                    config.get('device_type', 'single'),
-                    current_time,
-                    current_time
-                ))
-            
-            # 更新元数据
-            cursor.execute('''
-                INSERT OR REPLACE INTO config_metadata (key, value, updated_at)
-                VALUES (?, ?, ?)
-            ''', ('last_save_timestamp', current_time, current_time))
-            
-            conn.commit()
-            conn.close()
-            
+                    INSERT OR REPLACE INTO config_metadata (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                ''', ('last_save_timestamp', current_time, current_time))
+
+
             print(f"配置已保存到数据库: {self.config_db}")
             return True
         except Exception as e:
@@ -622,6 +516,18 @@ class DeviceConfigDialog:
         # 扫描完成
         self.scanning = False
         
+    def _probe_port(self, port_name):
+        if self._stop_probes.is_set() or port_name in self._probing:
+            return
+        self._probing.add(port_name)
+
+        def probe():
+            result = self.check_port_validity_1024(port_name)
+            if not self._stop_probes.is_set():
+                self.update_queue.put(("port_status", (port_name, result)))
+
+        threading.Thread(target=probe, name="device-port-probe", daemon=True).start()
+
     def check_port_validity_1024(self, port_name):
         """检测端口是否有1024字节的有效数据帧"""
         # 如果端口在跳过列表中，直接返回使用中状态
@@ -632,37 +538,37 @@ class DeviceConfigDialog:
             import serial
             import time
             
-            ser = serial.Serial(port_name, 1000000, timeout=1.0)
+            with serial.Serial(port_name, 1000000, timeout=0.1) as ser:
             
-            # 读取数据检测是否有1024字节帧
-            start_time = time.time()
-            data_buffer = bytearray()
-            frame_found = False
-            
-            while time.time() - start_time < 2.0 and not frame_found:  # 最多检测2秒
-                data = ser.read(500)
-                if data:
-                    data_buffer.extend(data)
-                    
-                    # 查找帧头 AA 55 03 99
-                    for i in range(len(data_buffer) - 3):
-                        if (data_buffer[i] == 0xAA and data_buffer[i+1] == 0x55 and 
-                            data_buffer[i+2] == 0x03 and data_buffer[i+3] == 0x99):
-                            # 找到帧头，检查后续数据长度
-                            if len(data_buffer) >= i + 4 + 1024:  # 帧头 + 1024字节数据
-                                frame_found = True
-                                break
-                            # 如果数据不够，继续读取
-                            elif len(data_buffer) >= i + 4 + 100:  # 至少有一些数据
-                                # 检测数据的连续性，判断可能是1024字节帧
-                                data_sample = data_buffer[i+4:i+104]  # 取100字节样本
-                                if len([b for b in data_sample if b > 0]) > 10:  # 有足够的非零数据
+                # 读取数据检测是否有1024字节帧
+                start_time = time.monotonic()
+                data_buffer = bytearray()
+                frame_found = False
+
+                while not self._stop_probes.is_set() and time.monotonic() - start_time < 2.0 and not frame_found:  # 最多检测2秒
+                    data = ser.read(500)
+                    if data:
+                        data_buffer.extend(data)
+
+                        # 查找帧头 AA 55 03 99
+                        for i in range(len(data_buffer) - 3):
+                            if (data_buffer[i] == 0xAA and data_buffer[i+1] == 0x55 and
+                                data_buffer[i+2] == 0x03 and data_buffer[i+3] == 0x99):
+                                # 找到帧头，检查后续数据长度
+                                if len(data_buffer) >= i + 4 + 1024:  # 帧头 + 1024字节数据
                                     frame_found = True
                                     break
-                else:
-                    time.sleep(0.1)
-            
-            ser.close()
+                                # 如果数据不够，继续读取
+                                elif len(data_buffer) >= i + 4 + 100:  # 至少有一些数据
+                                    # 检测数据的连续性，判断可能是1024字节帧
+                                    data_sample = data_buffer[i+4:i+104]  # 取100字节样本
+                                    if len([b for b in data_sample if b > 0]) > 10:  # 有足够的非零数据
+                                        frame_found = True
+                                        break
+                    else:
+                        self._stop_probes.wait(0.02)
+
+
             
             if frame_found:
                 return "✅ 1024字节有效数据"
@@ -799,40 +705,7 @@ class DeviceConfigDialog:
             status_label.config(text="🔍 检测中...", foreground="blue") 
             self.log_message(f"🔍 开始检测 {device_name} 端口{port_index+1} {selected_port} 的1024字节数据有效性...")
             
-            # 在后台线程中进行有效性检测
-            def check_validity():
-                try:
-                    result = self.check_port_validity_1024(selected_port)
-                    self.port_data_status[selected_port] = result
-                    
-                    # 在主线程中更新UI
-                    def update_ui():
-                        self.update_device_status_display(device_id)
-                        self.update_ports_display()
-                        self.log_message(f"✅ {device_name} 端口{port_index+1} {selected_port} 检测完成: {result}")
-                    
-                    try:
-                        self.dialog.after(0, update_ui)
-                    except:
-                        pass
-                        
-                except Exception as e:
-                    error_result = f"❌ 检测失败: {str(e)[:20]}..."
-                    self.port_data_status[selected_port] = error_result
-                    
-                    def update_error():
-                        self.update_device_status_display(device_id)
-                        self.log_message(f"❌ {device_name} 端口{port_index+1} {selected_port} 检测失败: {str(e)}")
-                    
-                    try:
-                        self.dialog.after(0, update_error)
-                    except:
-                        pass
-            
-            # 启动检测线程
-            check_thread = threading.Thread(target=check_validity, daemon=True)
-            check_thread.start()
-            
+            self._probe_port(selected_port)
         else:
             # 检查是否所有端口都已配置
             self.update_device_status_display(device_id)
@@ -1017,6 +890,7 @@ class DeviceConfigDialog:
             messagebox.showerror("保存失败", "配置保存失败，请检查文件权限。")
             return
         
+        self._stop_probes.set()
         self.result = config_result
         self.scanning = False
         try:
@@ -1039,6 +913,7 @@ class DeviceConfigDialog:
     
     def cancel_config(self):
         """取消配置"""
+        self._stop_probes.set()
         self.result = None
         self.scanning = False
         try:
@@ -1046,6 +921,78 @@ class DeviceConfigDialog:
                 self.dialog.destroy()
         except:
             pass
+
+class DeviceConnectionWorker:
+    """一个工作线程独占 COM 连接，仅保留最新的切换/重连请求。"""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._pending = None
+        self._generation = 0
+        self._closed = False
+        self.result = None
+        self._thread = threading.Thread(target=self._run, name="device-connection")
+        self._thread.start()
+
+    def request(self, interface, ports, force=False):
+        with self._changed:
+            if self._closed:
+                raise RuntimeError("设备连接已关闭")
+            self._generation += 1
+            self._pending = (self._generation, interface, tuple(ports), force)
+            self.result = None
+            self._changed.notify()
+            return self._generation
+
+    def close(self):
+        with self._changed:
+            self._closed = True
+            self._pending = None
+            self._generation += 1
+            self._changed.notify()
+
+    def _run(self):
+        active = None
+        try:
+            while True:
+                with self._changed:
+                    self._changed.wait_for(lambda: self._closed or self._pending is not None)
+                    if self._closed:
+                        return
+                    generation, target, ports, force = self._pending
+                    self._pending = None
+                error = None
+                opened = False
+                try:
+                    if active and target and active is not target and active.is_connected():
+                        available = {item['device'] for item in target.get_available_ports()}
+                        missing = [port for port in ports if port not in available]
+                        if missing:
+                            raise OSError("找不到串口 " + ", ".join(missing))
+                    if active and (active is not target or force or not active.is_connected()):
+                        active.disconnect()
+                        active = None
+                    with self._changed:
+                        if self._generation != generation:
+                            continue
+                    if target is not None and active is None:
+                        if not target.connect(ports[0]):
+                            raise OSError(target.last_error or "设备连接失败")
+                        active = target
+                        opened = True
+                except Exception as exc:
+                    error = str(exc)
+                with self._changed:
+                    if self._generation == generation:
+                        self.result = (generation, active, error)
+                        continue
+                if opened:
+                    active.disconnect()
+                    active = None
+        finally:
+            if active is not None:
+                active.disconnect()
+
 
 class DeviceManager:
     """设备管理器"""

@@ -1,5 +1,7 @@
 @echo off
 chcp 65001 >nul
+setlocal
+cd /d "%~dp0" || exit /b 1
 echo ========================================
 echo 智能肌少症检测系统 - 打包
 echo ========================================
@@ -18,14 +20,15 @@ if not exist SarcopeniaApp.spec (
     exit /b 1
 )
 
-REM 清理
-if exist build rmdir /s /q build
-if exist dist rmdir /s /q dist
-
 echo 开始打包...
 echo.
 
-pyinstaller --clean --noconfirm SarcopeniaApp.spec
+python -m PyInstaller --clean --noconfirm SarcopeniaApp.spec
+if errorlevel 1 (
+    echo 打包失败，请检查上面的错误信息。
+    pause
+    exit /b 1
+)
 
 echo.
 
@@ -36,6 +39,8 @@ if exist dist\SarcopeniaApp.exe (
     echo ========================================
 ) else (
     echo 打包失败！请检查上面的错误信息
+    pause
+    exit /b 1
 )
 
 echo.

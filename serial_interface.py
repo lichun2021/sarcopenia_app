@@ -1,503 +1,308 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-串口接口模块 - 负责串口通信和数据获取
-"""
+"""串口连接、压力帧解析和多板同步。"""
 
-import serial
-import serial.tools.list_ports
-import threading
-import queue
-import time
+from collections import deque
 from datetime import datetime
-import sys
-import os
-import numpy as np
+import logging
+import queue
+import threading
+import time
 
-# 导入date.py的函数
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from date import find_available_ports, test_port_connection, find_frame_start, extract_frame_content, auto_find_working_port
+import numpy as np
+import serial
+
+from date import FRAME_HEADER, auto_find_working_port, find_available_ports, test_port_connection
 from data_processor import DataProcessor
 
+
 class SerialInterface:
-    """串口接口类"""
-    
+    FRAME_HEADER = bytes(FRAME_HEADER)
+    # 协议没有设备时钟。按主机收到完整帧的时刻配对，时间差超出容差的旧帧作废。
+    PAIR_TOLERANCE = 0.010
+    PORT_BUFFER_SIZE = 32
+
     def __init__(self, baudrate=1000000):
         self.baudrate = baudrate
         self.serial_port = None
+        self.serial_ports = {}
+        self.multi_port_config = None
         self.is_running = False
         self.data_queue = queue.Queue()
-        self.frame_count = 0
         self.data_thread = None
-        
-        # 帧头定义
-        self.FRAME_HEADER = [0xAA, 0x55, 0x03, 0x99]
-        
-        # 多设备数据累积缓冲区
-        self.device_buffer = bytearray()
-        self.device_frame_count = 0
-        self.expected_device_frames = 1  # 默认1个1024字节帧
-        self.is_multi_device_mode = False  # 是否为多设备模式
-        self.device_type = "single"  # single, dual_1024, triple_1024, walkway
-        
-        # 多端口支持
-        self.multi_port_config = None  # 多端口配置 [{'port': 'COM3', 'device_id': 0}, ...]
-        self.serial_ports = {}  # 多个串口连接 {device_id: serial_port}
-        self.multi_port_threads = {}  # 多个数据接收线程 {device_id: thread}
-        self.device_data_buffers = {}  # 各设备的数据缓冲区 {device_id: buffer}
-        self.device_frame_counts = {}  # 各设备的帧计数 {device_id: count}
-        self.sync_lock = threading.Lock()  # 数据同步锁
-        
-        # JQ转换处理器
+        self.multi_port_threads = {}
+        self.data_merge_thread = None
+        self.frame_count = 0
+        self.connection_generation = 0
+        self.last_error = None
+        self.device_data_buffers = {}
+        self.device_frame_counts = {}
+        self.pair_dropped = {}
+        self._pair_ready = threading.Condition()
+        self._stopped = threading.Event()
+        self._lifecycle_lock = threading.RLock()
+        self._listener_lock = threading.Lock()
+        self._frame_listener = None
         self.jq_processor = DataProcessor(32, 32)
-        
+        self.set_device_mode("single")
+
     def get_available_ports(self):
-        """获取可用端口列表"""
         return find_available_ports()
-    
+
     def test_port(self, port_name):
-        """测试端口连接"""
         return test_port_connection(port_name, self.baudrate)
-    
+
     def auto_detect_port(self):
-        """自动检测工作端口"""
         return auto_find_working_port()
-    
+
     def set_device_mode(self, device_type):
-        """设置设备模式
-        
-        Args:
-            device_type (str): 设备类型
-                - "single": 单设备，1x1024字节
-                - "dual_1024": 双设备，2x1024字节
-                - "triple_1024": 三设备，3x1024字节  
-                - "walkway": 步道设备，3x1024字节（向后兼容）
-        """
-        self.device_type = device_type
-        
-        if device_type == "single":
-            self.expected_device_frames = 1
-            self.is_multi_device_mode = False
-        elif device_type == "dual_1024":
-            self.expected_device_frames = 2
-            self.is_multi_device_mode = True
-        elif device_type == "triple_1024" or device_type == "walkway":
-            self.expected_device_frames = 3
-            self.is_multi_device_mode = True
-        else:
+        modes = {"single": 1, "dual_1024": 2, "triple_1024": 3, "walkway": 3}
+        if device_type not in modes:
             raise ValueError(f"不支持的设备类型: {device_type}")
-            
-        # 清空缓冲区
-        self.device_buffer.clear()
-        self.device_frame_count = 0
-        
-        # 向后兼容性设置
-        self.is_walkway_mode = (device_type == "walkway")
+        self.expected_device_frames = modes[device_type]
+        self.device_type = device_type
+        self.is_multi_device_mode = self.expected_device_frames > 1
+        self.is_walkway_mode = device_type == "walkway"
         self.expected_walkway_frames = self.expected_device_frames
-        
+
+    def set_walkway_mode(self, is_walkway):
+        self.set_device_mode("walkway" if is_walkway else "single")
+
     def set_multi_port_config(self, port_configs):
-        """设置多端口配置
-        
-        Args:
-            port_configs (list): 端口配置列表
-                [{'port': 'COM3', 'device_id': 0}, {'port': 'COM4', 'device_id': 1}]
-        """
         self.multi_port_config = port_configs
-        if port_configs and len(port_configs) > 1:
-            # 根据端口数量自动设置设备模式
-            if len(port_configs) == 2:
-                self.set_device_mode("dual_1024")
-            elif len(port_configs) == 3:
-                self.set_device_mode("triple_1024")
-            print(f"🔧 配置多端口设备: {len(port_configs)}个端口, 模式: {self.device_type}")
-    
+        if port_configs and len(port_configs) in (2, 3):
+            self.set_device_mode("dual_1024" if len(port_configs) == 2 else "triple_1024")
+
+    def set_frame_listener(self, callback):
+        """录制回调在采集线程执行，仅应入队。注销后旧回调已执行完毕。"""
+        with self._listener_lock:
+            self._frame_listener = callback
+
+    def _publish(self, frame):
+        frame["connection_generation"] = self.connection_generation
+        with self._listener_lock:
+            if self._frame_listener is not None:
+                try:
+                    self._frame_listener(frame)
+                except Exception:
+                    logging.exception("压力帧录制回调失败")
+        self.data_queue.put(frame)
+
     def connect(self, port_name):
-        """连接到指定端口或多端口"""
-        try:
-            # 检查是否为多端口模式
-            if self.multi_port_config and len(self.multi_port_config) > 1:
-                return self._connect_multi_port()
-            else:
-                # 单端口模式
-                if not self.test_port(port_name):
-                    raise Exception(f"端口 {port_name} 测试失败")
-                
-                self.serial_port = serial.Serial(port_name, self.baudrate, timeout=1)
-                self.is_running = True
-                
-                # 启动数据接收线程
-                self.data_thread = threading.Thread(target=self._data_receiver_thread, daemon=True)
-                self.data_thread.start()
-                
+        with self._lifecycle_lock:
+            if self.is_connected() and self.get_current_port() == port_name:
                 return True
-            
-        except Exception as e:
-            raise Exception(f"连接失败: {e}")
-    
-    def _connect_multi_port(self):
-        """多端口连接"""
-        success_count = 0
-        
-        for config in self.multi_port_config:
-            port_name = config['port']
-            device_id = config['device_id']
-            
+            self.disconnect()
+            self.connection_generation += 1
+            self.last_error = None
+            self._stopped.clear()
+            multi_port = self.multi_port_config and len(self.multi_port_config) > 1
             try:
-                # 测试端口
-                if not self.test_port(port_name):
-                    print(f"❌ 端口 {port_name} (设备{device_id}) 测试失败")
-                    continue
-                
-                # 连接端口
-                serial_port = serial.Serial(port_name, self.baudrate, timeout=1)
-                self.serial_ports[device_id] = serial_port
-                self.device_data_buffers[device_id] = bytearray()
-                self.device_frame_counts[device_id] = 0
-                success_count += 1
-                print(f"✅ 设备{device_id} 连接成功: {port_name}")
-                
-            except Exception as e:
-                print(f"❌ 设备{device_id} 连接异常: {port_name} - {e}")
-        
-        if success_count == len(self.multi_port_config):
-            print(f"🎉 所有 {len(self.multi_port_config)} 个端口连接成功")
-            self.is_running = True
-            self._start_multi_port_threads()
-            return True
-        else:
-            print(f"⚠️ 只有 {success_count}/{len(self.multi_port_config)} 个端口连接成功")
-            return False
-    
-    def _start_multi_port_threads(self):
-        """启动多端口数据接收线程"""
-        # 为每个端口启动数据接收线程
-        for device_id, serial_port in self.serial_ports.items():
-            thread = threading.Thread(
-                target=self._multi_port_data_receiver, 
-                args=(device_id, serial_port), 
-                daemon=True
-            )
-            self.multi_port_threads[device_id] = thread
-            thread.start()
-        
-        # 启动数据合并线程
+                if multi_port:
+                    return self._connect_multi_port()
+                self.serial_port = serial.Serial(port_name, self.baudrate, timeout=0.1)
+                receiving = threading.Event()
+                self.is_running = True
+                self.data_thread = threading.Thread(
+                    target=self._data_receiver_thread, args=(self.serial_port, receiving), daemon=True)
+                self.data_thread.start()
+                self._check_receivers({port_name: receiving})
+                return True
+            except Exception as exc:
+                self.last_error = str(exc)
+                self.disconnect()
+                if multi_port:
+                    return False
+                raise
+
+    def _connect_multi_port(self):
+        receiving = {}
+        for config in self.multi_port_config:
+            device_id, port_name = config["device_id"], config["port"]
+            if device_id in self.serial_ports:
+                raise ValueError(f"重复的板编号 {device_id}")
+            self.serial_ports[device_id] = serial.Serial(port_name, self.baudrate, timeout=0.1)
+            self.device_data_buffers[device_id] = deque()
+            self.device_frame_counts[device_id] = 0
+            self.pair_dropped[device_id] = 0
+            receiving[port_name] = threading.Event()
+        self.is_running = True
+        for config in self.multi_port_config:
+            device_id, port_name = config["device_id"], config["port"]
+            reader = threading.Thread(target=self._multi_port_data_receiver,
+                                      args=(device_id, self.serial_ports[device_id], receiving[port_name]),
+                                      daemon=True)
+            self.multi_port_threads[device_id] = reader
+            reader.start()
         self.data_merge_thread = threading.Thread(target=self._multi_port_data_merger, daemon=True)
         self.data_merge_thread.start()
-        print(f"🚀 多端口数据接收和合并线程已启动")
-    
+        self._check_receivers(receiving)
+        return True
+
+    def _check_receivers(self, receiving):
+        # 在已打开的端口上验证输入，所有端口共用一次等待时间。
+        deadline = time.monotonic() + 0.65
+        for port_name, ready in receiving.items():
+            if not ready.wait(max(0, deadline - time.monotonic())) or self._stopped.is_set():
+                raise OSError(self.last_error or f"端口 {port_name} 未收到数据")
+
     def get_current_port(self):
-        """获取当前连接的端口名称"""
-        if self.multi_port_config and len(self.multi_port_config) > 1:
-            # 多端口模式：返回第一个端口
-            return self.multi_port_config[0]['port']
-        elif self.serial_port and self.serial_port.is_open:
-            return self.serial_port.name
-        return None
-    
+        port = next(iter(self.serial_ports.values()), self.serial_port)
+        return port.name if port is not None and port.is_open else None
+
     def disconnect(self):
-        """断开连接"""
-        self.is_running = False
-        
-        # 关闭单端口连接
-        if self.serial_port and self.serial_port.is_open:
-            self.serial_port.close()
-        
-        # 关闭多端口连接
-        for device_id, serial_port in self.serial_ports.items():
-            try:
-                if serial_port and serial_port.is_open:
-                    serial_port.close()
-            except Exception as e:
-                print(f"❌ 设备{device_id} 断开连接时出错: {e}")
-        
-        # 清理多端口资源
-        self.serial_ports.clear()
-        self.multi_port_threads.clear()
-        self.device_data_buffers.clear()
-        self.device_frame_counts.clear()
-    
+        with self._lifecycle_lock:
+            self.is_running = False
+            self._stopped.set()
+            with self._pair_ready:
+                self._pair_ready.notify_all()
+            ports = list(self.serial_ports.values())
+            if self.serial_port is not None:
+                ports.append(self.serial_port)
+            for port in ports:
+                try:
+                    port.close()
+                except Exception:
+                    logging.exception("关闭串口失败")
+            threads = [self.data_thread, self.data_merge_thread, *self.multi_port_threads.values()]
+            for thread in threads:
+                if thread is not None and thread.ident is not None:
+                    thread.join()
+            self.serial_port = self.data_thread = self.data_merge_thread = None
+            self.serial_ports.clear()
+            self.multi_port_threads.clear()
+            self.device_data_buffers.clear()
+            self.data_queue = queue.Queue()
+
     def get_data(self, timeout=0.1):
-        """获取数据，非阻塞 - 优化版"""
         try:
             return self.data_queue.get_nowait()
         except queue.Empty:
             return None
-    
+
     def get_multiple_data(self, max_count=5):
-        """批量获取多个数据帧，减少调用开销"""
-        data_list = []
+        frames = []
         try:
             for _ in range(max_count):
-                data = self.data_queue.get_nowait()
-                data_list.append(data)
+                frames.append(self.data_queue.get_nowait())
         except queue.Empty:
             pass
-        return data_list
-    
+        return frames
+
     def get_frame_count(self):
-        """获取帧计数"""
         return self.frame_count
-    
+
     def is_connected(self):
-        """检查是否连接"""
+        if not self.is_running or self._stopped.is_set():
+            return False
         if self.multi_port_config and len(self.multi_port_config) > 1:
-            # 多端口模式：检查所有端口是否都连接
-            if not self.is_running:
-                return False
-            for serial_port in self.serial_ports.values():
-                if not (serial_port and serial_port.is_open):
-                    return False
-            return True
-        else:
-            # 单端口模式
-            return self.is_running and self.serial_port and self.serial_port.is_open
-    
-    def _multi_port_data_receiver(self, device_id, serial_port):
-        """多端口单个设备数据接收线程"""
-        data_buffer = bytearray()
-        
-        while self.is_running:
-            try:
-                # 读取数据
-                incoming_data = serial_port.read(2000)
-                
-                if incoming_data:
-                    data_buffer.extend(incoming_data)
-                    
-                    # 处理缓冲区中的完整帧
-                    while len(data_buffer) >= 4:
-                        frame_start = find_frame_start(data_buffer)
-                        
-                        if frame_start == -1:
-                            if len(data_buffer) > 3:
-                                data_buffer = data_buffer[-3:]
-                            break
-                            
-                        if frame_start > 0:
-                            data_buffer = data_buffer[frame_start:]
-                            frame_start = 0
-                            
-                        frame_content, next_frame_pos = extract_frame_content(data_buffer, frame_start)
-                        
-                        if next_frame_pos == -1:
-                            break
-                            
-                        # 处理完整的1024字节帧
-                        if len(frame_content) == 1024:
-                            with self.sync_lock:
-                                self.device_data_buffers[device_id] = frame_content
-                                self.device_frame_counts[device_id] += 1
-                        
-                        data_buffer = data_buffer[next_frame_pos:]
-                    
-                    # 限制缓冲区大小
-                    if len(data_buffer) > 5000:
-                        data_buffer = data_buffer[-500:]
-                        
-                # 减少延迟
-                if not incoming_data:
-                    time.sleep(0.001)
-                
-            except Exception as e:
-                if self.is_running:
-                    print(f"设备{device_id}数据接收错误: {e}")
-                break
-    
+            return len(self.serial_ports) == len(self.multi_port_config) and all(
+                port.is_open for port in tuple(self.serial_ports.values()))
+        port = self.serial_port
+        return port is not None and port.is_open
+
+    def _read_frames(self, port, receiving):
+        buffer = bytearray()
+        received = 0
+        header = self.FRAME_HEADER
+        try:
+            while not self._stopped.is_set():
+                # 空闲时阻塞等待首字节，有数据时读取当前可用字节，避免等待凑满两帧。
+                chunk = port.read(min(1028, port.in_waiting) or 1)
+                if not chunk:
+                    continue
+                received += len(chunk)
+                if received >= 11 and not receiving.is_set():
+                    receiving.set()
+                buffer.extend(chunk)
+                while True:
+                    start = buffer.find(header)
+                    if start < 0:
+                        del buffer[:-3]
+                        break
+                    if start:
+                        del buffer[:start]
+                    end = buffer.find(header, len(header))
+                    if end < 0:
+                        if len(buffer) > 5000:
+                            del buffer[:-3]
+                        break
+                    payload = bytes(buffer[len(header):end])
+                    del buffer[:end]
+                    if payload:
+                        yield time.monotonic(), datetime.now(), payload
+        except Exception as exc:
+            if not self._stopped.is_set():
+                self.last_error = str(exc)
+                self._stopped.set()
+                with self._pair_ready:
+                    self._pair_ready.notify_all()
+                logging.warning("串口接收中断: %s", exc)
+        finally:
+            receiving.set()
+
+    def _data_receiver_thread(self, port, receiving):
+        segments = []
+        for captured, wall_time, payload in self._read_frames(port, receiving):
+            self.frame_count += 1
+            frame = {}
+            if self.is_multi_device_mode and len(payload) == 1024:
+                segments.append(payload)
+                if len(segments) < self.expected_device_frames:
+                    continue
+                frame.update(device_frames=len(segments), device_type=self.device_type)
+                if self.is_walkway_mode:
+                    frame["walkway_frames"] = len(segments)
+                payload = b"".join(segments)
+                segments.clear()
+            frame.update(data=payload, data_length=len(payload), frame_number=self.frame_count,
+                         timestamp=wall_time.strftime("%H:%M:%S.%f")[:-3], captured_monotonic=captured)
+            self._publish(frame)
+
+    def _multi_port_data_receiver(self, device_id, port, receiving):
+        for captured, wall_time, payload in self._read_frames(port, receiving):
+            if len(payload) != 1024:
+                continue
+            with self._pair_ready:
+                pending = self.device_data_buffers[device_id]
+                if len(pending) >= self.PORT_BUFFER_SIZE:
+                    pending.popleft()
+                    self.pair_dropped[device_id] += 1
+                pending.append((captured, wall_time, payload))
+                self.device_frame_counts[device_id] += 1
+                self._pair_ready.notify()
+
     def _multi_port_data_merger(self):
-        """多端口数据合并线程"""
-        device_ready_data = {}  # 各设备准备好的数据
-        
-        while self.is_running:
-            try:
-                # 检查所有设备是否都有新数据
-                all_devices_ready = True
-                
-                with self.sync_lock:
-                    for device_id in self.serial_ports.keys():
-                        if device_id in self.device_data_buffers and self.device_data_buffers[device_id]:
-                            device_ready_data[device_id] = self.device_data_buffers[device_id]
-                            self.device_data_buffers[device_id] = None  # 标记已使用
-                        else:
-                            all_devices_ready = False
-                            break
-                
-                # 如果所有设备都有数据，进行合并
-                if all_devices_ready and len(device_ready_data) == len(self.serial_ports):
-                    # 按设备ID顺序进行JQ转换，然后水平合并
-                    device_matrices = []
-                    jq_transform_results = []
-                    
-                    for device_id in sorted(device_ready_data.keys()):
-                        raw_data = device_ready_data[device_id]
-                        
-                        try:
-                            # 必须进行JQ转换（用户强调这是必须的）
-                            data_array = np.frombuffer(raw_data, dtype=np.uint8)
-                            transformed_data = self.jq_processor.jqbed_transform(data_array)
-                            # 将1024字节数据重塑为32x32矩阵
-                            matrix_32x32 = transformed_data.reshape(32, 32)
-                            device_matrices.append(matrix_32x32)
-                            jq_transform_results.append(f"设备{device_id}: JQ转化成功")
-                            
-                        except Exception as e:
-                            # JQ转换失败仍然使用原始数据，但记录错误
-                            data_array = np.frombuffer(raw_data, dtype=np.uint8)
-                            matrix_32x32 = data_array.reshape(32, 32)
-                            device_matrices.append(matrix_32x32)
-                            jq_transform_results.append(f"设备{device_id}: JQ转化失败({str(e)[:30]})")
-                    
-                    # 水平合并矩阵（左右拼接）
-                    combined_matrix = np.hstack(device_matrices)  # 32x64 or 32x96
-                    combined_data = combined_matrix.ravel().astype(np.uint8).tobytes()
-                    
-                    # 生成合并帧数据
-                    self.frame_count += 1
-                    timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                    
-                    frame_data = {
-                        'data': bytes(combined_data),
-                        'timestamp': timestamp,
-                        'frame_number': self.frame_count,
-                        'data_length': len(combined_data),
-                        'device_frames': len(device_ready_data),
-                        'device_type': self.device_type,
-                        'jq_transform_results': jq_transform_results
-                    }
-                    
-                    # 向后兼容性字段
-                    if self.device_type == "walkway":
-                        frame_data['walkway_frames'] = len(device_ready_data)
-                    
-                    self.data_queue.put(frame_data)
-                    
-                    # 清空已处理的数据
-                    device_ready_data.clear()
-                    
-                    # 调试输出 - 增强版
-                    if self.frame_count % 100 == 0:
-                        jq_success_count = len([r for r in jq_transform_results if "JQ转化成功" in r])
-                        # print(f"📊 多端口数据水平合并 [帧#{self.frame_count}]:")
-                        # print(f"   合并设备数: {len(self.serial_ports)}")
-                        # print(f"   合并矩阵大小: {combined_matrix.shape} (水平拼接)")
-                        # print(f"   合并数据长度: {len(combined_data)}字节")
-                        # print(f"   JQ转化状态: {jq_success_count}/{len(self.serial_ports)} 成功")
-                        # print(f"   JQ转化详情: {jq_transform_results}")
-                        
-                        # 显示每个设备的数据概览
-                        for device_id in sorted(device_ready_data.keys()):
-                            raw_data = device_ready_data[device_id]
-                            data_sum = sum(raw_data) if raw_data else 0
-                            print(f"     设备{device_id}: {len(raw_data)}字节, 数据和={data_sum}")
-                
-                # 短暂休眠
-                time.sleep(0.001)
-                
-            except Exception as e:
-                if self.is_running:
-                    print(f"❌ 多端口数据合并错误: {e}")
-                time.sleep(0.01)
-    
-    def _data_receiver_thread(self):
-        """数据接收线程"""
-        data_buffer = bytearray()
-        
-        while self.is_running:
-            try:
-                # 读取数据 - 增加读取量减少延迟
-                incoming_data = self.serial_port.read(2000)
-                
-                if incoming_data:
-                    data_buffer.extend(incoming_data)
-                    
-                    # 处理缓冲区中的完整帧
-                    while len(data_buffer) >= 4:
-                        frame_start = find_frame_start(data_buffer)
-                        
-                        if frame_start == -1:
-                            if len(data_buffer) > 3:
-                                data_buffer = data_buffer[-3:]
-                            break
-                            
-                        if frame_start > 0:
-                            data_buffer = data_buffer[frame_start:]
-                            frame_start = 0
-                            
-                        frame_content, next_frame_pos = extract_frame_content(data_buffer, frame_start)
-                        
-                        if next_frame_pos == -1:
-                            break
-                            
-                        # 处理完整帧
-                        if len(frame_content) > 0:
-                            self.frame_count += 1
-                            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                            
-                            # 多设备模式：累积多个1024字节帧
-                            if self.is_multi_device_mode and len(frame_content) == 1024:
-                                self.device_buffer.extend(frame_content)
-                                self.device_frame_count += 1
-                                
-                                # 调试信息
-                                device_name = {
-                                    "dual_1024": "双设备",
-                                    "triple_1024": "三设备", 
-                                    "walkway": "步道"
-                                }.get(self.device_type, "多设备")
-                                
-                                # 检查是否收集够指定数量的帧
-                                if self.device_frame_count >= self.expected_device_frames:
-                                    # 将合并的数据放入队列
-                                    combined_data = bytes(self.device_buffer)
-                                    frame_data = {
-                                        'data': combined_data,
-                                        'timestamp': timestamp,
-                                        'frame_number': self.frame_count,
-                                        'data_length': len(combined_data),
-                                        'device_frames': self.device_frame_count,
-                                        'device_type': self.device_type
-                                    }
-                                    
-                                    # 向后兼容性字段
-                                    if self.device_type == "walkway":
-                                        frame_data['walkway_frames'] = self.device_frame_count
-                                    
-                                    self.data_queue.put(frame_data)
-                                    
-                                    # 清空缓冲区准备下一组
-                                    self.device_buffer.clear()
-                                    self.device_frame_count = 0
-                            else:
-                                # 普通模式或非1024字节帧，直接处理
-                                frame_data = {
-                                    'data': frame_content,
-                                    'timestamp': timestamp,
-                                    'frame_number': self.frame_count,
-                                    'data_length': len(frame_content)
-                                }
-                                self.data_queue.put(frame_data)
-                            
-                        data_buffer = data_buffer[next_frame_pos:]
-                    
-                    # 限制缓冲区大小
-                    if len(data_buffer) > 5000:  # 减少缓冲区大小，降低延迟
-                        data_buffer = data_buffer[-500:]
-                        
-                # 减少延迟，只在没有数据时稍微休眠
-                if not incoming_data:
-                    time.sleep(0.001)
-                
-            except Exception as e:
-                if self.is_running:
-                    print(f"数据接收错误: {e}")
-                break 
-    
-    # 向后兼容性方法
-    def set_walkway_mode(self, is_walkway):
-        """设置步道模式（向后兼容）"""
-        if is_walkway:
-            self.set_device_mode("walkway")
-        else:
-            self.set_device_mode("single")
-            # 清空缓冲区
-            self.device_buffer.clear()
-            self.device_frame_count = 0
+        device_ids = sorted(self.device_data_buffers)
+        buffers = self.device_data_buffers
+        while True:
+            with self._pair_ready:
+                self._pair_ready.wait_for(lambda: self._stopped.is_set() or all(buffers.values()))
+                if self._stopped.is_set():
+                    return
+                oldest = min(device_ids, key=lambda key: buffers[key][0][0])
+                latest = max(buffers[key][0][0] for key in device_ids)
+                if latest - buffers[oldest][0][0] > self.PAIR_TOLERANCE:
+                    buffers[oldest].popleft()
+                    self.pair_dropped[oldest] += 1
+                    continue
+                parts = [buffers[key].popleft() for key in device_ids]
+            matrices = []
+            results = []
+            for device_id, (_, _, payload) in zip(device_ids, parts):
+                data = np.frombuffer(payload, dtype=np.uint8)
+                try:
+                    data = self.jq_processor.jqbed_transform(data)
+                    results.append(f"设备{device_id}: JQ转化成功")
+                except ValueError as exc:
+                    results.append(f"设备{device_id}: JQ转化失败({exc})")
+                matrices.append(data.reshape(32, 32))
+            merged = np.hstack(matrices).tobytes()
+            captured, wall_time, _ = max(parts, key=lambda part: part[0])
+            self.frame_count += 1
+            frame = dict(data=merged, data_length=len(merged), frame_number=self.frame_count,
+                         device_frames=len(parts), device_type=self.device_type, jq_transform_results=results,
+                         timestamp=wall_time.strftime("%H:%M:%S.%f")[:-3], captured_monotonic=captured)
+            if self.is_walkway_mode:
+                frame["walkway_frames"] = len(parts)
+            self._publish(frame)
