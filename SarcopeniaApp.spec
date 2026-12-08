@@ -1,6 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-
 a = Analysis(
     ['pressure_sensor_ui.py'],
     pathex=[],
@@ -8,42 +7,43 @@ a = Analysis(
     datas=[
         ('config.ini', '.'),
         ('icon.ico', '.'),
-        ('sarcneuro-edge/standalone_upload.py', 'sarcneuro-edge'),
-        ('sarcneuro-edge/enhanced_report_template.py', 'sarcneuro-edge'),
-        ('sarcneuro-edge/core/__init__.py', 'sarcneuro-edge/core'),
-        ('sarcneuro-edge/core/analyzer.py', 'sarcneuro-edge/core'),
     ],
     hiddenimports=[
         # Tkinter and GUI
-        'tkinter', 'tkinter.ttk', 'tkinter.scrolledtext', 'tkinter.messagebox', 'tkinter.filedialog',
-        
+        'tkinter', 'tkinter.ttk', 'tkinter.scrolledtext', 'tkinter.messagebox',
+        'tkinter.filedialog', 'tkinter.simpledialog',
+
         # Standard library
         'threading', 'time', 'os', 'json', 'sqlite3', 'datetime', 'configparser',
-        'subprocess', 'signal', 'pathlib', 'uuid', 'math', 'base64', 'io',
-        'logging', 'typing', 'queue', 'sys',
-        
-        # Third-party packages
-        'serial', 'serial.tools', 'serial.tools.list_ports', 
+        'subprocess', 'pathlib', 'uuid', 'math', 'base64', 'io', 'csv', 're',
+        'logging', 'typing', 'queue', 'sys', 'shutil', 'tempfile', 'webbrowser',
+
+        # Third-party core packages (lean V2.0 — no FastAPI/Uvicorn needed)
+        'serial', 'serial.tools', 'serial.tools.list_ports',
         'PIL', 'PIL.Image', 'PIL.ImageTk',
-        'numpy', 'pandas', 'requests', 
-        'scipy', 'scipy.ndimage',
-        'matplotlib', 'matplotlib.pyplot', 'matplotlib.backends.backend_tkagg', 
-        'matplotlib.figure', 'matplotlib.colors', 'matplotlib.font_manager',
-        'uvicorn', 'uvicorn.main', 'uvicorn.config', 'uvicorn.server',
-        'fastapi', 'fastapi.middleware.cors', 'fastapi.responses', 'fastapi.staticfiles',
-        'pydantic', 'asyncio', 'jinja2', 'python_multipart', 'multipart',
-        
-        # Project modules
-        'serial_interface', 'data_processor', 'visualization', 'device_config', 'window_manager',
-        'patient_manager_ui', 'sarcopenia_database', 'detection_wizard_ui',
-        'sarcneuro_service', 'logger_utils', 'date', 'analysis_job',
-        'data_converter', 'patient_info_dialog', 'detection_step_ui',
-        'multi_port_interface', 'integration_ui', 'run_detection_system'
+        'numpy', 'scipy', 'scipy.ndimage', 'scipy.signal',
+        'matplotlib', 'matplotlib.pyplot', 'matplotlib.backends.backend_tkagg',
+        'matplotlib.backends.backend_agg', 'matplotlib.figure',
+        'matplotlib.colors', 'matplotlib.font_manager',
+        'jinja2',
+        'reportlab', 'reportlab.platypus', 'reportlab.lib.pagesizes',
+        'reportlab.pdfbase.pdfmetrics', 'reportlab.pdfbase.ttfonts',
+
+        # Project V2.0 modules
+        'mat_profile', 'assessment_protocol', 'assessment_database',
+        'serial_interface', 'data_processor', 'visualization',
+        'device_config', 'window_manager', 'patient_manager_ui',
+        'detection_wizard_ui', 'analysis_job', 'logger_utils', 'date',
+        'run_detection_system',
+        'assessment_engine', 'assessment_engine.preprocessor',
+        'assessment_engine.analyzers', 'assessment_engine.scorer',
+        'assessment_engine.comparator', 'assessment_engine.body_map_svg',
+        'assessment_engine.trend_charts', 'assessment_engine.pdf_report',
     ],
     hookspath=[],
-    hooksconfig={'matplotlib': {'backends': ['TkAgg']}},
+    hooksconfig={'matplotlib': {'backends': ['TkAgg', 'Agg']}},
     runtime_hooks=['pyinstaller_portable.py'],
-    excludes=['jupyter', 'notebook', 'IPython'],
+    excludes=['jupyter', 'notebook', 'IPython', 'fastapi', 'uvicorn', 'sqlalchemy'],
     noarchive=False,
     optimize=0,
 )
@@ -63,7 +63,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

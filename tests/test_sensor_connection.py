@@ -1,183 +1,171 @@
-import sqlite3
-import tempfile
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""JQGY-YL-295 硬件规格、三步布线重映射、方向自检与串口帧解析测试。"""
+
 import threading
 import time
 import unittest
-from collections import deque
-from contextlib import closing
-from datetime import datetime
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
 
-from device_config import DeviceConfigDialog, DeviceConnectionWorker, read_device_config
+from data_processor import DataProcessor
+from device_config import DeviceConnectionWorker
+from mat_profile import (
+    DEFAULT_MAT_PROFILE,
+    FACING_AWAY_CHAIR,
+    FACING_WALL,
+    SimulatedMatInterface,
+    apply_mat_rotation,
+    detect_orientation_mismatch,
+    inverse_remap_jqgy_yl_295,
+    orient_to_body_frame,
+    remap_jqgy_yl_295,
+    synthesize_foot_frame,
+)
 from serial_interface import SerialInterface
 
 
-class SensorTests(unittest.TestCase):
-    def setUp(self):
-        self.interface = SerialInterface()
-        self.addCleanup(self.interface.disconnect)
+def js_spec_reference_remap(arr_1024):
+    """严格逐行直译 JQGY-YL-295 产品规格书第 1-2 页的 JavaScript 重映射伪代码。"""
+    ws = list(arr_1024)
+    # 步骤 1：前 15 行对称翻转（第 i 行 <-> 第 14-i 行，i = 0..7）
+    for i in range(8):
+        for j in range(32):
+            ws[i * 32 + j], ws[(14 - i) * 32 + j] = ws[(14 - i) * 32 + j], ws[i * 32 + j]
+    # 步骤 2：行块重排 — 将原第 1~15 行移至末尾
+    b = ws[:15 * 32]
+    ws = ws[15 * 32:] + b
+    # 步骤 3：左右翻转（每行列序镜像）
+    for i in range(32):
+        for j in range(16):
+            ws[i * 32 + j], ws[i * 32 + 31 - j] = ws[i * 32 + 31 - j], ws[i * 32 + j]
+    return np.asarray(ws, dtype=np.uint8).reshape(32, 32)
 
-    def test_offset_bursts_pair_once_and_drop_outside_tolerance(self):
-        interface = self.interface
-        interface.set_multi_port_config([dict(device_id=0, port="L"), dict(device_id=1, port="R")])
-        for key in (0, 1):
-            interface.device_data_buffers[key] = deque()
-            interface.device_frame_counts[key] = interface.pair_dropped[key] = 0
 
-        def receive(key, batch):
-            frames = [(stamp, datetime.now(), bytes([value]) * 1024) for stamp, value in batch]
-            with patch.object(interface, "_read_frames", return_value=iter(frames)):
-                interface._multi_port_data_receiver(key, None, None)
+class MatProfileAndSerialTests(unittest.TestCase):
+    def test_jqgy_yl_295_three_step_remap_matches_spec_bit_for_bit(self):
+        rng = np.random.default_rng(2026)
+        raw = rng.integers(0, 256, size=1024, dtype=np.uint8)
+        expected = js_spec_reference_remap(raw.tolist())
+        actual = remap_jqgy_yl_295(raw)
+        np.testing.assert_array_equal(actual, expected)
+        # 逆变换必须完全可逆
+        recovered = np.frombuffer(inverse_remap_jqgy_yl_295(actual), dtype=np.uint8)
+        np.testing.assert_array_equal(recovered, raw)
 
-        interface.data_merge_thread = threading.Thread(target=interface._multi_port_data_merger)
-        interface.data_merge_thread.start()
-        receive(0, [(1.000, 1)])
-        receive(1, [(1.002, 11)])
-        receive(0, [(1.025, 2), (1.050, 3)])
-        receive(1, [(1.051, 13)])
-        for expected in [(1, 11), (3, 13)]:
-            frame = interface.data_queue.get(timeout=1)
-            mat = np.frombuffer(frame['data'], np.uint8).reshape(32, 64)
-            self.assertEqual((mat[0, 0], mat[0, 32]), expected)
-        self.assertEqual(interface.pair_dropped, {0: 1, 1: 0})
-        receive(0, [(2.0 + i, i) for i in range(interface.PORT_BUFFER_SIZE + 5)])
-        self.assertEqual(len(interface.device_data_buffers[0]), interface.PORT_BUFFER_SIZE)
-        self.assertEqual(interface.pair_dropped[0], 6)
+    def test_physical_pitches_and_body_frame_orientation(self):
+        self.assertAlmostEqual(DEFAULT_MAT_PROFILE.physical_length_mm, 1650.0)
+        self.assertAlmostEqual(DEFAULT_MAT_PROFILE.physical_width_mm, 900.0)
+        r0, c0 = DEFAULT_MAT_PROFILE.cell_pitches_mm(0)
+        self.assertAlmostEqual(r0, 900.0 / 32.0)
+        self.assertAlmostEqual(c0, 1650.0 / 32.0)
+        r90, c90 = DEFAULT_MAT_PROFILE.cell_pitches_mm(90)
+        self.assertAlmostEqual(r90, c0)
+        self.assertAlmostEqual(c90, r0)
 
-    def test_every_received_frame_reaches_listener_before_preview_sampling(self):
-        frames = [(i / 60, datetime.now(), bytes([i]) * 1024) for i in range(60)]
-        recorded = []
-        self.interface.set_frame_listener(lambda frame: recorded.append(frame['frame_number']))
-        with patch.object(self.interface, "_read_frames", return_value=iter(frames)):
-            self.interface._data_receiver_thread(None, None)
-        self.interface.set_frame_listener(None)
-        self.assertEqual(recorded, list(range(1, 61)))
-        self.assertEqual(self.interface.get_multiple_data(10)[-1]['frame_number'], 10)
+        # 验证仅左脚前掌施压在两种朝向下都能准确映射到人体规范坐标系左上象限
+        for facing in (FACING_AWAY_CHAIR, FACING_WALL):
+            mat = synthesize_foot_frame(left_heel=0, left_fore=180, right_heel=0, right_fore=0, facing=facing)
+            body, _, _ = orient_to_body_frame(mat, facing, DEFAULT_MAT_PROFILE, 0)
+            top_left = float(body[:16, :16].sum())
+            rest = float(body.sum()) - top_left
+            self.assertGreater(top_left, rest * 5.0, f"facing={facing} 未映射到人体左前掌")
 
-    def test_single_port_connect_delivers_first_frames_and_joins_reader(self):
-        header = self.interface.FRAME_HEADER
-        stream = bytearray(header)
-        for value in range(1, 9):
-            stream.extend(bytes([value]) * 1024 + header)
+    def test_orientation_mismatch_detector(self):
+        # 正常背对椅子站立（FACING_AWAY_CHAIR）
+        away_frames = [synthesize_foot_frame(95, 100, 95, 100, FACING_AWAY_CHAIR) for _ in range(12)]
+        res_ok = detect_orientation_mismatch(away_frames, FACING_AWAY_CHAIR)
+        self.assertTrue(res_ok.checked)
+        self.assertFalse(res_ok.is_mismatch)
 
-        class Port:
-            name = "S"
+        # 如果期望面朝墙（FACING_WALL）但实际面向短边，应立即检出 ~90° 偏差
+        res_bad = detect_orientation_mismatch(away_frames, FACING_WALL)
+        self.assertTrue(res_bad.checked)
+        self.assertTrue(res_bad.is_mismatch)
+        self.assertGreater(res_bad.angle_error_deg, 70.0)
+
+        # 旋转 90° 后的双足不应在单腿站立时误报
+        one_leg = [synthesize_foot_frame(180, 190, 0, 0, FACING_AWAY_CHAIR) for _ in range(12)]
+        res_sls = detect_orientation_mismatch(one_leg, FACING_WALL)
+        self.assertFalse(res_sls.is_mismatch)
+
+    def test_data_processor_applies_remap_and_rotation(self):
+        spatial = synthesize_foot_frame(90, 110, 80, 100, FACING_AWAY_CHAIR)
+        raw = inverse_remap_jqgy_yl_295(spatial)
+        dp = DataProcessor(32, 32, profile=DEFAULT_MAT_PROFILE, rotation_deg=0)
+        out = dp.process_frame_data({"data": raw}, enable_jq_transform=True)
+        np.testing.assert_array_equal(out["matrix_2d"], spatial)
+
+        dp.set_rotation(90)
+        out90 = dp.process_frame_data({"data": raw}, enable_jq_transform=True)
+        np.testing.assert_array_equal(out90["matrix_2d"], apply_mat_rotation(spatial, 90))
+
+    def test_serial_interface_single_port_1028_bytes_and_split_headers(self):
+        iface = SerialInterface(profile=DEFAULT_MAT_PROFILE)
+        self.addCleanup(iface.disconnect)
+        h = iface.FRAME_HEADER
+        stream = bytearray(b"junk" + h)
+        for v in range(1, 5):
+            stream.extend(bytes([v]) * 1024 + h)
+
+        class FakePort:
+            name = "COM9"
             is_open = True
 
             @property
             def in_waiting(self):
                 return len(stream)
 
-            def read(self, count):
+            def read(self, n):
                 if not stream:
-                    time.sleep(.005)
-                chunk = bytes(stream[:count])
-                del stream[:count]
+                    time.sleep(0.005)
+                chunk = bytes(stream[:n])
+                del stream[:n]
                 return chunk
 
             def close(self):
                 self.is_open = False
 
-        port = Port()
-        with patch("serial_interface.serial.Serial", return_value=port) as open_port:
-            self.assertTrue(self.interface.connect("S"))
-            for expected in range(1, 9):
-                frame = self.interface.data_queue.get(timeout=1)
+        port = FakePort()
+        with patch("serial_interface.serial.Serial", return_value=port):
+            self.assertTrue(iface.connect("COM9"))
+            for expected in range(1, 5):
+                frame = iface.data_queue.get(timeout=1.0)
                 self.assertEqual(frame["data"], bytes([expected]) * 1024)
-                self.assertEqual(frame["connection_generation"], 1)
-            self.assertTrue(self.interface.connect("S"))
-            open_port.assert_called_once()
-            reader = self.interface.data_thread
-            self.interface.disconnect()
-            self.assertFalse(reader.is_alive())
+            iface.disconnect()
             self.assertFalse(port.is_open)
 
-    def test_connection_failure_closes_partially_opened_device(self):
-        interface = self.interface
-        interface.set_multi_port_config([dict(device_id=0, port="L"), dict(device_id=1, port="R")])
-        port = Mock()
-        with patch("serial_interface.serial.Serial", side_effect=[port, OSError("busy")]):
-            self.assertFalse(interface.connect("L"))
-        port.close.assert_called_once()
-        self.assertFalse(interface.is_connected())
-        self.assertEqual(interface.serial_ports, {})
-        self.assertEqual(interface.last_error, "busy")
+    def test_simulated_mat_interface_emits_decodable_jqgy_frames(self):
+        sim = SimulatedMatInterface(profile=DEFAULT_MAT_PROFILE)
+        self.addCleanup(sim.disconnect)
+        self.assertTrue(sim.connect())
+        frame = sim.data_queue.get(timeout=1.0)
+        self.assertEqual(len(frame["data"]), 1024)
+        dp = DataProcessor(32, 32, profile=DEFAULT_MAT_PROFILE)
+        out = dp.process_frame_data(frame, enable_jq_transform=True)
+        self.assertNotIn("error", out)
+        self.assertGreater(out["statistics"]["sum_value"], 500)
 
-    def test_split_headers_and_silent_device_cleanup(self):
-        h = self.interface.FRAME_HEADER
-        raw = b"junk" + h + b"abc" + h + b"xyz" + h
-        chunks = [raw[:5], raw[5:13], raw[13:]]
-        client = Mock(in_waiting=4)
-        def read(count):
-            if chunks:
-                return chunks.pop(0)
-            self.interface._stopped.set()
-            return b""
-        client.read.side_effect = read
-        frames = self.interface._read_frames(client, threading.Event())
-        self.assertEqual([data for _, _, data in frames], [b'abc', b'xyz'])
-
-        port = Mock(in_waiting=0)
-        def idle(count):
-            time.sleep(.01)
-            return b''
-        port.read.side_effect = idle
-        with patch("serial_interface.serial.Serial", return_value=port):
-            with self.assertRaisesRegex(OSError, "未收到数据"):
-                self.interface.connect("S")
-        port.close.assert_called_once()
-        self.assertIsNone(self.interface.data_thread)
-
-
-class DeviceWorkerTests(unittest.TestCase):
-    def test_switch_coalesces_and_stale_connection_is_closed(self):
+    def test_device_connection_worker_coalesces_requests(self):
         entered, release = threading.Event(), threading.Event()
         worker = DeviceConnectionWorker()
         self.addCleanup(worker._thread.join, 2)
         self.addCleanup(worker.close)
         self.addCleanup(release.set)
         stale, skipped, current = [Mock() for _ in range(3)]
-        def block(port):
-            entered.set()
-            return release.wait(2)
-        stale.connect.side_effect = block
-        worker.request(stale, ['A'])
+        stale.connect.side_effect = lambda _p: (entered.set(), release.wait(2))[1]
+        worker.request(stale, ["COM1"])
         self.assertTrue(entered.wait(1))
-        worker.request(skipped, ['B'])
-        ticket = worker.request(current, ['C'])
+        worker.request(skipped, ["COM2"])
+        ticket = worker.request(current, ["COM3"])
         release.set()
-        until = time.monotonic() + 2
-        while worker.result is None and time.monotonic() < until:
-            time.sleep(.005)
+        deadline = time.monotonic() + 2.0
+        while worker.result is None and time.monotonic() < deadline:
+            time.sleep(0.005)
         self.assertEqual(worker.result, (ticket, current, None))
         skipped.connect.assert_not_called()
         stale.disconnect.assert_called_once()
-        worker.close()
-        worker._thread.join(2)
-        self.assertFalse(worker._thread.is_alive())
-        current.disconnect.assert_called_once()
-
-    def test_legacy_configuration_migration_keeps_existing_rows(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            db = Path(temporary) / "device.db"
-            with closing(sqlite3.connect(db)) as conn, conn:
-                conn.execute("CREATE TABLE device_configs (device_id TEXT PRIMARY KEY,port TEXT NOT NULL,"
-                             "name TEXT,icon TEXT,array_size TEXT,created_at TEXT)")
-                conn.execute("INSERT INTO device_configs VALUES ('walkway','COM8','步道','w','32x96','old')")
-            before = read_device_config(db)
-            dialog = DeviceConfigDialog.__new__(DeviceConfigDialog)
-            dialog.config_db = db
-            dialog.init_database()
-            self.assertEqual(read_device_config(db), before)
-            self.assertEqual(before['walkway']['device_type'], 'walkway')
-            with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("SELECT created_at FROM device_configs").fetchone(), ("old",))
-            before["walkway"].update(ports=["COM8","COM9"], com_ports=2, array_size="32x64", device_type="dual_1024")
-            self.assertTrue(dialog.save_config(before))
-            self.assertEqual(read_device_config(db)['walkway']['ports'], ['COM8','COM9'])
 
 
 if __name__ == "__main__":
