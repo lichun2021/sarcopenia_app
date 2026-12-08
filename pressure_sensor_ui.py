@@ -477,34 +477,41 @@ class PressureSensorUI:
             return
         self._auto_discovering = True
         saved_rot = self.device_manager.get_rotation_deg()
+        done = threading.Event()
+        holder: Dict[str, Optional[str]] = {"found": None}
 
         def _scan():
-            found = None
             try:
                 now = time.monotonic()
                 # 冷却 8 秒内刚连接失败的端口，避免死循环频繁开闭无效口
                 skip = [p for p, ts in list(self._last_failed_ports.items()) if now - ts < 8.0]
-                found = auto_discover_mat_port(profile=self.profile, skip_ports=skip)
+                holder["found"] = auto_discover_mat_port(profile=self.profile, skip_ports=skip)
             finally:
-                def _apply():
-                    self._auto_discovering = False
-                    if not self.root.winfo_exists() or self.is_running or self._in_device_config_dialog:
-                        return
-                    if found:
-                        self.db.save_mat_config(
-                            port=found, rotation_deg=saved_rot,
-                            spec_id=self.profile.spec_id, is_simulated=False,
-                        )
-                        self.add_log(f"{reason}成功：发现 JQGY-YL-295 传感垫 ({found})，正在自动连接...")
-                        self._apply_device_config(read_device_config(database=self.db))
-                    elif not self.device_manager.get_current_device_info():
-                        self.status_bar.config(text="⚠️ 未检测到传感垫（插上 USB 将自动连接，或点击【设备配置】启用模拟模式）")
-                try:
-                    self.root.after(0, _apply)
-                except Exception:
-                    self._auto_discovering = False
+                done.set()
+
+        def _poll_discover():
+            if not self.root.winfo_exists():
+                self._auto_discovering = False
+                return
+            if not done.is_set():
+                self.root.after(80, _poll_discover)
+                return
+            self._auto_discovering = False
+            if self.is_running or self._in_device_config_dialog:
+                return
+            found = holder["found"]
+            if found:
+                self.db.save_mat_config(
+                    port=found, rotation_deg=saved_rot,
+                    spec_id=self.profile.spec_id, is_simulated=False,
+                )
+                self.add_log(f"{reason}成功：发现 JQGY-YL-295 传感垫 ({found})，正在自动连接...")
+                self._apply_device_config(read_device_config(database=self.db))
+            elif not self.device_manager.get_current_device_info():
+                self.status_bar.config(text="⚠️ 未检测到传感垫（插上 USB 将自动连接，或点击【设备配置】启用模拟模式）")
 
         threading.Thread(target=_scan, name="mat-auto-discover", daemon=True).start()
+        self.root.after(80, _poll_discover)
 
     def _format_mat_badge(self, mode_tag: str, rot: int) -> str:
         suffix = " · 翻转180°" if (rot % 360) == 180 else ""

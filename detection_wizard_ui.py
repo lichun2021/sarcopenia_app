@@ -132,6 +132,10 @@ class TrialRecorder:
         self.pair_drops = max(0, sum(getattr(self.interface, "pair_dropped", {}).copy().values()) - self.pair_drops_at_start)
         self.commit_requested = complete
         self.stopping.set()
+        try:
+            self.frames.put_nowait(None)  # 哨兵立即唤醒写盘线程，免去 50ms 队列超时等待
+        except queue.Full:
+            pass
 
     def get_orientation_sample(self) -> List[np.ndarray]:
         with self._live_lock:
@@ -209,6 +213,8 @@ class TrialRecorder:
                     try:
                         frame = self.frames.get(timeout=0.05)
                     except queue.Empty:
+                        continue
+                    if frame is None:
                         continue
                     if len(frame["data"]) != self.profile.expected_payload_bytes:
                         raise ValueError(
@@ -905,7 +911,7 @@ class DetectionWizardDialog:
 
         def _poll():
             if not rec.done.is_set():
-                self._schedule(25, _poll)
+                self._schedule(10, _poll)
                 return
             self.recorder = None
             self._finishing = False
@@ -929,77 +935,101 @@ class DetectionWizardDialog:
                 messagebox.showwarning("请重测", (rec.error if rec else None) or "未收到有效压力帧。", parent=self.dialog)
                 return
 
-            # 立即执行本地单试次算法质检
-            try:
-                loaded = load_trial_csv(rec.path, facing=rec.trial_meta["facing"], mat_rotation_deg=rec.rotation_deg)
-                base_load = float(self.session_info.get("baseline_total_load") or 0.0)
-                base_meta = self.session_info.get("baseline_meta") or {}
-                same_facing_hint = (
-                    base_meta.get("split_col")
-                    if base_meta.get("facing") == rec.trial_meta["facing"]
-                    else None
-                )
-                assisted = bool(self.assisted_var.get()) if trial["action_code"] == ACTION_QUIET_STAND else False
-                metrics = analyze_trial_recording(
-                    trial["action_code"], loaded,
-                    baseline_load=base_load,
-                    side=trial["side"],
-                    assisted=assisted,
-                    hint_split_col=same_facing_hint,
-                )
-            except Exception as exc:
-                metrics = {"valid": False, "summary_text": f"质检解析异常：{exc}"}
-
-            if trial["action_code"] == ACTION_QUIET_STAND:
-                if not metrics.get("valid"):
-                    self.db.update_trial(trial["id"], "pending")
-                    self.trials = self.db.get_session_trials(self.session_info["id"])
-                    self.update_trial_view()
-                    messagebox.showwarning("静立称重无效", metrics.get("summary_text", "未检测到有效双足站立负荷，请重测。"), parent=self.dialog)
-                    return
-                self.db.update_session_baseline(
-                    self.session_info["id"],
-                    baseline_total_load=metrics["baseline_total_load"],
-                    baseline_assisted=bool(self.assisted_var.get()),
-                    baseline_meta={
-                        "left_ratio": metrics["left_ratio"],
-                        "right_ratio": metrics["right_ratio"],
-                        "split_col": metrics["split_col"],
-                        "facing": rec.trial_meta["facing"],
-                    },
-                )
-                self.session_info = self.db.get_session_by_id(self.session_info["id"]) or self.session_info
-
-            notes = f"已保存 {rec.rows} 帧 ({rec.duration_sec:.1f}s) | {metrics.get('summary_text', '')}"
-            self.db.update_trial(
-                trial["id"],
-                "completed",
-                support_mode=rec.trial_meta["support_mode"],
-                facing=rec.trial_meta["facing"],
-                data_file_path=str(rec.path),
-                frame_count=rec.rows,
-                duration_sec=rec.duration_sec,
-                sample_rate_hz=rec.profile.expected_fps,
-                trial_metrics=metrics,
-                end_time=datetime.now().isoformat(),
-                notes=notes,
+            base_load = float(self.session_info.get("baseline_total_load") or 0.0)
+            base_meta = self.session_info.get("baseline_meta") or {}
+            same_facing_hint = (
+                base_meta.get("split_col")
+                if base_meta.get("facing") == rec.trial_meta["facing"]
+                else None
             )
-            self.trials = self.db.get_session_trials(self.session_info["id"])
-            self.update_trial_view()
+            assisted = bool(self.assisted_var.get()) if trial["action_code"] == ACTION_QUIET_STAND else False
+            self._finishing = True
 
-            # 自动推进逻辑：有休息间隔时自动翻到下一遍并开启休息倒计时
-            rest_sec = int(trial.get("rest_after_sec") or 0)
-            if self.current_idx < self.total_trials - 1:
-                next_trial = self.trials[self.current_idx + 1]
-                if rest_sec > 0 and next_trial["action_code"] == trial["action_code"]:
-                    self.current_idx += 1
-                    self.update_trial_view()
-                    self._start_rest_timer(rest_sec)
-                elif automatic:
-                    self._schedule(600, self.next_trial)
-            else:
-                if messagebox.askyesno("全部试次完成", "所有评估试次已完成！是否立即结束评估并生成 PDF 报告？", parent=self.dialog):
-                    self.finish_assessment_now()
+            def _apply_metrics(metrics: Dict[str, Any]):
+                self._finishing = False
+                if not self.dialog or not self.dialog.winfo_exists():
+                    return
+                if trial["action_code"] == ACTION_QUIET_STAND:
+                    if not metrics.get("valid"):
+                        self.db.update_trial(trial["id"], "pending")
+                        self.trials = self.db.get_session_trials(self.session_info["id"])
+                        self.update_trial_view()
+                        messagebox.showwarning("静立称重无效", metrics.get("summary_text", "未检测到有效双足站立负荷，请重测。"), parent=self.dialog)
+                        return
+                    self.db.update_session_baseline(
+                        self.session_info["id"],
+                        baseline_total_load=metrics["baseline_total_load"],
+                        baseline_assisted=assisted,
+                        baseline_meta={
+                            "left_ratio": metrics["left_ratio"],
+                            "right_ratio": metrics["right_ratio"],
+                            "split_col": metrics["split_col"],
+                            "facing": rec.trial_meta["facing"],
+                        },
+                    )
+                    self.session_info = self.db.get_session_by_id(self.session_info["id"]) or self.session_info
+
+                notes = f"已保存 {rec.rows} 帧 ({rec.duration_sec:.1f}s) | {metrics.get('summary_text', '')}"
+                self.db.update_trial(
+                    trial["id"],
+                    "completed",
+                    support_mode=rec.trial_meta["support_mode"],
+                    facing=rec.trial_meta["facing"],
+                    data_file_path=str(rec.path),
+                    frame_count=rec.rows,
+                    duration_sec=rec.duration_sec,
+                    sample_rate_hz=rec.profile.expected_fps,
+                    trial_metrics=metrics,
+                    end_time=datetime.now().isoformat(),
+                    notes=notes,
+                )
+                self.trials = self.db.get_session_trials(self.session_info["id"])
+                self.update_trial_view()
+
+                # 自动推进逻辑：有休息间隔时自动翻到下一遍并开启休息倒计时
+                rest_sec = int(trial.get("rest_after_sec") or 0)
+                if self.current_idx < self.total_trials - 1:
+                    next_trial = self.trials[self.current_idx + 1]
+                    if rest_sec > 0 and next_trial["action_code"] == trial["action_code"]:
+                        self.current_idx += 1
+                        self.update_trial_view()
+                        self._start_rest_timer(rest_sec)
+                    elif automatic:
+                        self._schedule(600, self.next_trial)
+                else:
+                    if messagebox.askyesno("全部试次完成", "所有评估试次已完成！是否立即结束评估并生成 PDF 报告？", parent=self.dialog):
+                        self.finish_assessment_now()
+
+            # 在后台线程解析 CSV 并执行本地信号质检，主线程轻量轮询收结果（严禁子线程调用 Tk .after）
+            qc_done = threading.Event()
+            qc_holder: Dict[str, Any] = {"metrics": None}
+
+            def _qc_worker():
+                try:
+                    loaded = load_trial_csv(rec.path, facing=rec.trial_meta["facing"], mat_rotation_deg=rec.rotation_deg)
+                    res = analyze_trial_recording(
+                        trial["action_code"], loaded,
+                        baseline_load=base_load,
+                        side=trial["side"],
+                        assisted=assisted,
+                        hint_split_col=same_facing_hint,
+                    )
+                except Exception as exc:
+                    res = {"valid": False, "summary_text": f"质检解析异常：{exc}"}
+                qc_holder["metrics"] = res
+                qc_done.set()
+
+            def _poll_qc():
+                if not self.dialog or not self.dialog.winfo_exists():
+                    self._finishing = False
+                    return
+                if not qc_done.is_set():
+                    self._schedule(10, _poll_qc)
+                    return
+                _apply_metrics(qc_holder["metrics"])
+
+            threading.Thread(target=_qc_worker, name="trial-local-qc", daemon=True).start()
+            self._schedule(10, _poll_qc)
 
         self._drain_recording(True, _saved)
 

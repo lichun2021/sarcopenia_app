@@ -111,17 +111,32 @@ class HeatmapVisualizer:
             self.canvas.draw_idle()
 
     def set_smoothing_enabled(self, enabled: bool):
-        """一键切换高清物理等比例平滑热力图 vs 原始 32×32 传感器网格视图。"""
+        """一键切换高清物理等比例平滑热力图 vs 原始 32×32 传感器网格视图（复用背景缓存高速刷新）。"""
         enabled = bool(enabled)
         if enabled == self.enable_smoothing:
             return
         self.enable_smoothing = enabled
-        self._bg_cache = None
         if hasattr(self, 'im') and self.im is not None:
             self.im.set_interpolation('bilinear' if enabled else 'nearest')
             if self._last_raw_matrix is not None:
                 self.im.set_data(self.smooth_data(self._last_raw_matrix))
                 self.update_title(self._last_stats)
+            else:
+                self.update_title(None)
+            if self._bg_cache is not None and self.is_connected:
+                try:
+                    self.canvas.restore_region(self._bg_cache)
+                    self.ax.draw_artist(self.im)
+                    if self._vline is not None:
+                        self.ax.draw_artist(self._vline)
+                    if self._hline is not None:
+                        self.ax.draw_artist(self._hline)
+                    if self._top_badge is not None:
+                        self.ax.draw_artist(self._top_badge)
+                    self.canvas.blit(self.ax.bbox)
+                    return
+                except Exception:
+                    self._bg_cache = None
             if hasattr(self, 'canvas') and self.canvas is not None:
                 self.canvas.draw_idle()
 
@@ -177,9 +192,8 @@ class HeatmapVisualizer:
     def _draw_orientation_guides(self, height_mm: float, width_mm: float):
         """横向 1650×900mm 矩形参考边标注（支持正常 0° 与倒置 180° 翻转）。"""
         is_flipped = (self.rotation_deg % 360) == 180
-        top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm{' · 已翻转180°' if is_flipped else ''})"
-        side_txt = "远端（已翻转180°）" if is_flipped else "靠椅端"
-        self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm) — 左侧：{side_txt}", fontsize=10, color='#37474f')
+        top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm{' · 已翻转180°(远端在左)' if is_flipped else ' · 靠椅端在左'})"
+        self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm)", fontsize=10, color='#37474f')
         self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
         self._top_badge = self.ax.text(
             width_mm * 0.5, 35, top_txt, ha='center', va='top',
@@ -272,11 +286,35 @@ class HeatmapVisualizer:
             self._live_header_var.set(title)
 
     def set_rotation(self, rotation_deg: int):
+        """切换横向矩形 0°/180° 翻转：几何尺寸与外框坐标不变，直接局部 blit 瞬时刷新。"""
         new_rot = 180 if (int(rotation_deg) % 360) == 180 else 0
         if new_rot == self.rotation_deg:
             return
         self.rotation_deg = new_rot
-        self._rebuild_axes()
+        height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
+        is_flipped = new_rot == 180
+        top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm{' · 已翻转180°(远端在左)' if is_flipped else ' · 靠椅端在左'})"
+        if self._top_badge is not None:
+            self._top_badge.set_text(top_txt)
+        if self._last_raw_matrix is not None and hasattr(self, 'im') and self.im is not None:
+            self._last_raw_matrix = np.rot90(self._last_raw_matrix, k=2).copy()
+            self.im.set_data(self.smooth_data(self._last_raw_matrix))
+        if self._bg_cache is not None and self.is_connected and hasattr(self, 'im') and self.im is not None:
+            try:
+                self.canvas.restore_region(self._bg_cache)
+                self.ax.draw_artist(self.im)
+                if self._vline is not None:
+                    self.ax.draw_artist(self._vline)
+                if self._hline is not None:
+                    self.ax.draw_artist(self._hline)
+                if self._top_badge is not None:
+                    self.ax.draw_artist(self._top_badge)
+                self.canvas.blit(self.ax.bbox)
+                return
+            except Exception:
+                self._bg_cache = None
+        if hasattr(self, 'canvas') and self.canvas is not None:
+            self.canvas.draw_idle()
 
     def set_array_size(self, rows, cols):
         if rows != self.array_rows or cols != self.array_cols:
