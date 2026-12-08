@@ -1,48 +1,50 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-可视化模块 - 负责压力传感器数据的图形显示
+可视化模块 - 保持现有医院高对比度蓝-紫-红热力图配色，
+升级适配 JQGY-YL-295（1650 × 900 mm，32 × 32）真实物理长宽比与靠墙/靠椅方向标识。
 """
 
+import time
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import matplotlib.colors as colors
-import matplotlib.font_manager as fm
 from scipy import ndimage
 
-# 解决中文字体警告问题
-plt.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans', 'Arial Unicode MS', 'Microsoft YaHei']
-plt.rcParams['axes.unicode_minus'] = False  # 解决保存图像是负号'-'显示为方块的问题
+from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile
+
+plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei', 'DejaVu Sans', 'Arial Unicode MS']
+plt.rcParams['axes.unicode_minus'] = False
+
 
 class HeatmapVisualizer:
-    """热力图可视化器类"""
-    
-    def __init__(self, parent_frame, array_rows=32, array_cols=32):
+    """单张大垫压力热力图可视化器（按 1650×900 mm 真实物理比例渲染）。"""
+
+    def __init__(self, parent_frame, array_rows=32, array_cols=32,
+                 profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
+                 rotation_deg: int = 0):
         self.parent_frame = parent_frame
+        self.profile = profile
         self.array_rows = array_rows
         self.array_cols = array_cols
-        
-        # 平滑处理参数 - 默认关闭以提升性能
-        self.enable_smoothing = False  # 关闭平滑处理提升性能
-        self.smooth_sigma = 0.5        # 减小sigma值降低计算量
-        
-        # 性能优化参数
+        self.rotation_deg = rotation_deg % 360
+
+        self.enable_smoothing = False
+        self.smooth_sigma = 0.5
+
+        # 30 FPS 节流渲染（45 Hz 采集丝滑不阻塞主线程）
         self.frame_skip_counter = 0
-        self.frame_skip_threshold = 2  # 每3帧渲染1帧
-        self.last_render_time = 0
-        self.min_render_interval = 0.033  # 最小渲染间隔33ms (30fps)
-        
-        # 创建强对比度颜色映射
+        self.frame_skip_threshold = 2
+        self.last_render_time = 0.0
+        self.min_render_interval = 0.033
+
         self.setup_colormap()
-        
-        # 创建matplotlib图形
         self.setup_figure()
-        
+
     def setup_colormap(self):
-        """设置高性能颜色映射 - 简化版本保持效果但提升性能"""
-        # 简化为8个关键颜色点，保持低压力区域对比度
+        """保持原有 8 级高对比医院风格颜色映射。"""
         colors_list = [
             '#FFFFFF',  # 纯白（0压力）
             '#80C0FF',  # 明亮浅蓝（低压力明显）
@@ -51,269 +53,156 @@ class HeatmapVisualizer:
             '#003366',  # 深蓝紫
             '#4A148C',  # 紫色
             '#B71C1C',  # 深红
-            '#2E0000'   # 极深（最高压力）
+            '#2E0000',  # 极深（最高压力）
         ]
-        
-        # 简单线性分布，减少计算开销
-        self.custom_cmap = colors.LinearSegmentedColormap.from_list(
-            'fast_pressure', colors_list, N=64  # 减少到64级，提升性能
-        )
-        
-        # 使用简单线性归一化，取消Gamma校正以提升性能
-        self.norm = colors.Normalize(vmin=0, vmax=255)
-        
-        # 压力单位转换：0-255 对应 0-60mmHg
-        self.pressure_scale = 60.0 / 255.0  # mmHg per unit
-    
+        self.custom_cmap = colors.LinearSegmentedColormap.from_list('fast_pressure', colors_list, N=64)
+        self.norm = colors.Normalize(vmin=0, vmax=self.profile.adc_max)
+
     def smooth_data(self, data_matrix):
-        """对数据进行高斯平滑处理，进一步消除边界感"""
         if not self.enable_smoothing:
             return data_matrix
-        
         try:
-            # 使用高斯滤波进行平滑处理
-            smoothed = ndimage.gaussian_filter(data_matrix, sigma=self.smooth_sigma, mode='nearest')
-            return smoothed
-        except:
-            # 如果scipy不可用，返回原数据
+            return ndimage.gaussian_filter(data_matrix, sigma=self.smooth_sigma, mode='nearest')
+        except Exception:
             return data_matrix
-        
+
+    def _extent_and_figsize(self):
+        height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
+        aspect = width_mm / max(height_mm, 1.0)
+        if aspect >= 1.2:
+            figsize = (11.5, 11.5 / aspect + 0.8)
+        elif aspect <= 0.85:
+            figsize = (8.5 * aspect + 1.2, 8.5)
+        else:
+            figsize = (9.5, 9.5)
+        # extent: [left, right, bottom, top] 使 (0,0) 在左上角且严格保持真实物理比例
+        extent = [0.0, width_mm, height_mm, 0.0]
+        return extent, height_mm, width_mm, figsize
+
+    def _draw_orientation_guides(self, height_mm: float, width_mm: float):
+        """在热力图边缘标注靠墙边与靠椅端参考提示，方便现场摆放核对。"""
+        rot = self.rotation_deg % 360
+        if rot in (0, 180):
+            top_txt = "▲ 靠墙/桌长边 (1650 mm)" if rot == 0 else "▼ 靠墙/桌长边 (1650 mm，已翻转180°)"
+            side_txt = "靠椅端" if rot == 0 else "远端"
+            self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm) — 左侧：{side_txt}", fontsize=10, color='#37474f')
+            self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
+            self.ax.text(width_mm * 0.5, 35, top_txt, ha='center', va='top',
+                         fontsize=9.5, fontweight='bold', color='#1976d2',
+                         bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
+        else:
+            self.ax.set_xlabel(f"短边 ({width_mm:.0f} mm) — 已旋转 {rot}°", fontsize=10, color='#37474f')
+            self.ax.set_ylabel(f"长边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
+            self.ax.text(width_mm * 0.5, 55, f"竖向视图（旋转 {rot}°）", ha='center', va='top',
+                         fontsize=9.5, fontweight='bold', color='#1976d2',
+                         bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
+
     def setup_figure(self):
-        """设置matplotlib图形"""
-        # 根据数组尺寸调整图形大小
-        aspect_ratio = self.array_cols / self.array_rows
-        
-        # 基于数据真实比例计算最佳显示尺寸，同时最大化利用显示空间
-        if aspect_ratio > 1.5:  # 宽矩形（如32x64=2.0, 32x96=3.0）
-            # 让宽矩形尽可能占满水平空间
-            base_width = 16  # 更大的宽度
-            figsize = (base_width, base_width / aspect_ratio)
-        elif aspect_ratio < 0.7:  # 高矩形（如64x32, 96x32）
-            # 让高矩形尽可能占满垂直空间
-            base_height = 12
-            figsize = (base_height * aspect_ratio, base_height)
-        else:  # 接近正方形
-            figsize = (12, 12)
-        
+        extent, height_mm, width_mm, figsize = self._extent_and_figsize()
         self.fig = Figure(figsize=figsize, dpi=100, facecolor='white')
         self.ax = self.fig.add_subplot(111)
-        
-        # 初始化数据
-        initial_data = np.zeros((self.array_rows, self.array_cols))
-        
-        # 创建热力图 - 优化性能设置
+
+        initial_data = np.zeros((self.array_rows, self.array_cols), dtype=np.float32)
         self.im = self.ax.imshow(
-            initial_data, 
+            initial_data,
             cmap=self.custom_cmap,
             norm=self.norm,
-            interpolation='bilinear',  # 双线性插值，性能与效果的平衡
-            aspect='equal',            # 保持像素点正方形，确保正确比例显示
-            animated=True,             # 启用动画模式提高性能
-            alpha=1.0,                 # 去掉透明度提升性能
-            rasterized=True            # 栅格化渲染提升性能
+            interpolation='bilinear',
+            aspect='equal',
+            extent=extent,
+            animated=True,
+            alpha=1.0,
+            rasterized=True,
         )
-        
-        # 设置标题和标签 - 移除轴标签，只保留刻度
+        self._draw_orientation_guides(height_mm, width_mm)
         self.update_title()
-        # 移除X/Y轴标签以简化界面
-        
-        # 为提升性能，完全移除网格线
-        # 网格线会增加渲染开销，影响实时性能
-        
-        # 设置坐标轴标签
-        self.ax.set_xticks(range(0, self.array_cols, max(1, self.array_cols//8)))
-        self.ax.set_yticks(range(0, self.array_rows, max(1, self.array_rows//8)))
-        
-        # 添加颜色条
-        self.colorbar = self.fig.colorbar(self.im, ax=self.ax, fraction=0.046, pad=0.04)
-        self.colorbar.set_label('Pressure (mmHg)', rotation=270, labelpad=25, fontsize=14, fontweight='bold')
-        
-        # 设置颜色条标签 - 显示mmHg单位，0-255对应0-60mmHg
-        tick_positions = [0, 42, 85, 128, 170, 213, 255]  # 更多刻度点
-        tick_labels = [f'{int(pos * self.pressure_scale)} mmHg' for pos in tick_positions]
+
+        self.colorbar = self.fig.colorbar(self.im, ax=self.ax, fraction=0.038, pad=0.03)
+        self.colorbar.set_label('足底压力强度 (ADC 0-255)', rotation=270, labelpad=18, fontsize=11, fontweight='bold')
+        tick_positions = [0, 51, 102, 153, 204, 255]
         self.colorbar.set_ticks(tick_positions)
-        self.colorbar.set_ticklabels(tick_labels)
-        
-        # 设置坐标轴范围，确保热力图填满整个显示区域
-        self.ax.set_xlim(-0.5, self.array_cols - 0.5)
-        self.ax.set_ylim(self.array_rows - 0.5, -0.5)  # 翻转Y轴，让(0,0)在左上角
-        
-        # 调整布局，为颜色条预留空间，让热力图尽可能大
-        self.fig.subplots_adjust(left=0.05, right=0.8, top=0.95, bottom=0.05)
-        
-        # 嵌入到tkinter
+        self.colorbar.set_ticklabels([str(p) for p in tick_positions])
+
+        self.fig.tight_layout()
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.parent_frame)
         self.canvas.draw()
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
-        
-    def update_title(self):
-        """更新标题"""
-        title = f'Pressure Sensor ({self.array_rows}x{self.array_cols}) - Smooth Gradient'
-        self.ax.set_title(title, fontsize=16, fontweight='bold', pad=20)
-        
+
+    def update_title(self, statistics=None):
+        if statistics:
+            title = (
+                f"{self.profile.model_code} ({self.array_rows}×{self.array_cols})  |  "
+                f"峰值: {statistics['max_value']}   总负荷: {statistics['sum_value']}   "
+                f"左/右: {statistics.get('left_ratio', 0.0):.1f}% / {statistics.get('right_ratio', 0.0):.1f}%"
+            )
+        else:
+            title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm, {self.array_rows}×{self.array_cols}) - 等待数据"
+        self.ax.set_title(title, fontsize=12.5, fontweight='bold', color='#1976d2', pad=12)
+
+    def set_rotation(self, rotation_deg: int):
+        new_rot = int(rotation_deg) % 360
+        if new_rot == self.rotation_deg:
+            return
+        self.rotation_deg = new_rot
+        self._rebuild_axes()
+
+    def set_array_size(self, rows, cols):
+        if rows != self.array_rows or cols != self.array_cols:
+            self.array_rows = int(rows)
+            self.array_cols = int(cols)
+            self._rebuild_axes()
+
+    def _rebuild_axes(self):
+        extent, height_mm, width_mm, _ = self._extent_and_figsize()
+        self.ax.clear()
+        initial_data = np.zeros((self.array_rows, self.array_cols), dtype=np.float32)
+        self.im = self.ax.imshow(
+            initial_data,
+            cmap=self.custom_cmap,
+            norm=self.norm,
+            interpolation='bilinear',
+            aspect='equal',
+            extent=extent,
+            animated=True,
+            alpha=1.0,
+            rasterized=True,
+        )
+        self._draw_orientation_guides(height_mm, width_mm)
+        self.update_title()
+        self.fig.tight_layout()
+        self.canvas.draw_idle()
+
     def update_data(self, matrix_2d, statistics=None):
-        """更新显示数据 - 带帧跳跃优化"""
         try:
-            # 检查数据有效性
             if matrix_2d is None or matrix_2d.size == 0:
                 return
-            
-            # 帧跳跃优化：控制渲染频率
-            import time
-            current_time = time.time()
-            
-            # 如果距离上次渲染时间太短，跳过此帧
-            if current_time - self.last_render_time < self.min_render_interval:
+            now = time.time()
+            if now - self.last_render_time < self.min_render_interval:
                 self.frame_skip_counter += 1
                 if self.frame_skip_counter < self.frame_skip_threshold:
                     return
-            
-            # 重置计数器并记录渲染时间
             self.frame_skip_counter = 0
-            self.last_render_time = current_time
-            
-            # 应用平滑处理
-            smoothed_matrix = self.smooth_data(matrix_2d)
-            
-            # 检查数组大小是否改变，如果改变需要重新配置
+            self.last_render_time = now
+
             if matrix_2d.shape != (self.array_rows, self.array_cols):
-                self.array_rows, self.array_cols = matrix_2d.shape
-                # 需要重新设置图像大小
-                self.set_array_size(self.array_rows, self.array_cols)
-                # 重新设置后，继续用新数据更新（不要return）
-                smoothed_matrix = self.smooth_data(matrix_2d)  # 重新计算平滑数据
-            
-            # 更新热力图数据
-            self.im.set_array(smoothed_matrix)
-            
-            # 确保颜色映射范围正确
-            self.im.set_clim(0, 255)
-            
-            # 更新标题包含统计信息
+                self.set_array_size(matrix_2d.shape[0], matrix_2d.shape[1])
+
+            smoothed = self.smooth_data(matrix_2d)
+            self.im.set_array(smoothed)
+            self.im.set_clim(0, self.profile.adc_max)
             if statistics:
-                max_mmhg = statistics["max_value"] * self.pressure_scale
-                min_mmhg = statistics["min_value"] * self.pressure_scale
-                avg_mmhg = statistics["mean_value"] * self.pressure_scale
-                title = f'Pressure ({self.array_rows}x{self.array_cols}) - '
-                title += f'Max:{max_mmhg:.1f} Min:{min_mmhg:.1f} Avg:{avg_mmhg:.1f}mmHg'
-                self.ax.set_title(title, fontsize=16, fontweight='bold', pad=20)
-            
-            # 使用快速重绘，只更新数据区域
-            self.canvas.draw_idle()  # 使用idle绘制，减少频繁重绘
-            
-        except Exception as e:
+                self.update_title(statistics)
+            self.canvas.draw_idle()
+        except Exception:
             pass
-            
-    def set_array_size(self, rows, cols):
-        """设置新的阵列大小"""
-        if rows != self.array_rows or cols != self.array_cols:
-            self.array_rows = rows
-            self.array_cols = cols
-            
-            # 根据新的数组尺寸调整图形大小
-            aspect_ratio = self.array_cols / self.array_rows
-            
-            # 基于数据真实比例计算最佳显示尺寸，同时最大化利用显示空间
-            if aspect_ratio > 1.5:  # 宽矩形（如32x64=2.0, 32x96=3.0）
-                # 让宽矩形尽可能占满水平空间
-                base_width = 16  # 更大的宽度
-                figsize = (base_width, base_width / aspect_ratio)
-            elif aspect_ratio < 0.7:  # 高矩形（如64x32, 96x32）
-                # 让高矩形尽可能占满垂直空间
-                base_height = 12
-                figsize = (base_height * aspect_ratio, base_height)
-            else:  # 接近正方形
-                figsize = (12, 12)
-                
-            self.fig.set_figwidth(figsize[0])
-            self.fig.set_figheight(figsize[1])
-            
-            # 清除旧的图形
-            self.ax.clear()
-            
-            # 重新创建图形组件
-            initial_data = np.zeros((self.array_rows, self.array_cols))
-            
-            # 创建热力图
-            self.im = self.ax.imshow(
-                initial_data, 
-                cmap=self.custom_cmap,
-                norm=self.norm,
-                interpolation='bilinear',
-                aspect='equal',
-                animated=True,
-                alpha=1.0,
-                rasterized=True
-            )
-            
-            # 更新标题
-            self.update_title()
-            
-            # 设置坐标轴
-            self.ax.set_xticks(range(0, self.array_cols, max(1, self.array_cols//8)))
-            self.ax.set_yticks(range(0, self.array_rows, max(1, self.array_rows//8)))
-            
-            # 重新添加颜色条（如果不存在）
-            if not hasattr(self, 'colorbar') or self.colorbar is None:
-                self.colorbar = self.fig.colorbar(self.im, ax=self.ax, fraction=0.046, pad=0.04)
-                self.colorbar.set_label('Pressure (mmHg)', rotation=270, labelpad=25, fontsize=14, fontweight='bold')
-                
-                # 设置颜色条标签
-                tick_positions = [0, 42, 85, 128, 170, 213, 255]
-                tick_labels = [f'{int(pos * self.pressure_scale)} mmHg' for pos in tick_positions]
-                self.colorbar.set_ticks(tick_positions)
-                self.colorbar.set_ticklabels(tick_labels)
-            
-            # 设置坐标轴范围，确保热力图填满整个显示区域
-            self.ax.set_xlim(-0.5, self.array_cols - 0.5)
-            self.ax.set_ylim(self.array_rows - 0.5, -0.5)  # 翻转Y轴，让(0,0)在左上角
-            
-            # 调整布局，为颜色条预留空间，让热力图尽可能大
-            self.fig.subplots_adjust(left=0.05, right=0.8, top=0.95, bottom=0.05)
-            
-            # 关键：重新计算紧凑布局，适应新的宽高比
-            self.fig.tight_layout()
-            
-            # 强制canvas重新调整大小以适应新的figure
-            canvas_widget = self.canvas.get_tk_widget()
-            canvas_widget.pack_forget()  # 先取消pack
-            canvas_widget.pack(fill='both', expand=True)  # 重新pack
-            
-            # 关键：强制更新tkinter布局，获取正确的canvas大小
-            canvas_widget.update_idletasks()
-            
-            # 手动触发matplotlib的resize事件，模拟窗口缩放的效果
-            # 获取canvas的当前大小
-            canvas_width = canvas_widget.winfo_width()
-            canvas_height = canvas_widget.winfo_height()
-            
-            # 只有当canvas有有效大小时才触发resize
-            if canvas_width > 1 and canvas_height > 1:
-                # 手动触发matplotlib的resize，模拟窗口大小变化
-                # 创建一个resize事件并处理
-                try:
-                    self.canvas.resize(canvas_width, canvas_height)
-                except:
-                    # 如果resize方法不存在，尝试其他方法
-                    try:
-                        # 强制重新计算figure大小
-                        self.fig.set_size_inches(canvas_width/100, canvas_height/100)
-                        self.fig.tight_layout()
-                    except:
-                        pass
-            
-            # 重绘画布
-            self.canvas.draw()
-            
+
     def get_figure(self):
-        """获取matplotlib图形对象"""
         return self.fig
-    
+
     def save_snapshot(self, filename):
-        """保存热力图快照"""
         try:
             self.fig.savefig(filename, dpi=300, bbox_inches='tight')
             return True
-        except Exception as e:
-            print(f"保存快照失败: {e}")
-            return False 
+        except Exception as exc:
+            print(f"保存快照失败: {exc}")
+            return False

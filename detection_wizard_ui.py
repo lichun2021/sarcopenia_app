@@ -1,526 +1,884 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-检测向导界面组件 - 翻页式检测流程
-用于6步检测流程的连续界面显示
+V2.0 五阶段多试次检测向导（保持现有医院风格）。
+
+核心能力：
+  - 统一执行 准备0(静立称重) + 4 动作(坐站起立/提踵/单腿站立/原地踏步) 共 11 个有序试次
+  - 支持第 1 遍完即跳至下一动作、未做满次数按比例折算、跳过动作/单侧(记 0 分)、单试次重测
+  - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示一键旋转重测
+  - 单腿站立实时监测离地起表与对侧触地自动停表（上限 30s）
+  - 遍/组间内置休息倒计时（60s / 30s，支持跳过休息）
+  - 红色“不适/疲劳立即停止”急停按钮，安全保留全部已完成数据
+  - 每个试次保存后立即在本地执行轻量算法质检并展示即时结果
 """
 
-import tkinter as tk
-from tkinter import ttk, messagebox
+from __future__ import annotations
+
 import csv
+from datetime import datetime, timedelta
 import json
+from pathlib import Path
 import queue
 import re
 import threading
 import time
-from datetime import datetime, timedelta
-from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from assessment_database import AssessmentDatabase, assessment_db as db
+from assessment_engine.analyzers import analyze_trial_recording
+from assessment_engine.preprocessor import load_trial_csv
+from assessment_protocol import (
+    ACTION_DEFINITIONS,
+    ACTION_HEEL_RAISE,
+    ACTION_ORDER,
+    ACTION_QUIET_STAND,
+    ACTION_SINGLE_LEG,
+    ACTION_SIT_TO_STAND,
+    ACTION_STEPPING,
+    SIDE_LEFT,
+    SIDE_RIGHT,
+    SUPPORT_LABELS,
+    SUPPORT_NONE,
+    SUPPORT_ONE_HAND,
+    SUPPORT_TWO_HANDS,
+)
 from data_processor import DataProcessor
-from sarcopenia_database import db
+from mat_profile import (
+    DEFAULT_MAT_PROFILE,
+    FACING_AWAY_CHAIR,
+    FACING_WALL,
+    MatHardwareProfile,
+    detect_orientation_mismatch,
+    get_mat_profile,
+    orient_to_body_frame,
+)
 
 
-class StepRecorder:
-    """接收线程仅入队。工作线程负责逐帧转换、写文件并在结束时关闭文件。"""
+class TrialRecorder:
+    """采集线程仅入队；后台工作线程执行 JQGY-YL-295 三步重映射、旋转、写 CSV + .meta.json 并维护实时监控快照。"""
 
-    def __init__(self, path, interface, device_info):
-        self.path = path
-        self.partial_path = path.with_suffix('.csv.partial')
+    def __init__(
+        self,
+        path: Path,
+        interface,
+        device_info: Dict[str, Any],
+        trial_meta: Dict[str, Any],
+        baseline_load: float = 0.0,
+    ):
+        self.path = Path(path)
+        self.partial_path = self.path.with_suffix(".csv.partial")
+        self.meta_path = self.path.with_suffix(".meta.json")
         self.interface = interface
         self.generation = interface.connection_generation
-        self.pair_drops_at_start = sum(interface.pair_dropped.copy().values())
-        rows, cols = map(int, device_info['array_size'].split('x'))
-        self.processor = DataProcessor(rows, cols)
-        self.single_port = device_info.get('com_ports', 1) == 1
+        self.pair_drops_at_start = sum(getattr(interface, "pair_dropped", {}).copy().values())
+        self.profile: MatHardwareProfile = get_mat_profile(device_info.get("spec_id"))
+        self.rotation_deg = int(device_info.get("rotation_deg", 0)) % 360
+        self.processor = DataProcessor(
+            self.profile.array_rows,
+            self.profile.array_cols,
+            profile=self.profile,
+            rotation_deg=self.rotation_deg,
+        )
+        self.trial_meta = dict(trial_meta)
+        self.baseline_load = float(baseline_load or 0.0)
+
         self.started_at = datetime.now()
         self.started_monotonic = time.monotonic()
-        self.frames = queue.Queue(maxsize=512)
+        self.frames: queue.Queue = queue.Queue(maxsize=512)
         self.stopping = threading.Event()
         self.done = threading.Event()
         self.rows = 0
-        self.error = None
+        self.duration_sec = 0.0
+        self.error: Optional[str] = None
         self.commit_requested = False
-        self.worker = threading.Thread(target=self._write, name='step-csv-writer', daemon=False)
+
+        # 实时状态快照（供向导 UI 定时读取：方向自检缓冲、实时负荷、单腿离地/触地自动监测）
+        self._live_lock = threading.Lock()
+        self._orient_buffer: List[np.ndarray] = []
+        self.live_total_load = 0.0
+        self.live_left_ratio = 50.0
+        self.live_right_ratio = 50.0
+        self.sls_lifted_since: Optional[float] = None
+        self.sls_hold_sec = 0.0
+        self.sls_auto_touchdown = False
+        self._sls_off_streak = 0
+        self._sls_touch_streak = 0
+
+        self.worker = threading.Thread(target=self._write, name="trial-csv-writer", daemon=False)
 
     def start(self):
         self.worker.start()
         self.interface.set_frame_listener(self.accept)
 
     def accept(self, frame):
-        if self.error or self.stopping.is_set() or frame['captured_monotonic'] < self.started_monotonic:
+        if self.error or self.stopping.is_set() or frame["captured_monotonic"] < self.started_monotonic:
             return
-        if frame['connection_generation'] != self.generation:
-            self.error = "采集中设备重新连接，请重新执行此步"
+        if frame["connection_generation"] != self.generation:
+            self.error = "采集中设备重新连接，请重新执行本试次"
             return
         try:
             self.frames.put_nowait(frame)
         except queue.Full:
-            self.error = "写入队列已满，未能保存全部采集帧，请重新执行此步"
+            self.error = "写入队列已满，未能保存全部采集帧，请重新执行本试次"
 
-    def stop(self, complete=False):
+    def stop(self, complete: bool = False):
         self.interface.set_frame_listener(None)
-        self.pair_drops = max(0, sum(self.interface.pair_dropped.copy().values()) - self.pair_drops_at_start)
+        self.pair_drops = max(0, sum(getattr(self.interface, "pair_dropped", {}).copy().values()) - self.pair_drops_at_start)
         self.commit_requested = complete
         self.stopping.set()
+
+    def get_orientation_sample(self) -> List[np.ndarray]:
+        with self._live_lock:
+            return list(self._orient_buffer)
+
+    def get_live_snapshot(self) -> Dict[str, Any]:
+        with self._live_lock:
+            return {
+                "rows": self.rows,
+                "total_load": self.live_total_load,
+                "left_ratio": self.live_left_ratio,
+                "right_ratio": self.live_right_ratio,
+                "sls_lifted": self.sls_lifted_since is not None,
+                "sls_hold_sec": self.sls_hold_sec,
+                "sls_auto_touchdown": self.sls_auto_touchdown,
+                "orient_frames": len(self._orient_buffer),
+            }
+
+    def _update_live_monitors(self, matrix_2d: np.ndarray, elapsed: float, stats: Dict[str, Any]):
+        action_code = self.trial_meta.get("action_code")
+        facing = self.trial_meta.get("facing", FACING_AWAY_CHAIR)
+        side = self.trial_meta.get("side", "BOTH")
+
+        # 旋转到人体规范坐标系用于单腿实时判定与左右统计
+        body_mat, _, _ = orient_to_body_frame(matrix_2d.astype(np.float64), facing, self.profile, self.rotation_deg)
+        mid_c = body_mat.shape[1] // 2
+        l_sum = float(body_mat[:, :mid_c].sum())
+        r_sum = float(body_mat[:, mid_c:].sum())
+        tot = l_sum + r_sum
+        l_pct = (l_sum / tot * 100.0) if tot > 10 else 50.0
+        r_pct = (100.0 - l_pct) if tot > 10 else 50.0
+
+        with self._live_lock:
+            self.live_total_load = tot
+            self.live_left_ratio = round(l_pct, 1)
+            self.live_right_ratio = round(r_pct, 1)
+
+            # 采集前 ~2.5 秒（最多 90 帧）缓存用于双足物理轴向方向自检
+            if action_code != ACTION_SINGLE_LEG and len(self._orient_buffer) < 90 and tot > 80.0:
+                self._orient_buffer.append(matrix_2d.copy())
+
+            # 单腿站立实时离地起表 / 触地自动停表监测
+            if action_code == ACTION_SINGLE_LEG:
+                base = self.baseline_load if self.baseline_load > 50.0 else max(tot, 1.0)
+                lifted_val = r_sum if side == SIDE_LEFT else l_sum
+                support_val = l_sum if side == SIDE_LEFT else r_sum
+                lifted_ratio = lifted_val / base
+                support_ratio = support_val / base
+
+                if self.sls_lifted_since is None:
+                    if lifted_ratio < 0.06 and support_ratio > 0.30:
+                        self._sls_off_streak += 1
+                        if self._sls_off_streak >= 6:  # 约 0.13s 确认抬脚离地
+                            self.sls_lifted_since = elapsed
+                            self._sls_touch_streak = 0
+                    else:
+                        self._sls_off_streak = 0
+                else:
+                    self.sls_hold_sec = max(0.0, elapsed - self.sls_lifted_since)
+                    if lifted_ratio > 0.10:
+                        self._sls_touch_streak += 1
+                        if self._sls_touch_streak >= 4:  # 约 0.09s 确认对侧脚触地
+                            self.sls_auto_touchdown = True
+                    else:
+                        self._sls_touch_streak = 0
 
     def _write(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.partial_path.open('x', newline='', encoding='utf-8') as output:
+            last_elapsed = 0.0
+            with self.partial_path.open("x", newline="", encoding="utf-8") as output:
                 writer = csv.writer(output)
-                writer.writerow(['time', 'max', 'timestamp', 'area', 'press', 'data'])
+                writer.writerow(["time", "max", "timestamp", "area", "press", "data"])
                 while not self.stopping.is_set() or not self.frames.empty():
                     try:
                         frame = self.frames.get(timeout=0.05)
                     except queue.Empty:
                         continue
-                    if len(frame['data']) != self.processor.total_points:
-                        raise ValueError("收到的帧尺寸与本步骤配置不符")
-                    if self.single_port:
-                        result = self.processor.process_frame_data(frame)
-                        if 'error' in result:
-                            raise ValueError(result['error'])
-                        matrix = result['matrix_2d']
-                        stats = result['statistics']
-                    else:
-                        # 多口接口已逐板完成 JQ 与横向拼接，包括旧版三口步道。
-                        values, _ = self.processor.prepare_data(frame['data'])
-                        matrix = values.reshape(self.processor.array_rows, self.processor.array_cols)
-                        stats = self.processor.calculate_statistics(matrix)
-                    elapsed = frame['captured_monotonic'] - self.started_monotonic
+                    if len(frame["data"]) != self.profile.expected_payload_bytes:
+                        raise ValueError(
+                            f"收到的帧字节数({len(frame['data'])})与规格 {self.profile.model_code}"
+                            f"({self.profile.expected_payload_bytes})不符"
+                        )
+                    result = self.processor.process_frame_data(frame, enable_jq_transform=True)
+                    if "error" in result:
+                        raise ValueError(result["error"])
+                    matrix = result["matrix_2d"]
+                    stats = result["statistics"]
+                    elapsed = frame["captured_monotonic"] - self.started_monotonic
+                    last_elapsed = max(last_elapsed, elapsed)
                     timestamp = self.started_at + timedelta(seconds=elapsed)
-                    wall_time = frame.get('timestamp') or timestamp.strftime('%H:%M:%S.%f')[:-3]
+                    wall_time = frame.get("timestamp") or timestamp.strftime("%H:%M:%S.%f")[:-3]
                     csv_timestamp = f"{timestamp:%Y/%m/%d} {wall_time.replace('.', ':')}"
                     values = matrix.ravel().tolist()
-                    writer.writerow((elapsed, stats['max_value'], csv_timestamp,
-                                     stats['contact_area'], stats['sum_value'], json.dumps(values, separators=(',', ':'))))
+                    writer.writerow((
+                        round(elapsed, 5),
+                        stats["max_value"],
+                        csv_timestamp,
+                        stats["contact_area"],
+                        stats["sum_value"],
+                        json.dumps(values, separators=(",", ":")),
+                    ))
                     self.rows += 1
+                    self._update_live_monitors(matrix, elapsed, stats)
+
+            self.duration_sec = round(last_elapsed, 3)
             if self.commit_requested and not self.error and self.rows:
                 self.partial_path.rename(self.path)
-            elif not self.rows:
-                self.partial_path.unlink()
+                meta = {
+                    **self.trial_meta,
+                    "spec_id": self.profile.spec_id,
+                    "model_code": self.profile.model_code,
+                    "rows": int(self.profile.array_rows),
+                    "cols": int(self.profile.array_cols),
+                    "mat_rotation_deg": self.rotation_deg,
+                    "physical_length_mm": self.profile.physical_length_mm,
+                    "physical_width_mm": self.profile.physical_width_mm,
+                    "frame_count": self.rows,
+                    "duration_sec": self.duration_sec,
+                    "recorded_at": self.started_at.isoformat(),
+                }
+                self.meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            elif self.partial_path.exists():
+                self.partial_path.unlink(missing_ok=True)
         except Exception as exc:
-            self.error = f"保存检测数据失败：{exc}"
+            self.error = f"保存采集数据失败：{exc}"
+            self.partial_path.unlink(missing_ok=True)
         finally:
             self.done.set()
 
 
+# 兼容旧名称引用
+StepRecorder = TrialRecorder
+
+
 class DetectionWizardDialog:
-    """检测向导对话框 - 翻页式6步检测"""
-    
-    def __init__(self, parent, patient_info, session_info):
-        # 区分UI parent和主界面对象
-        if hasattr(parent, 'root'):
-            # parent是主界面对象
+    """V2.0 五阶段多试次检测向导（医院白底蓝字卡片风格）。"""
+
+    def __init__(self, parent, patient_info: Dict[str, Any], session_info: Dict[str, Any],
+                 database: AssessmentDatabase = db):
+        if hasattr(parent, "root"):
             self.main_ui = parent
-            self.parent = parent.root  # 用于创建Tkinter对话框
+            self.parent = parent.root
         else:
-            # parent是Tkinter root对象
             self.parent = parent
             self.main_ui = None
-        
+
+        self.db = database
         self.patient_info = patient_info
-        self.session_info = session_info
-        self.total_steps = 6
-        
-        steps = db.get_session_steps(session_info['id'])
-        self.step_ids = {step['step_number']: step['id'] for step in steps}
-        self.step_results = {step['step_number']: step for step in steps if step['status'] == 'completed'}
-        self.current_step = next((n for n in range(1, self.total_steps + 1) if n not in self.step_results), self.total_steps)
+        self.session_info = self.db.get_session_by_id(session_info["id"]) or session_info
+        self.trials: List[Dict[str, Any]] = self.db.get_session_trials(self.session_info["id"])
+        self.total_trials = len(self.trials)
+
+        # 定位到第一个未处理（pending / in_progress）的试次
+        self.current_idx = next(
+            (i for i, tr in enumerate(self.trials) if tr["status"] not in ("completed", "skipped")),
+            max(0, self.total_trials - 1),
+        )
         self.is_running = False
-        self.recorder = None
+        self.recorder: Optional[TrialRecorder] = None
         self._callback = None
+        self._rest_callback = None
+        self._rest_remaining = 0
         self._finishing = False
         self._waiting_device = False
-        
-        # 将自己注册到主界面作为活动检测向导
-        if self.main_ui and hasattr(self.main_ui, '_active_detection_wizard'):
+        self._orientation_checked_this_trial = False
+        self.completed_session = False
+
+        if self.main_ui and hasattr(self.main_ui, "_active_detection_wizard"):
             self.main_ui._active_detection_wizard = self
-        
-        # 6步检测配置
-        self.steps_config = {
-            1: {
-                "name": "静坐检测",
-                "device": "坐垫", 
-                "duration": 10,
-                "auto_finish": True,
-                "description": "请患者在坐垫上保持静坐姿势，身体放松，双脚平放在地面上。\n此步骤用于测量静态坐位时的压力分布。"
-            },
-            2: {
-                "name": "起坐测试",
-                "device": "坐垫",
-                "duration": 30, 
-                "auto_finish": True,
-                "description": "请患者进行5次起坐动作，从坐位到站立再到坐位。\n动作要缓慢平稳，测量动态起坐过程中的压力变化。"
-            },
-            3: {
-                "name": "静态站立",
-                "device": "脚垫",
-                "duration": 10,
-                "auto_finish": True,
-                "description": "请患者在脚垫上保持自然站立姿势，双脚分开与肩同宽。\n此步骤用于测量静态站立时的压力分布和平衡能力。"
-            },
-            4: {
-                "name": "前后脚站立", 
-                "device": "脚垫",
-                "duration": 10,
-                "auto_finish": True,
-                "description": "请患者在脚垫上采用前后脚站立姿势（一脚在前，一脚在后）。\n此步骤用于测量非对称站立时的平衡控制能力。"
-            },
-            5: {
-                "name": "双脚前后站立",
-                "device": "脚垫", 
-                "duration": 10,
-                "auto_finish": True,
-                "description": "请患者在脚垫上采用双脚前后站立姿势，脚跟对脚尖排列。\n此步骤用于测量更高难度的平衡控制能力。"
-            },
-            6: {
-                "name": "4.5米步道折返",
-                "device": "步道",
-                "duration": 60,
-                "auto_finish": False,
-                "description": "请患者在4.5米长的步道上来回行走，保持正常步行速度。\n此步骤用于测量步态参数和行走过程中的压力分布。"
-            }
-        }
-        
-        # 创建对话框窗口 - 优化显示避免闪烁
+
         self.dialog = tk.Toplevel(self.parent)
-        self.dialog.title(f"🔬 肌少症检测向导 - {patient_info['name']}")
-        
-        # 先隐藏窗口，避免初始化时的闪烁
+        self.dialog.title(f"🔬 智能肌少症检测向导 (V2.0) - {patient_info['name']}")
         self.dialog.withdraw()
-        
-        self.dialog.geometry("800x800")  # 增加窗口高度
+        self.dialog.geometry("880x780")
         self.dialog.resizable(False, False)
-        self.dialog.grab_set()  # 模态对话框
-        
-        # 居中显示
+        self.dialog.grab_set()
         self.dialog.transient(self.parent)
-        
-        # 设置图标
+        self.dialog.configure(bg="#ffffff")
         try:
             self.dialog.iconbitmap("icon.ico")
-        except:
+        except Exception:
             pass
-        
-        # 创建界面
+
         self.create_ui()
-        self.update_step_content()
-        
-        # 绑定关闭事件
+        self.update_trial_view()
+
         self.dialog.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.dialog.bind("<Destroy>", self._on_destroy, add="+")
-        
-        # 居中显示并显示窗口
+
         self.center_window()
         self.dialog.deiconify()
-        
-        # 初始检查：如果当前步骤设备未配置，给出提示
         self.check_initial_device_status()
-        
-        # 等待对话框关闭
         self.dialog.wait_window()
-    
+
     def center_window(self):
-        """居中显示窗口"""
         self.dialog.update_idletasks()
-        screen_width = self.dialog.winfo_screenwidth()
-        screen_height = self.dialog.winfo_screenheight()
-        x = (screen_width - 800) // 2
-        y = (screen_height - 800) // 2
-        self.dialog.geometry(f"800x800+{x}+{y}")
-    
+        sw = self.dialog.winfo_screenwidth()
+        sh = self.dialog.winfo_screenheight()
+        x = max(0, (sw - 880) // 2)
+        y = max(0, (sh - 780) // 2)
+        self.dialog.geometry(f"880x780+{x}+{y}")
+
     def create_ui(self):
-        """创建用户界面"""
-        # 主框架
-        main_frame = ttk.Frame(self.dialog, padding="20")
+        main_frame = ttk.Frame(self.dialog, padding="18", style="Hospital.TFrame")
         main_frame.pack(fill="both", expand=True)
-        
-        # 顶部患者信息和进度
-        header_frame = ttk.Frame(main_frame)
-        header_frame.pack(fill="x", pady=(0, 20))
-        
-        # 患者信息
-        patient_label = ttk.Label(header_frame, 
-                                 text=f"👤 患者: {self.patient_info['name']} ({self.patient_info['gender']}, {self.patient_info['age']}岁)",
-                                 font=('Microsoft YaHei UI', 12, 'bold'))
-        patient_label.pack(side="left")
-        
-        # 进度显示
-        self.progress_label = ttk.Label(header_frame, 
-                                       text=f"第 {self.current_step}/{self.total_steps} 步",
-                                       font=('Microsoft YaHei UI', 14, 'bold'),
-                                       foreground="#2196f3")
+
+        # 顶部患者与总体进度
+        header = ttk.Frame(main_frame, style="Hospital.TFrame")
+        header.pack(fill="x", pady=(0, 10))
+
+        visit_no = self.session_info.get("visit_number", 1)
+        ttk.Label(
+            header,
+            text=f"👤 患者: {self.patient_info['name']}（{self.patient_info['gender']}，{self.patient_info['age']}岁）  |  第 {visit_no} 次评估",
+            font=("Microsoft YaHei UI", 12, "bold"),
+            background="#ffffff",
+            foreground="#2c3e50",
+        ).pack(side="left")
+
+        self.progress_label = ttk.Label(
+            header, text="", font=("Microsoft YaHei UI", 11, "bold"),
+            background="#ffffff", foreground="#1976d2",
+        )
         self.progress_label.pack(side="right")
-        
-        # 进度条
-        progress_frame = ttk.Frame(main_frame)
-        progress_frame.pack(fill="x", pady=(0, 20))
-        
-        self.step_progress = ttk.Progressbar(progress_frame, mode='determinate', 
-                                           length=600, style="TProgressbar")
-        self.step_progress.pack(fill="x")
-        self.step_progress['maximum'] = self.total_steps
-        self.step_progress['value'] = self.current_step
-        
-        # 步骤内容区域
-        content_frame = ttk.LabelFrame(main_frame, text="检测步骤", padding="20")
-        content_frame.pack(fill="x", pady=(0, 15))
-        
-        # 步骤标题
-        self.step_title = ttk.Label(content_frame, 
-                                   text="",
-                                   font=('Microsoft YaHei UI', 16, 'bold'))
-        self.step_title.pack(pady=(0, 15))
-        
-        # 设备信息
-        device_frame = ttk.Frame(content_frame)
-        device_frame.pack(fill="x", pady=(0, 15))
-        
-        ttk.Label(device_frame, text="🔧 检测设备:", 
-                 font=('Microsoft YaHei UI', 11, 'bold')).pack(side="left")
-        self.device_label = ttk.Label(device_frame, text="", 
-                                     font=('Microsoft YaHei UI', 11),
-                                     foreground="#ff5722")
-        self.device_label.pack(side="left", padx=(10, 0))
-        
-        ttk.Label(device_frame, text="⏱️ 检测时长:", 
-                 font=('Microsoft YaHei UI', 11, 'bold')).pack(side="left", padx=(30, 0))
-        self.duration_label = ttk.Label(device_frame, text="", 
-                                       font=('Microsoft YaHei UI', 11),
-                                       foreground="#4caf50")
-        self.duration_label.pack(side="left", padx=(10, 0))
-        
-        # 检测说明
-        desc_frame = ttk.LabelFrame(content_frame, text="检测说明", padding="15")
-        desc_frame.pack(fill="x", pady=(0, 15))
-        
-        self.description_text = tk.Text(desc_frame, height=3, width=70,
-                                       font=('Microsoft YaHei UI', 10),
-                                       wrap=tk.WORD, relief='solid', borderwidth=1,
-                                       bg='#f8f9fa', fg='#495057', state='disabled')
+
+        # 5 阶段可视化指示条
+        stage_bar = ttk.Frame(main_frame, style="Hospital.TFrame")
+        stage_bar.pack(fill="x", pady=(0, 8))
+        self.stage_badges: Dict[str, tk.Label] = {}
+        for code in ACTION_ORDER:
+            ad = ACTION_DEFINITIONS[code]
+            lbl = tk.Label(
+                stage_bar,
+                text=f"{ad.stage_order}. {ad.short_name}",
+                font=("Microsoft YaHei UI", 9, "bold"),
+                bg="#f1f5f9",
+                fg="#475569",
+                padx=10,
+                pady=5,
+                relief="solid",
+                bd=1,
+            )
+            lbl.pack(side="left", expand=True, fill="x", padx=2)
+            self.stage_badges[code] = lbl
+
+        self.step_progress = ttk.Progressbar(main_frame, mode="determinate", maximum=max(1, self.total_trials))
+        self.step_progress.pack(fill="x", pady=(0, 12))
+
+        # 动作信息主卡片
+        content = ttk.LabelFrame(main_frame, text="当前评估试次", padding="14", style="Hospital.TLabelframe")
+        content.pack(fill="x", pady=(0, 10))
+
+        title_row = ttk.Frame(content, style="Hospital.TFrame")
+        title_row.pack(fill="x", pady=(0, 8))
+        self.step_title = ttk.Label(title_row, text="", font=("Microsoft YaHei UI", 15, "bold"),
+                                    background="#ffffff", foreground="#1976d2")
+        self.step_title.pack(side="left")
+        self.trial_status_badge = tk.Label(title_row, text="待检测", font=("Microsoft YaHei UI", 9, "bold"),
+                                           bg="#e3f2fd", fg="#1976d2", padx=8, pady=3)
+        self.trial_status_badge.pack(side="right")
+
+        # 设备、时长与可选支撑方式标注行
+        meta_row = ttk.Frame(content, style="Hospital.TFrame")
+        meta_row.pack(fill="x", pady=(0, 8))
+        self.device_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10), background="#ffffff")
+        self.device_label.pack(side="left", padx=(0, 18))
+        self.duration_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10, "bold"),
+                                        background="#ffffff", foreground="#28a745")
+        self.duration_label.pack(side="left", padx=(0, 18))
+
+        # 支撑方式轻量标注（或静立称重轻扶勾选）
+        self.option_container = ttk.Frame(meta_row, style="Hospital.TFrame")
+        self.option_container.pack(side="right")
+        self.support_var = tk.StringVar(value=SUPPORT_NONE)
+        self.assisted_var = tk.BooleanVar(value=bool(self.session_info.get("baseline_assisted", False)))
+
+        # 操作说明 + 朝向与安全提示
+        desc_frame = ttk.LabelFrame(content, text="操作说明与安全要点", padding="10", style="Hospital.TLabelframe")
+        desc_frame.pack(fill="x", pady=(0, 8))
+        self.description_text = tk.Text(
+            desc_frame, height=4, font=("Microsoft YaHei UI", 9.5),
+            wrap=tk.WORD, relief="flat", bg="#f8f9fa", fg="#2c3e50", state="disabled",
+        )
         self.description_text.pack(fill="x")
-        
-        # 状态和计时区域
-        status_frame = ttk.LabelFrame(content_frame, text="检测状态", padding="15")
-        status_frame.pack(fill="x", pady=(0, 15))
-        
-        # 状态标签
-        self.status_label = ttk.Label(status_frame, text="⏸️ 等待开始", 
-                                     font=('Microsoft YaHei UI', 14, 'bold'),
-                                     foreground="#2196f3")
-        self.status_label.pack(pady=(0, 10))
-        
-        # 时间显示
-        time_frame = ttk.Frame(status_frame)
-        time_frame.pack(fill="x")
-        
-        ttk.Label(time_frame, text="已用时间:", 
-                 font=('Microsoft YaHei UI', 11)).pack(side="left")
-        self.elapsed_label = ttk.Label(time_frame, text="00:00", 
-                                      font=('Microsoft YaHei UI', 14, 'bold'),
-                                      foreground="#ff5722")
-        self.elapsed_label.pack(side="left", padx=(10, 30))
-        
-        ttk.Label(time_frame, text="剩余时间:", 
-                 font=('Microsoft YaHei UI', 11)).pack(side="left")
-        self.remaining_label = ttk.Label(time_frame, text="", 
-                                        font=('Microsoft YaHei UI', 14, 'bold'),
-                                        foreground="#4caf50")
-        self.remaining_label.pack(side="left", padx=(10, 0))
-        
-        # 时间进度条
-        self.time_progress = ttk.Progressbar(status_frame, mode='determinate', 
-                                           length=500, style="TProgressbar")
-        self.time_progress.pack(fill="x", pady=(10, 0))
-        
-        # 数据收集信息
-        data_frame = ttk.LabelFrame(content_frame, text="数据记录", padding="10")
+        self.safety_label = tk.Label(
+            desc_frame, text="", font=("Microsoft YaHei UI", 9, "bold"),
+            bg="#fff8e1", fg="#b45309", anchor="w", padx=8, pady=4,
+        )
+        self.safety_label.pack(fill="x", pady=(6, 0))
+
+        # 计时与实时监测区域
+        status_frame = ttk.LabelFrame(content, text="采集状态与实时反馈", padding="12", style="Hospital.TLabelframe")
+        status_frame.pack(fill="x", pady=(0, 8))
+
+        self.status_label = tk.Label(
+            status_frame, text="⏸️ 等待开始", font=("Microsoft YaHei UI", 13, "bold"),
+            bg="#ffffff", fg="#1976d2",
+        )
+        self.status_label.pack(pady=(0, 6))
+
+        time_row = ttk.Frame(status_frame, style="Hospital.TFrame")
+        time_row.pack(fill="x")
+        ttk.Label(time_row, text="已用时间:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
+        self.elapsed_label = tk.Label(time_row, text="00:00", font=("Consolas", 13, "bold"), bg="#ffffff", fg="#e65100")
+        self.elapsed_label.pack(side="left", padx=(6, 22))
+
+        ttk.Label(time_row, text="上限/剩余:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
+        self.remaining_label = tk.Label(time_row, text="00:10", font=("Consolas", 13, "bold"), bg="#ffffff", fg="#28a745")
+        self.remaining_label.pack(side="left", padx=(6, 22))
+
+        self.live_load_label = tk.Label(time_row, text="实时负荷：--  |  左/右：--", font=("Microsoft YaHei UI", 10),
+                                        bg="#ffffff", fg="#37474f")
+        self.live_load_label.pack(side="right")
+
+        self.time_progress = ttk.Progressbar(status_frame, mode="determinate")
+        self.time_progress.pack(fill="x", pady=(8, 4))
+
+        # 休息倒计时条（默认隐藏）
+        self.rest_frame = tk.Frame(status_frame, bg="#e8f5e9", bd=1, relief="solid", padx=10, pady=6)
+        self.rest_label = tk.Label(self.rest_frame, text="", font=("Microsoft YaHei UI", 10, "bold"),
+                                   bg="#e8f5e9", fg="#1b5e20")
+        self.rest_label.pack(side="left")
+        ttk.Button(self.rest_frame, text="⏭️ 跳过休息，直接开始", command=self.skip_rest_timer).pack(side="right")
+
+        # 试次即时质检结果区
+        data_frame = ttk.LabelFrame(main_frame, text="本试次质检结果", padding="10", style="Hospital.TLabelframe")
         data_frame.pack(fill="x", pady=(0, 10))
-        
-        self.data_info_label = ttk.Label(data_frame, 
-                                        text="📊 数据记录：未开始",
-                                        font=('Microsoft YaHei UI', 10))
-        self.data_info_label.pack()
-        
-        # 底部按钮区域 - 重新布局
-        button_frame = ttk.Frame(main_frame)
-        button_frame.pack(fill="x", pady=(20, 0))
-        
-        # 单行按钮布局
-        self.prev_btn = ttk.Button(button_frame, text="◀️ 上一步", 
-                                  command=self.prev_step, state="disabled")
-        self.prev_btn.pack(side="left", padx=(0, 10))
-        
-        self.next_btn = ttk.Button(button_frame, text="下一步 ▶️", 
-                                  command=self.next_step, state="disabled")
-        self.next_btn.pack(side="left", padx=(0, 50))  # 增加间距
-        
-        # 右侧按钮组
-        self.start_btn = ttk.Button(button_frame, text="🚀 开始检测", 
-                                   command=self.start_current_step,
-                                   style="Success.TButton")
-        self.start_btn.pack(side="right", padx=(10, 0))
-        
-        self.finish_btn = ttk.Button(button_frame, text="✅ 完成此步", 
-                                    command=self.finish_current_step,
-                                    state="disabled")
+        self.data_info_label = tk.Label(
+            data_frame, text="📊 等待开始采集（完成后自动执行本地信号质检）",
+            font=("Microsoft YaHei UI", 10), bg="#ffffff", fg="#37474f", anchor="w", justify="left",
+        )
+        self.data_info_label.pack(fill="x")
+
+        # 底部按钮栏
+        btn_row1 = ttk.Frame(main_frame, style="Hospital.TFrame")
+        btn_row1.pack(fill="x", pady=(4, 6))
+
+        self.prev_btn = ttk.Button(btn_row1, text="◀️ 上一项", command=self.prev_trial)
+        self.prev_btn.pack(side="left", padx=(0, 6))
+
+        self.next_btn = ttk.Button(btn_row1, text="下一项 ▶️", command=self.next_trial)
+        self.next_btn.pack(side="left", padx=(0, 6))
+
+        self.skip_btn = ttk.Button(btn_row1, text="⏭️ 跳过此项(0分)", command=self.skip_current_trial)
+        self.skip_btn.pack(side="left", padx=(0, 6))
+
+        self.retry_btn = ttk.Button(btn_row1, text="🔄 重测此项", command=self.retry_current_trial)
+        self.retry_btn.pack(side="left", padx=(0, 6))
+
+        self.start_btn = ttk.Button(btn_row1, text="🚀 开始采集", command=self.start_current_trial,
+                                    style="Success.TButton")
+        self.start_btn.pack(side="right", padx=(8, 0))
+
+        self.finish_btn = ttk.Button(btn_row1, text="✅ 完成本试次", command=self.finish_current_trial, state="disabled")
         self.finish_btn.pack(side="right")
-    
-    def update_step_content(self):
-        """更新当前步骤的内容显示"""
-        step_config = self.steps_config[self.current_step]
-        
-        # 更新进度标签
-        self.progress_label.config(text=f"第 {self.current_step}/{self.total_steps} 步")
-        self.step_progress['value'] = self.current_step
-        
-        # 更新步骤标题
-        self.step_title.config(text=f"第{self.current_step}步：{step_config['name']}")
-        
-        # 更新设备和时长信息，添加状态图标
-        device_configured, device_type = self.check_device_configured()
-        status_icon = "✅" if device_configured else "❌"
-        self.device_label.config(text=f"{status_icon} {step_config['device']}")
-        self.duration_label.config(text=f"{step_config['duration']}秒")
-        
-        # 更新描述
-        self.description_text.config(state='normal')
-        self.description_text.delete(1.0, tk.END)
-        
-        # 如果设备未配置，添加警告信息
-        if not device_configured:
-            warning_text = f"⚠️ 警告：{device_type}设备未配置！\n请先在设备管理中配置设备。\n\n"
-            self.description_text.insert(1.0, warning_text + step_config['description'])
+
+        # 第二行：安全急停 + 提前完成评估出报告
+        btn_row2 = ttk.Frame(main_frame, style="Hospital.TFrame")
+        btn_row2.pack(fill="x")
+
+        self.abort_btn = tk.Button(
+            btn_row2, text="🛑 不适/疲劳立即停止", command=self.emergency_abort,
+            bg="#dc3545", fg="#ffffff", activebackground="#c82333", activeforeground="#ffffff",
+            font=("Microsoft YaHei UI", 9, "bold"), relief="flat", padx=12, pady=5, cursor="hand2",
+        )
+        self.abort_btn.pack(side="left")
+
+        self.complete_session_btn = ttk.Button(
+            btn_row2, text="📄 结束评估并生成 PDF 报告", command=self.finish_assessment_now,
+        )
+        self.complete_session_btn.pack(side="right")
+
+    def _current_trial(self) -> Dict[str, Any]:
+        return self.trials[self.current_idx]
+
+    def _rebuild_option_widgets(self, trial: Dict[str, Any]):
+        for w in self.option_container.winfo_children():
+            w.destroy()
+        if trial["action_code"] == ACTION_QUIET_STAND:
+            ttk.Checkbutton(
+                self.option_container,
+                text="不能独立站立（双手轻扶标注）",
+                variable=self.assisted_var,
+            ).pack(side="right")
         else:
-            self.description_text.insert(1.0, step_config['description'])
-        self.description_text.config(state='disabled')
-        
-        # 重置状态
-        self.status_label.config(text="⏸️ 等待开始", foreground="#2196f3")
+            self.support_var.set(trial.get("support_mode") or SUPPORT_NONE)
+            ttk.Label(self.option_container, text="实际支撑:", font=("Microsoft YaHei UI", 9),
+                      background="#ffffff").pack(side="left", padx=(0, 4))
+            for code in (SUPPORT_NONE, SUPPORT_ONE_HAND, SUPPORT_TWO_HANDS):
+                ttk.Radiobutton(
+                    self.option_container,
+                    text=SUPPORT_LABELS[code],
+                    variable=self.support_var,
+                    value=code,
+                ).pack(side="left", padx=3)
+
+    def _refresh_stage_badges(self):
+        cur_code = self._current_trial()["action_code"]
+        for code in ACTION_ORDER:
+            stage_trials = [t for t in self.trials if t["action_code"] == code]
+            has_done = any(t["status"] == "completed" for t in stage_trials)
+            all_skipped = all(t["status"] == "skipped" for t in stage_trials)
+            badge = self.stage_badges[code]
+            if code == cur_code:
+                badge.config(bg="#1976d2", fg="#ffffff")
+            elif has_done:
+                badge.config(bg="#d4edda", fg="#155724")
+            elif all_skipped:
+                badge.config(bg="#e2e8f0", fg="#64748b")
+            else:
+                badge.config(bg="#f1f5f9", fg="#475569")
+
+    def update_trial_view(self):
+        self._cancel_rest_timer()
+        trial = self._current_trial()
+        ad = ACTION_DEFINITIONS[trial["action_code"]]
+        done_count = sum(1 for t in self.trials if t["status"] in ("completed", "skipped"))
+
+        self.progress_label.config(text=f"试次 {self.current_idx + 1} / {self.total_trials}（已处理 {done_count}）")
+        self.step_progress["value"] = done_count
+        self._refresh_stage_badges()
+
+        self.step_title.config(text=f"阶段 {ad.stage_order}：{trial['label']}")
+
+        status_styles = {
+            "pending": ("待采集", "#e3f2fd", "#1976d2"),
+            "in_progress": ("采集中", "#fff3cd", "#856404"),
+            "completed": ("已完成", "#d4edda", "#155724"),
+            "skipped": ("已跳过(0分)", "#e2e8f0", "#64748b"),
+            "aborted": ("已中止", "#f8d7da", "#721c24"),
+        }
+        st_txt, st_bg, st_fg = status_styles.get(trial["status"], ("待采集", "#e3f2fd", "#1976d2"))
+        self.trial_status_badge.config(text=st_txt, bg=st_bg, fg=st_fg)
+
+        configured = self._is_mat_configured()
+        rot = self._get_mat_rotation()
+        self.device_label.config(
+            text=f"{'✅' if configured else '❌'} JQGY-YL-295 单垫（旋转 {rot}°）",
+            foreground="#28a745" if configured else "#dc3545",
+        )
+        dur_hint = f"{ad.target_duration_sec}秒" + (" 自动结束" if ad.auto_finish_on_time else " 上限 / 满次可结束")
+        self.duration_label.config(text=f"⏱️ {dur_hint}")
+
+        self._rebuild_option_widgets(trial)
+
+        self.description_text.config(state="normal")
+        self.description_text.delete("1.0", tk.END)
+        self.description_text.insert("1.0", f"{ad.instructions}\n{ad.facing_tip}")
+        self.description_text.config(state="disabled")
+        self.safety_label.config(text=f"⚠️ {ad.safety_tip}")
+
         self.elapsed_label.config(text="00:00")
-        self.remaining_label.config(text=f"{step_config['duration']//60:02d}:{step_config['duration']%60:02d}")
-        self.time_progress['maximum'] = step_config['duration']
-        self.time_progress['value'] = 0
-        self.data_info_label.config(text="📊 数据记录：未开始")
-        
-        self.prev_btn.config(state="normal" if self.current_step > 1 else "disabled")
-        completed = self.current_step in self.step_results
-        self.next_btn.config(text="完成检测" if self.current_step == self.total_steps else "下一步 ▶️",
-                             state="normal" if completed else "disabled")
-        self.start_btn.config(text="✅ 已完成" if completed else "🚀 开始检测",
-                              state="normal" if device_configured and not completed else "disabled")
+        self.remaining_label.config(text=f"{ad.target_duration_sec // 60:02d}:{ad.target_duration_sec % 60:02d}")
+        self.time_progress["maximum"] = max(1, ad.target_duration_sec)
+        self.time_progress["value"] = 0
+        self.live_load_label.config(text="实时负荷：--  |  左/右：--")
+
+        is_done = trial["status"] == "completed"
+        is_skipped = trial["status"] == "skipped"
+        quiet_done = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+        any_action_done = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+
+        if is_done:
+            self.status_label.config(text="✅ 本试次已完成", fg="#28a745")
+            summary = (trial.get("trial_metrics") or {}).get("summary_text") or trial.get("notes") or "已保存采集数据"
+            self.data_info_label.config(text=f"✅ {summary}")
+        elif is_skipped:
+            self.status_label.config(text="⏭️ 已跳过此试次", fg="#64748b")
+            self.data_info_label.config(text="⏭️ 此项已跳过（整项动作跳过时对应部位记 0 分）")
+        else:
+            self.status_label.config(text="⏸️ 等待开始", fg="#1976d2")
+            self.data_info_label.config(text="📊 等待开始采集（完成后自动执行本地信号质检）")
+
+        self.prev_btn.config(state="normal" if self.current_idx > 0 else "disabled")
+        self.next_btn.config(state="normal" if self.current_idx < self.total_trials - 1 else "disabled")
+        self.skip_btn.config(state="disabled" if (ad.is_mandatory or is_done) else "normal")
+        self.retry_btn.config(state="normal" if (is_done or is_skipped) else "disabled")
+        self.start_btn.config(
+            text="✅ 已完成" if is_done else "🚀 开始采集",
+            state="normal" if (configured and not is_done) else "disabled",
+        )
         self.finish_btn.config(state="disabled")
-        if completed:
-            self.status_label.config(text="✅ 步骤已完成")
+        # 只要静立称重完成且至少完成了 1 个动作试次，即可随时结束评估出 PDF 报告
+        self.complete_session_btn.config(state="normal" if (quiet_done and any_action_done) else "disabled")
 
-    def _device_key(self):
-        return {'坐垫': 'cushion', '脚垫': 'footpad', '步道': 'walkway_dual'}[self.steps_config[self.current_step]['device']]
+    def _is_mat_configured(self) -> bool:
+        return bool(self.main_ui and self.main_ui.device_manager.get_current_device_info())
 
-    def check_device_configured(self):
-        name = self.steps_config[self.current_step]['device']
-        configured = self.main_ui is not None and self._device_key() in self.main_ui.device_manager.devices
-        return configured, name
+    def _get_mat_rotation(self) -> int:
+        if self.main_ui:
+            return self.main_ui.device_manager.get_rotation_deg()
+        return int(self.session_info.get("mat_rotation_deg", 0))
 
     def _ready_interface(self):
         ui = self.main_ui
-        if (ui and ui.device_manager.current_device == self._device_key() and ui.is_running
-                and ui.serial_interface and ui.serial_interface.is_connected()):
+        if ui and ui.is_running and ui.serial_interface and ui.serial_interface.is_connected():
             return ui.serial_interface
         return None
 
     def _cancel_callback(self):
         if self._callback is not None:
-            self.dialog.after_cancel(self._callback)
+            try:
+                self.dialog.after_cancel(self._callback)
+            except Exception:
+                pass
             self._callback = None
 
-    def _schedule(self, delay, action):
+    def _schedule(self, delay_ms: int, fn):
         self._cancel_callback()
-        def invoke():
-            self._callback = None
-            action()
-        self._callback = self.dialog.after(delay, invoke)
 
-    def start_current_step(self):
-        if self.recorder or self._waiting_device or self._finishing or self.current_step in self.step_results:
+        def _run():
+            self._callback = None
+            fn()
+
+        self._callback = self.dialog.after(delay_ms, _run)
+
+    def _cancel_rest_timer(self):
+        if self._rest_callback is not None:
+            try:
+                self.dialog.after_cancel(self._rest_callback)
+            except Exception:
+                pass
+            self._rest_callback = None
+        self._rest_remaining = 0
+        self.rest_frame.pack_forget()
+
+    def _start_rest_timer(self, seconds: int):
+        if seconds <= 0:
             return
-        configured, name = self.check_device_configured()
-        if not configured or not self.main_ui.select_device_for_step(self._device_key()):
-            messagebox.showwarning("设备未就绪", f"请检查{name}的设备配置。", parent=self.dialog)
+        self._cancel_rest_timer()
+        self._rest_remaining = int(seconds)
+        self.rest_frame.pack(fill="x", pady=(6, 0))
+        self._tick_rest()
+
+    def _tick_rest(self):
+        if self._rest_remaining <= 0:
+            self._cancel_rest_timer()
+            self.status_label.config(text="✅ 休息结束，可开始下一遍采集", fg="#28a745")
             return
+        m, s = divmod(self._rest_remaining, 60)
+        self.rest_label.config(text=f"⏳ 遍/组间休息倒计时：{m:02d}:{s:02d}（让受试者充分恢复，也可点击右侧跳过）")
+        self._rest_remaining -= 1
+        self._rest_callback = self.dialog.after(1000, self._tick_rest)
+
+    def skip_rest_timer(self):
+        self._cancel_rest_timer()
+        self.status_label.config(text="⏸️ 等待开始", fg="#1976d2")
+
+    def start_current_trial(self):
+        if self.recorder or self._waiting_device or self._finishing:
+            return
+        trial = self._current_trial()
+        if trial["status"] == "completed":
+            return
+        # 强制先完成静立称重
+        if trial["action_code"] != ACTION_QUIET_STAND:
+            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            if not quiet_ok:
+                messagebox.showwarning("请先完成静立称重", "准备 0（静立称重）为体重基准必做项，请先完成第 1 步静立称重。", parent=self.dialog)
+                self.current_idx = 0
+                self.update_trial_view()
+                return
+
+        if not self._is_mat_configured():
+            messagebox.showwarning("设备未配置", "请先在主界面配置 JQGY-YL-295 传感垫。", parent=self.dialog)
+            return
+
+        self._cancel_rest_timer()
         self.start_btn.config(state="disabled")
-        self.status_label.config(text=f"正在连接{name}…")
+        self.status_label.config(text="🔄 正在检查传感垫连接...", fg="#1976d2")
         self._waiting_device = True
-        deadline = time.monotonic() + 15
-        def check():
-            interface = self._ready_interface()
-            if interface:
+        if self.main_ui and not self._ready_interface():
+            self.main_ui.auto_connect_device()
+
+        deadline = time.monotonic() + 12.0
+
+        def _wait():
+            iface = self._ready_interface()
+            if iface:
                 self._waiting_device = False
-                self._begin_recording(interface)
-            elif self.main_ui.device_connection_state == 'failed' or time.monotonic() >= deadline:
+                self._begin_recording(iface)
+            elif (self.main_ui and self.main_ui.device_connection_state == "failed") or time.monotonic() >= deadline:
                 self._waiting_device = False
-                self.update_step_content()
-                reason = self.main_ui.device_connection_error or "连接超时"
-                messagebox.showwarning("设备未就绪", f"{name}：{reason}，请检查后重试。", parent=self.dialog)
+                self.update_trial_view()
+                reason = (self.main_ui.device_connection_error if self.main_ui else None) or "连接超时"
+                messagebox.showwarning("设备未就绪", f"传感垫连接失败：{reason}", parent=self.dialog)
             else:
-                self._schedule(100, check)
-        check()
+                self._schedule(100, _wait)
+
+        _wait()
 
     def _begin_recording(self, interface):
+        trial = self._current_trial()
         now = datetime.now()
-        config = self.steps_config[self.current_step]
-        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', self.patient_info['name'])
-        filename = f"{name}-第{self.current_step}步-{config['name']}-{now:%Y%m%d_%H%M%S_%f}.csv"
-        path = Path('tmp') / now.date().isoformat() / 'detection_data' / filename
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.patient_info["name"])
+        support_mode = SUPPORT_NONE if trial["action_code"] == ACTION_QUIET_STAND else self.support_var.get()
+        # 原地踏步双手扶墙时默认面向长边墙壁
+        facing = FACING_WALL if (trial["action_code"] == ACTION_STEPPING and support_mode == SUPPORT_TWO_HANDS) else trial["facing"]
+
+        filename = (
+            f"{safe_name}-S{self.session_info['id']}-T{trial['trial_order']:02d}-"
+            f"{trial['action_code']}-{trial['side']}-{now:%Y%m%d_%H%M%S}.csv"
+        )
+        path = Path("tmp") / now.date().isoformat() / "detection_data" / filename
+
+        # 若为模拟大垫，自动切换对应动作波形方便联调演示
+        if hasattr(interface, "set_simulation_mode"):
+            interface.set_simulation_mode(trial["action_code"], side=trial["side"], facing=facing)
+
+        dev_info = dict(self.main_ui.device_manager.get_current_device_info())
+        trial_meta = {
+            "session_id": self.session_info["id"],
+            "trial_id": trial["id"],
+            "action_code": trial["action_code"],
+            "trial_index": trial["trial_index"],
+            "side": trial["side"],
+            "support_mode": support_mode,
+            "facing": facing,
+            "label": trial["label"],
+        }
         try:
-            if not db.update_test_step_status(self.step_ids[self.current_step], 'in_progress', start_time=now.isoformat()):
-                raise RuntimeError("无法更新步骤状态")
-            self.recorder = StepRecorder(path, interface, self.main_ui.device_manager.get_current_device_info())
+            self.db.update_trial(
+                trial["id"], "in_progress",
+                support_mode=support_mode, facing=facing, start_time=now.isoformat(),
+            )
+            self.recorder = TrialRecorder(
+                path=path,
+                interface=interface,
+                device_info=dev_info,
+                trial_meta=trial_meta,
+                baseline_load=float(self.session_info.get("baseline_total_load") or 0.0),
+            )
             self.recorder.start()
         except Exception as exc:
             if self.recorder:
-                self.recorder.stop()
+                self.recorder.stop(False)
                 self.recorder = None
-            if self.current_step in self.step_ids:
-                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
-            self.update_step_content()
-            messagebox.showerror("开始检测失败", str(exc), parent=self.dialog)
+            self.db.update_trial(trial["id"], "pending")
+            self.update_trial_view()
+            messagebox.showerror("启动采集失败", str(exc), parent=self.dialog)
             return
+
         self.is_running = True
-        self.status_label.config(text="🔄 检测进行中")
+        self._orientation_checked_this_trial = False
+        self.status_label.config(text="🔴 正在采集中...", fg="#d32f2f")
         self.finish_btn.config(state="normal")
-        self.data_info_label.config(text="正在记录设备帧")
+        self.skip_btn.config(state="disabled")
+        self.retry_btn.config(state="disabled")
+        self.data_info_label.config(text="📡 正在以 45 Hz 记录 JQGY-YL-295 压力矩阵帧...")
         self._timer_tick()
 
-    def _device_lost(self):
-        interface = self._ready_interface()
-        return interface is not self.recorder.interface or interface.connection_generation != self.recorder.generation
+    def _device_lost(self) -> bool:
+        iface = self._ready_interface()
+        return self.recorder is None or iface is not self.recorder.interface or iface.connection_generation != self.recorder.generation
 
     def _timer_tick(self):
-        recorder = self.recorder
-        if not self.is_running or not recorder:
+        rec = self.recorder
+        if not self.is_running or rec is None:
             return
         if self._device_lost():
-            recorder.error = recorder.error or "设备连接已中断，请重新执行此步"
-        if recorder.error:
-            self.finish_current_step()
+            rec.error = rec.error or "传感垫连接已中断，请检查连接后重测本试次"
+        if rec.error:
+            self.finish_current_trial()
             return
-        elapsed = int(time.monotonic() - recorder.started_monotonic)
-        config = self.steps_config[self.current_step]
-        remaining = max(0, config['duration'] - elapsed)
-        self.elapsed_label.config(text=f"{elapsed//60:02d}:{elapsed%60:02d}")
-        self.remaining_label.config(text=f"{remaining//60:02d}:{remaining%60:02d}")
-        self.time_progress['value'] = min(config['duration'], elapsed)
-        if remaining == 0 and config['auto_finish']:
-            self.finish_current_step(automatic=True)
-        else:
-            self._schedule(250, self._timer_tick)
 
-    def _drain_recording(self, complete, on_done):
-        """先摘除当前设备的回调，等待后台写盘收尾，再执行导航或提交步骤。"""
+        trial = self._current_trial()
+        ad = ACTION_DEFINITIONS[trial["action_code"]]
+        elapsed = time.monotonic() - rec.started_monotonic
+        elapsed_i = int(elapsed)
+        remaining = max(0, ad.target_duration_sec - elapsed_i)
+
+        self.elapsed_label.config(text=f"{elapsed_i // 60:02d}:{elapsed_i % 60:02d}")
+        self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
+        self.time_progress["value"] = min(ad.target_duration_sec, elapsed)
+
+        snap = rec.get_live_snapshot()
+        base_load = float(self.session_info.get("baseline_total_load") or 0.0)
+        if base_load > 50:
+            pct_bw = snap["total_load"] / base_load * 100.0
+            self.live_load_label.config(
+                text=f"负荷：{pct_bw:.0f}% 体重  |  左 {snap['left_ratio']:.0f}% / 右 {snap['right_ratio']:.0f}%  |  {snap['rows']} 帧"
+            )
+        else:
+            self.live_load_label.config(
+                text=f"总负荷：{snap['total_load']:.0f}  |  左 {snap['left_ratio']:.0f}% / 右 {snap['right_ratio']:.0f}%  |  {snap['rows']} 帧"
+            )
+
+        # ---- 数据驱动方向异常自动监测（采集约 2 秒时检测一次）----
+        if (
+            not self._orientation_checked_this_trial
+            and trial["action_code"] != ACTION_SINGLE_LEG
+            and snap["orient_frames"] >= 45
+        ):
+            self._orientation_checked_this_trial = True
+            sample = rec.get_orientation_sample()
+            chk = detect_orientation_mismatch(
+                sample,
+                expected_facing=rec.trial_meta["facing"],
+                profile=rec.profile,
+                mat_rotation_deg=rec.rotation_deg,
+            )
+            if chk.is_mismatch:
+                self._cancel_callback()
+                rotate = messagebox.askyesno(
+                    "检测到传感垫/站立方向可能偏差 90°",
+                    f"{chk.message}\n\n"
+                    "点击【是】：一键将传感垫顺时针旋转 90° 并重新采集本试次；\n"
+                    "点击【否】：忽略提示，保持当前设置继续采集。",
+                    parent=self.dialog,
+                )
+                if rotate:
+                    def _after_abort(_r):
+                        new_rot = (self._get_mat_rotation() + 90) % 360
+                        if self.main_ui:
+                            self.main_ui.apply_mat_rotation(new_rot)
+                        self.db.update_session_rotation(self.session_info["id"], new_rot)
+                        self.session_info["mat_rotation_deg"] = new_rot
+                        self.db.update_trial(trial["id"], "pending")
+                        self.trials = self.db.get_session_trials(self.session_info["id"])
+                        self.update_trial_view()
+                        messagebox.showinfo("已旋转 90°", f"传感垫已更新为旋转 {new_rot}°，请点击“开始采集”重新测试本项。", parent=self.dialog)
+
+                    self._drain_recording(False, _after_abort)
+                    return
+
+        # ---- 单腿站立实时提示与触地自动停表 ----
+        if trial["action_code"] == ACTION_SINGLE_LEG:
+            if snap["sls_lifted"]:
+                self.status_label.config(text=f"🟢 单腿保持中：{snap['sls_hold_sec']:.1f} 秒（上限 30.0s）", fg="#28a745")
+                if snap["sls_auto_touchdown"] or snap["sls_hold_sec"] >= ad.target_duration_sec:
+                    self.finish_current_trial(automatic=True)
+                    return
+            else:
+                self.status_label.config(text="🔴 请抬起非支撑脚离开垫面（离地自动开始计时）...", fg="#d32f2f")
+
+        if remaining == 0 and ad.auto_finish_on_time:
+            self.finish_current_trial(automatic=True)
+        elif elapsed >= ad.target_duration_sec:
+            self.finish_current_trial(automatic=True)
+        else:
+            self._schedule(200, self._timer_tick)
+
+    def _drain_recording(self, complete: bool, on_done):
         self._cancel_callback()
         self._waiting_device = False
-        recorder = self.recorder
-        if recorder is None:
+        rec = self.recorder
+        if rec is None:
             on_done(None)
             return
         self._finishing = True
@@ -528,134 +886,221 @@ class DetectionWizardDialog:
         self.prev_btn.config(state="disabled")
         self.next_btn.config(state="disabled")
         self.finish_btn.config(state="disabled")
-        self.status_label.config(text="正在保存采集数据…")
-        recorder.stop(complete)
-        def check():
-            if not recorder.done.is_set():
-                self._schedule(25, check)
+        self.status_label.config(text="💾 正在保存并执行本地信号质检...", fg="#1976d2")
+        rec.stop(complete)
+
+        def _poll():
+            if not rec.done.is_set():
+                self._schedule(25, _poll)
                 return
             self.recorder = None
             self._finishing = False
-            on_done(recorder)
-        check()
+            on_done(rec)
 
-    def finish_current_step(self, automatic=False):
+        _poll()
+
+    def finish_current_trial(self, automatic: bool = False):
         if not self.is_running or self._finishing:
             return
-        if self._device_lost():
-            self.recorder.error = self.recorder.error or "设备连接已中断，请重新执行此步"
-        def saved(recorder):
-            if recorder.error or not recorder.rows:
-                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
-                self.update_step_content()
-                messagebox.showwarning("请重新检测", recorder.error or "未收到压力帧，请检查设备后重新执行此步。", parent=self.dialog)
-                return
-            notes = f"已保存 {recorder.rows} 帧，未配对帧 {recorder.pair_drops}"
-            if not db.update_test_step_status(self.step_ids[self.current_step], 'completed',
-                    data_file_path=str(recorder.path), end_time=datetime.now().isoformat(), notes=notes):
-                self.update_step_content()
-                messagebox.showerror("保存步骤失败", f"数据已写入 {recorder.path}，会话进度未保存。", parent=self.dialog)
-                return
-            self.step_results[self.current_step] = {'status': 'completed', 'data_file_path': str(recorder.path)}
-            self.update_step_content()
-            self.data_info_label.config(text=notes)
-            if self.current_step == self.total_steps:
-                self.complete_all_steps()
-            elif automatic or messagebox.askyesno("步骤完成", "是否进入下一步？", parent=self.dialog):
-                self._schedule(500, self.next_step)
-        self._drain_recording(True, saved)
+        if self._device_lost() and self.recorder:
+            self.recorder.error = self.recorder.error or "设备连接中断，请重测本试次"
 
-    def _leave_step(self, action):
+        trial = self._current_trial()
+
+        def _saved(rec: Optional[TrialRecorder]):
+            if rec is None or rec.error or not rec.rows:
+                self.db.update_trial(trial["id"], "pending")
+                self.trials = self.db.get_session_trials(self.session_info["id"])
+                self.update_trial_view()
+                messagebox.showwarning("请重测", (rec.error if rec else None) or "未收到有效压力帧。", parent=self.dialog)
+                return
+
+            # 立即执行本地单试次算法质检
+            try:
+                loaded = load_trial_csv(rec.path, facing=rec.trial_meta["facing"], mat_rotation_deg=rec.rotation_deg)
+                base_load = float(self.session_info.get("baseline_total_load") or 0.0)
+                assisted = bool(self.assisted_var.get()) if trial["action_code"] == ACTION_QUIET_STAND else False
+                metrics = analyze_trial_recording(
+                    trial["action_code"], loaded,
+                    baseline_load=base_load,
+                    side=trial["side"],
+                    assisted=assisted,
+                )
+            except Exception as exc:
+                metrics = {"valid": False, "summary_text": f"质检解析异常：{exc}"}
+
+            if trial["action_code"] == ACTION_QUIET_STAND:
+                if not metrics.get("valid"):
+                    self.db.update_trial(trial["id"], "pending")
+                    self.trials = self.db.get_session_trials(self.session_info["id"])
+                    self.update_trial_view()
+                    messagebox.showwarning("静立称重无效", metrics.get("summary_text", "未检测到有效双足站立负荷，请重测。"), parent=self.dialog)
+                    return
+                self.db.update_session_baseline(
+                    self.session_info["id"],
+                    baseline_total_load=metrics["baseline_total_load"],
+                    baseline_assisted=bool(self.assisted_var.get()),
+                    baseline_meta={
+                        "left_ratio": metrics["left_ratio"],
+                        "right_ratio": metrics["right_ratio"],
+                        "split_col": metrics["split_col"],
+                    },
+                )
+                self.session_info = self.db.get_session_by_id(self.session_info["id"]) or self.session_info
+
+            notes = f"已保存 {rec.rows} 帧 ({rec.duration_sec:.1f}s) | {metrics.get('summary_text', '')}"
+            self.db.update_trial(
+                trial["id"],
+                "completed",
+                support_mode=rec.trial_meta["support_mode"],
+                facing=rec.trial_meta["facing"],
+                data_file_path=str(rec.path),
+                frame_count=rec.rows,
+                duration_sec=rec.duration_sec,
+                sample_rate_hz=rec.profile.expected_fps,
+                trial_metrics=metrics,
+                end_time=datetime.now().isoformat(),
+                notes=notes,
+            )
+            self.trials = self.db.get_session_trials(self.session_info["id"])
+            self.update_trial_view()
+
+            # 自动推进逻辑：有休息间隔时自动翻到下一遍并开启休息倒计时
+            rest_sec = int(trial.get("rest_after_sec") or 0)
+            if self.current_idx < self.total_trials - 1:
+                next_trial = self.trials[self.current_idx + 1]
+                if rest_sec > 0 and next_trial["action_code"] == trial["action_code"]:
+                    self.current_idx += 1
+                    self.update_trial_view()
+                    self._start_rest_timer(rest_sec)
+                elif automatic:
+                    self._schedule(600, self.next_trial)
+            else:
+                if messagebox.askyesno("全部试次完成", "所有评估试次已完成！是否立即结束评估并生成 PDF 报告？", parent=self.dialog):
+                    self.finish_assessment_now()
+
+        self._drain_recording(True, _saved)
+
+    def _leave_trial(self, action):
         if self._finishing:
             return
+        self._cancel_rest_timer()
         if self.is_running:
-            # 模态确认框仍运行 Tk 事件循环。暂停计时，避免确认期间自动完成并跳页。
             self._cancel_callback()
-            if not messagebox.askyesno("离开检测", "本步采集尚未完成，确定离开并保留已完成的步骤？", parent=self.dialog):
+            if not messagebox.askyesno("中断当前试次", "当前试次正在采集中，离开将丢弃本试次未完成数据，确定吗？", parent=self.dialog):
                 self._timer_tick()
                 return
-        def left(recorder):
-            if recorder:
-                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
+
+        def _after(rec):
+            if rec:
+                self.db.update_trial(self._current_trial()["id"], "pending")
+                self.trials = self.db.get_session_trials(self.session_info["id"])
             action()
-        self._drain_recording(False, left)
 
-    def prev_step(self):
-        if self.current_step > 1:
-            def previous():
-                self.current_step -= 1
-                self.update_step_content()
-            self._leave_step(previous)
+        self._drain_recording(False, _after)
 
-    def next_step(self):
-        if self._finishing or self.current_step not in self.step_results:
+    def prev_trial(self):
+        if self.current_idx > 0:
+            def _go():
+                self.current_idx -= 1
+                self.update_trial_view()
+            self._leave_trial(_go)
+
+    def next_trial(self):
+        if self.current_idx < self.total_trials - 1:
+            def _go():
+                self.current_idx += 1
+                self.update_trial_view()
+            self._leave_trial(_go)
+
+    def skip_current_trial(self):
+        trial = self._current_trial()
+        ad = ACTION_DEFINITIONS[trial["action_code"]]
+        if ad.is_mandatory:
+            messagebox.showinfo("必做项", "静立称重为必做项，不可跳过。", parent=self.dialog)
             return
-        self._cancel_callback()
-        if self.current_step == self.total_steps:
-            self.complete_all_steps()
-        else:
-            self.current_step += 1
-            self.update_step_content()
 
-    def complete_all_steps(self):
-        missing = next((n for n in range(1, self.total_steps + 1) if n not in self.step_results), None)
-        if missing:
-            self.current_step = missing
-            self.update_step_content()
+        def _do_skip():
+            self.db.update_trial(trial["id"], "skipped", notes="操作员手动跳过")
+            self.trials = self.db.get_session_trials(self.session_info["id"])
+            if self.current_idx < self.total_trials - 1:
+                self.current_idx += 1
+            self.update_trial_view()
+
+        self._leave_trial(_do_skip)
+
+    def retry_current_trial(self):
+        trial = self._current_trial()
+        if not messagebox.askyesno("重测确认", f"确定清除并重新采集【{trial['label']}】吗？", parent=self.dialog):
             return
-        if db.update_test_session_progress(self.session_info['id'], self.total_steps, 'completed'):
-            self.dialog.destroy()
-        else:
-            messagebox.showerror("保存进度失败", "请重试完成检测。", parent=self.dialog)
 
-    def exit_wizard(self):
-        def leave():
-            if db.update_test_session_progress(self.session_info['id'], len(self.step_results), 'interrupted'):
-                self.dialog.destroy()
+        def _do_retry():
+            self.db.update_trial(trial["id"], "pending", notes="")
+            self.trials = self.db.get_session_trials(self.session_info["id"])
+            self.update_trial_view()
+
+        self._leave_trial(_do_retry)
+
+    def emergency_abort(self):
+        """红色急停按钮：患者头晕/疲劳/不适时立即终止，安全保留所有已完成数据。"""
+        def _do_abort():
+            reason = simpledialog.askstring(
+                "紧急停止记录",
+                "已安全停止采集，已完成试次数据已全部保留。\n请填写停止原因（如：头晕 / 疲劳 / 疼痛 / 失衡风险）：",
+                initialvalue="受试者感到疲劳或不适",
+                parent=self.dialog,
+            )
+            if reason is None:
+                reason = "受试者不适提前停止"
+            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            any_act = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            if quiet_ok and any_act:
+                # 标记未做的试次为 skipped，允许直接出报告（未测部位 0 分标灰）
+                for t in self.trials:
+                    if t["status"] in ("pending", "in_progress"):
+                        self.db.update_trial(t["id"], "skipped", notes=f"提前停止：{reason}")
+                self.db.update_session_status(self.session_info["id"], "aborted", abort_reason=reason)
+                self.completed_session = True
             else:
-                self.update_step_content()
-                messagebox.showerror("保存进度失败", "请重试退出。", parent=self.dialog)
-        self._leave_step(leave)
+                self.db.update_session_status(self.session_info["id"], "interrupted", abort_reason=reason)
+            self.dialog.destroy()
+
+        self._leave_trial(_do_abort)
+
+    def finish_assessment_now(self):
+        """完成评估：将剩余未做的可选/跳过试次标记为 skipped，并关闭向导进入 PDF 报告生成。"""
+        def _finish():
+            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            any_act = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            if not quiet_ok or not any_act:
+                messagebox.showwarning("数据不足", "请至少完成【静立称重】和任意 1 个评估动作后再结束评估。", parent=self.dialog)
+                return
+            for t in self.trials:
+                if t["status"] in ("pending", "in_progress"):
+                    self.db.update_trial(t["id"], "skipped", notes="提前结束评估未执行")
+            self.db.update_session_status(self.session_info["id"], "completed")
+            self.completed_session = True
+            self.dialog.destroy()
+
+        self._leave_trial(_finish)
 
     def on_closing(self):
-        self.exit_wizard()
+        def _leave():
+            self.db.update_session_status(self.session_info["id"], "interrupted")
+            self.dialog.destroy()
+
+        self._leave_trial(_leave)
 
     def _on_destroy(self, event):
         if event.widget is self.dialog:
             self._cancel_callback()
+            self._cancel_rest_timer()
             if self.recorder:
-                # 主窗口退出会直接销毁向导；仍要摘回调、排空队列并保留可恢复的会话。
                 if not self.recorder.stopping.is_set():
-                    self.recorder.stop()
-                db.update_test_step_status(self.step_ids[self.current_step], 'pending')
-                db.update_test_session_progress(self.session_info['id'], len(self.step_results), 'interrupted')
+                    self.recorder.stop(False)
+                self.db.update_trial(self._current_trial()["id"], "pending")
+                self.db.update_session_status(self.session_info["id"], "interrupted")
 
     def check_initial_device_status(self):
-        if not self.check_device_configured()[0]:
-            messagebox.showwarning("设备未配置", "请先配置本步骤需要的设备。已完成的步骤将保留。", parent=self.dialog)
-
-
-# 测试代码
-if __name__ == "__main__":
-    from sarcopenia_database import db
-    
-    root = tk.Tk()
-    root.withdraw()  # 隐藏主窗口
-    
-    # 测试数据
-    patient_info = {
-        'id': 1,
-        'name': '测试患者',
-        'gender': '男',
-        'age': 65
-    }
-    
-    session_info = {
-        'id': 1,
-        'name': '测试会话'
-    }
-    
-    # 创建检测向导
-    wizard = DetectionWizardDialog(root, patient_info, session_info)
-    
-    root.destroy()
+        if not self._is_mat_configured():
+            messagebox.showwarning("设备未配置", "请先在主界面配置 JQGY-YL-295 传感垫后再开始采集。", parent=self.dialog)
