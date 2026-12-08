@@ -119,6 +119,11 @@ class DesktopWorkflowTests(unittest.TestCase):
         meta = json.loads(csv_path.with_suffix(".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["model_code"], "JQGY-YL-295")
         self.assertEqual(meta["side"], "LEFT")
+        self.assertAlmostEqual(meta["row_span_mm"], 900.0)
+        self.assertAlmostEqual(meta["col_span_mm"], 1650.0)
+        self.assertAlmostEqual(meta["row_pitch_mm"], 900.0 / 32.0)
+        self.assertAlmostEqual(meta["col_pitch_mm"], 1650.0 / 32.0)
+        self.assertEqual(meta["storage_order"], "row_major_landscape")
 
     def test_generation_change_rejects_commit(self):
         csv_path = self.root / "aborted.csv"

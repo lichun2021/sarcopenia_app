@@ -29,7 +29,7 @@ from assessment_protocol import (
 )
 from assessment_engine.analyzers import analyze_trial_recording
 from assessment_engine.preprocessor import load_trial_csv
-from mat_profile import DEFAULT_MAT_PROFILE
+from mat_profile import DEFAULT_MAT_PROFILE, FACING_AWAY_CHAIR
 
 
 def _piecewise(x: float, points: List[Tuple[float, float]]) -> float:
@@ -466,8 +466,10 @@ def evaluate_session_trials(
         "assisted": baseline_assisted,
         "split_col": None,
     }
+    quiet_facing = FACING_AWAY_CHAIR
     for tr in trials_rows:
         if tr["action_code"] == ACTION_QUIET_STAND and tr["status"] == "completed":
+            quiet_facing = tr.get("facing") or FACING_AWAY_CHAIR
             if tr.get("data_file_path"):
                 rec = load_trial_csv(tr["data_file_path"], facing=tr.get("facing"), mat_rotation_deg=mat_rot)
                 qm = analyze_trial_recording(ACTION_QUIET_STAND, rec, assisted=baseline_assisted)
@@ -491,9 +493,12 @@ def evaluate_session_trials(
         if code not in grouped or tr["status"] != "completed":
             continue
         if tr.get("data_file_path"):
-            rec = load_trial_csv(tr["data_file_path"], facing=tr.get("facing"), mat_rotation_deg=mat_rot)
+            tr_facing = tr.get("facing") or FACING_AWAY_CHAIR
+            rec = load_trial_csv(tr["data_file_path"], facing=tr_facing, mat_rotation_deg=mat_rot)
+            # 仅在物理左右轴与静立称重一致（同朝向）时复用 hint_split_col，避免跨 900mm/1650mm 轴误传
+            same_axis_hint = hint_split if tr_facing == quiet_facing else None
             tm = analyze_trial_recording(
-                code, rec, baseline_load=baseline_load, side=tr.get("side", "BOTH"), hint_split_col=hint_split,
+                code, rec, baseline_load=baseline_load, side=tr.get("side", "BOTH"), hint_split_col=same_axis_hint,
             )
             tm["trial_index"] = tr.get("trial_index", 1)
             tm["support_mode"] = tr.get("support_mode", "NONE")

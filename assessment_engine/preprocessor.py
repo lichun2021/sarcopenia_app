@@ -81,8 +81,10 @@ def frames_to_recording(
     profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
     noise_floor: float = 2.0,
     metadata: Optional[Dict[str, Any]] = None,
+    row_pitch_mm: Optional[float] = None,
+    col_pitch_mm: Optional[float] = None,
 ) -> TrialRecording:
-    """将内存中的传感垫帧序列封装为人体规范坐标系的 TrialRecording。"""
+    """将内存中的传感垫帧序列封装为人体规范坐标系的 TrialRecording（显式携带真实行/列毫米间距）。"""
     if len(times) == 0 or len(frames_mat) == 0:
         raise ValueError("压力帧序列为空")
     t_arr = np.asarray(times, dtype=np.float64)
@@ -97,14 +99,17 @@ def frames_to_recording(
         raw_stack = profile.calibration_fn(raw_stack)
 
     rot = profile.default_rotation_deg if mat_rotation_deg is None else int(mat_rotation_deg) % 360
-    row_pitch, col_pitch = profile.cell_pitches_mm(rot)
-    is_landscape = col_pitch >= row_pitch
-    _, fwd_pitch, lr_pitch = orient_to_body_frame(raw_stack[0], facing, profile, rot)
+    default_r, default_c = profile.cell_pitches_mm(rot)
+    r_pitch = float(row_pitch_mm) if (row_pitch_mm is not None and row_pitch_mm > 0) else default_r
+    c_pitch = float(col_pitch_mm) if (col_pitch_mm is not None and col_pitch_mm > 0) else default_c
+    is_landscape = c_pitch >= r_pitch
     need_ccw90 = (facing == FACING_AWAY_CHAIR and is_landscape) or (facing != FACING_AWAY_CHAIR and not is_landscape)
     if need_ccw90:
         body_stack = np.rot90(raw_stack, k=1, axes=(1, 2)).copy()
+        fwd_pitch, lr_pitch = c_pitch, r_pitch
     else:
         body_stack = raw_stack.copy()
+        fwd_pitch, lr_pitch = r_pitch, c_pitch
 
     duration = float(t_arr[-1] - t_arr[0]) if t_arr.size >= 2 else 0.0
     if t_arr.size >= 2 and duration > 0:
@@ -184,6 +189,12 @@ def load_trial_csv(
     meta.setdefault("source_file", str(path))
     meta.setdefault("facing", used_facing)
     meta.setdefault("mat_rotation_deg", used_rot)
+    meta_row_pitch = meta.get("row_pitch_mm")
+    meta_col_pitch = meta.get("col_pitch_mm")
+    if (meta_row_pitch is None or meta_col_pitch is None) and meta.get("row_span_mm") and meta.get("col_span_mm"):
+        meta_row_pitch = float(meta["row_span_mm"]) / max(rows, 1)
+        meta_col_pitch = float(meta["col_span_mm"]) / max(cols, 1)
+
     return frames_to_recording(
         times=times,
         frames_mat=frames,
@@ -192,44 +203,84 @@ def load_trial_csv(
         profile=used_profile,
         noise_floor=noise_floor,
         metadata=meta,
+        row_pitch_mm=float(meta_row_pitch) if meta_row_pitch is not None else None,
+        col_pitch_mm=float(meta_col_pitch) if meta_col_pitch is not None else None,
     )
 
 
-def find_left_right_split_col(frames_body: np.ndarray, hint_split_col: Optional[int] = None) -> int:
+def find_left_right_split_col(
+    frames_body: np.ndarray,
+    hint_split_col: Optional[int] = None,
+    lr_pitch_mm: Optional[float] = None,
+) -> int:
     """
-    在人体规范坐标系中定位左/右脚分界列（col < split 为左脚，col >= split 为右脚）。
-    通过合并所有有效帧的列向压力投影，在中央区域寻找两足之间的明显波谷；
-    若呈现单峰（例如单腿站立或站偏），则优先回退到静立称重提供的 hint_split_col 或矩阵中线。
+    在人体规范坐标系中，基于真实物理毫米坐标（lr_pitch_mm）自适应定位左/右脚分界列（col < split 为左脚，col >= split 为右脚）。
+    不受受试者在 1650mm/900mm 垫面上站偏的影响：
+      1. 在全宽有效列上按真实毫米坐标做 1D 加权双簇聚类，检验两足质心物理间距是否处于 105–680 mm 合理步宽；
+      2. 在两足主峰之间搜索最深波谷区间并取波谷几何中心列作为分界；
+      3. 若呈现单峰（例如单腿站立），则回退至同朝向静立称重的 hint_split_col 或矩阵中线。
     """
-    n, h, w = frames_body.shape
+    _, _, w = frames_body.shape
     default_col = int(hint_split_col) if hint_split_col is not None else (w // 2)
-    default_col = max(2, min(w - 2, default_col))
+    default_col = max(1, min(w - 1, default_col))
 
     col_profile = frames_body.sum(axis=(0, 1))
     total = float(col_profile.sum())
     if total <= 0:
         return default_col
 
-    # 在 [25%, 75%] 列宽区间寻找双峰之间的波谷
-    lo = max(2, int(w * 0.25))
-    hi = min(w - 2, int(w * 0.75))
-    peak_left_idx = int(np.argmax(col_profile[:default_col]))
-    peak_right_idx = default_col + int(np.argmax(col_profile[default_col:]))
-
-    left_mass = float(col_profile[:default_col].sum())
-    right_mass = float(col_profile[default_col:].sum())
-    if min(left_mass, right_mass) / total < 0.12:
-        # 明显为单腿数据，沿用静立基准中线
+    pitch = float(lr_pitch_mm) if (lr_pitch_mm is not None and lr_pitch_mm > 0) else 28.125
+    peak_all = float(col_profile.max())
+    active = np.nonzero(col_profile > max(peak_all * 0.015, 1e-6))[0]
+    if active.size < 3:
         return default_col
 
-    if peak_right_idx - peak_left_idx >= 3:
-        search_lo = max(lo, peak_left_idx + 1)
-        search_hi = min(hi, peak_right_idx)
-        if search_hi > search_lo:
-            valley = search_lo + int(np.argmin(col_profile[search_lo:search_hi]))
-            # 确认波谷明显低于左右双峰
-            if col_profile[valley] < 0.55 * min(col_profile[peak_left_idx], col_profile[peak_right_idx]):
-                return int(valley)
+    x_mm = active.astype(np.float64) * pitch
+    weights = col_profile[active].astype(np.float64)
+    c1 = float(x_mm[0])
+    c2 = float(x_mm[-1])
+    if c2 - c1 < 95.0:
+        return default_col
+
+    mask1 = np.zeros(active.size, dtype=bool)
+    mask2 = np.zeros(active.size, dtype=bool)
+    for _ in range(10):
+        mask1 = np.abs(x_mm - c1) <= np.abs(x_mm - c2)
+        mask2 = ~mask1
+        if not np.any(mask1) or not np.any(mask2):
+            return default_col
+        new_c1 = float(np.average(x_mm[mask1], weights=weights[mask1]))
+        new_c2 = float(np.average(x_mm[mask2], weights=weights[mask2]))
+        if abs(new_c1 - c1) < 1e-3 and abs(new_c2 - c2) < 1e-3:
+            c1, c2 = new_c1, new_c2
+            break
+        c1, c2 = new_c1, new_c2
+
+    if c1 > c2:
+        c1, c2 = c2, c1
+        mask1, mask2 = mask2, mask1
+
+    sep_mm = c2 - c1
+    m1 = float(weights[mask1].sum())
+    m2 = float(weights[mask2].sum())
+    balance = min(m1, m2) / total
+    if sep_mm < 105.0 or sep_mm > 680.0 or balance < 0.12:
+        return default_col
+
+    cols1 = active[mask1]
+    cols2 = active[mask2]
+    p1 = int(cols1[int(np.argmax(weights[mask1]))])
+    p2 = int(cols2[int(np.argmax(weights[mask2]))])
+    if p2 <= p1 or (p2 - p1) < 2 or (p2 - p1) * pitch < 95.0:
+        return default_col
+
+    valley_slice = col_profile[p1 + 1:p2]
+    min_peak = min(float(col_profile[p1]), float(col_profile[p2]))
+    min_val = float(valley_slice.min())
+    if min_val < 0.65 * min_peak:
+        low_offsets = np.nonzero(valley_slice <= min_val + 0.05 * min_peak)[0]
+        mid_offset = int((int(low_offsets[0]) + int(low_offsets[-1]) + 1) // 2)
+        return max(1, min(w - 1, p1 + 1 + mid_offset))
 
     return default_col
 
@@ -237,9 +288,10 @@ def find_left_right_split_col(frames_body: np.ndarray, hint_split_col: Optional[
 def compute_left_right_series(
     frames_body: np.ndarray,
     hint_split_col: Optional[int] = None,
+    lr_pitch_mm: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """返回 (total_load, left_load, right_load, split_col)。"""
-    split_col = find_left_right_split_col(frames_body, hint_split_col=hint_split_col)
+    split_col = find_left_right_split_col(frames_body, hint_split_col=hint_split_col, lr_pitch_mm=lr_pitch_mm)
     left = frames_body[:, :, :split_col].sum(axis=(1, 2))
     right = frames_body[:, :, split_col:].sum(axis=(1, 2))
     total = left + right

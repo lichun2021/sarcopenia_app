@@ -63,7 +63,7 @@ def _debounce_binary(signal: np.ndarray, min_run_frames: int) -> np.ndarray:
 
 def analyze_quiet_stand(rec: TrialRecording, assisted: bool = False) -> Dict[str, Any]:
     """准备 0：静立称重（10 秒）— 提取体重基准 F_base 与双足分界先验。"""
-    total, left, right, split_col = compute_left_right_series(rec.frames_body)
+    total, left, right, split_col = compute_left_right_series(rec.frames_body, lr_pitch_mm=rec.lr_pitch_mm)
     n = total.size
     if n >= 10:
         margin = int(round(n * 0.15))
@@ -117,7 +117,9 @@ def analyze_sit_to_stand(
     核心信号：坐位 ~20% 体重 → 站直 ~100% 体重（手扶时略有下降）。
     通过双滞回状态机识别每一次“完全站直”周期。
     """
-    total, left, right, split_col = compute_left_right_series(rec.frames_body, hint_split_col=hint_split_col)
+    total, left, right, split_col = compute_left_right_series(
+        rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
+    )
     smooth_total = smooth_1d(total, rec.fps, cutoff_hz=3.5)
     t = rec.times
 
@@ -260,7 +262,9 @@ def analyze_heel_raise(
     动作 2：提踵（10 次/组）
     核心信号：提踵抬起时足跟区压力从 ~45% 体重降至接近零，前脚掌承接全部负荷。
     """
-    total, left, right, split_col = compute_left_right_series(rec.frames_body, hint_split_col=hint_split_col)
+    total, left, right, split_col = compute_left_right_series(
+        rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
+    )
     fh = compute_forefoot_heel_series(rec.frames_body, split_col, rec.fps)
     effective_base = baseline_load if baseline_load > 50.0 else float(np.percentile(total, 90))
     if effective_base <= 50.0:
@@ -392,7 +396,9 @@ def analyze_single_leg(
     动作 3：单腿站立（左/右各最多 30 秒）
     核心信号：抬起侧压力骤降至接近零，支撑侧升至全部体重；抬起脚一触地压力立即出现。
     """
-    total, left, right, split_col = compute_left_right_series(rec.frames_body, hint_split_col=hint_split_col)
+    total, left, right, split_col = compute_left_right_series(
+        rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
+    )
     effective_base = baseline_load if baseline_load > 50.0 else float(np.percentile(total, 95))
     if effective_base <= 50.0:
         return {
@@ -496,7 +502,9 @@ def analyze_stepping(
     动作 4：原地踏步（30 秒/遍）
     核心信号：左右脚交替整只脚离地/落地；30 秒约 40-60 步。
     """
-    total, left, right, split_col = compute_left_right_series(rec.frames_body, hint_split_col=hint_split_col)
+    total, left, right, split_col = compute_left_right_series(
+        rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
+    )
     effective_base = baseline_load if baseline_load > 50.0 else float(np.percentile(total, 95))
     if effective_base <= 50.0:
         return {

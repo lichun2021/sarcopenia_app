@@ -13,8 +13,10 @@ import numpy as np
 
 from analysis_job import run_local_session_analysis
 from assessment_database import AssessmentDatabase
+from assessment_engine.analyzers import analyze_quiet_stand
 from assessment_engine.body_map_svg import render_human_body_svg
 from assessment_engine.pdf_report import _fallback_reportlab_pdf
+from assessment_engine.preprocessor import find_left_right_split_col, frames_to_recording, load_trial_csv
 from mat_profile import FACING_AWAY_CHAIR, FACING_WALL, synthesize_foot_frame
 
 
@@ -204,6 +206,57 @@ class AssessmentEngineAndPdfTests(unittest.TestCase):
         fb_pdf = self.root / "fallback.pdf"
         self.assertTrue(_fallback_reportlab_pdf(d3_t0, fb_pdf))
         self.assertTrue(fb_pdf.read_bytes().startswith(b"%PDF-"))
+
+    def test_off_center_and_narrow_stance_physical_mm_splitting(self):
+        # 1. 面朝 1650mm 长边墙时，整体向右站偏 +7 列（两脚均落在第 16 列中线右侧，约 20 列和 26 列）
+        wall_shifted = [
+            synthesize_foot_frame(95, 100, 95, 100, FACING_WALL, cop_shift=(0.0, 7.0))
+            for _ in range(15)
+        ]
+        rec_wall = frames_to_recording(np.arange(15) / 45.0, wall_shifted, facing=FACING_WALL)
+        self.assertAlmostEqual(rec_wall.fwd_pitch_mm, 900.0 / 32.0)
+        self.assertAlmostEqual(rec_wall.lr_pitch_mm, 1650.0 / 32.0)
+        qm_wall = analyze_quiet_stand(rec_wall)
+        self.assertGreaterEqual(qm_wall["split_col"], 22)
+        self.assertAlmostEqual(qm_wall["left_ratio"], 50.0, delta=3.5)
+
+        # 2. 面朝 900mm 短边时，整体向左站偏 -5 列（两脚偏离中线）
+        away_shifted = [
+            synthesize_foot_frame(95, 100, 95, 100, FACING_AWAY_CHAIR, cop_shift=(0.0, -5.0))
+            for _ in range(15)
+        ]
+        rec_away = frames_to_recording(np.arange(15) / 45.0, away_shifted, facing=FACING_AWAY_CHAIR)
+        self.assertAlmostEqual(rec_away.fwd_pitch_mm, 1650.0 / 32.0)
+        self.assertAlmostEqual(rec_away.lr_pitch_mm, 900.0 / 32.0)
+        qm_away = analyze_quiet_stand(rec_away)
+        self.assertLessEqual(qm_away["split_col"], 13)
+        self.assertAlmostEqual(qm_away["left_ratio"], 50.0, delta=3.5)
+
+        # 3. 单腿站立（单峰）不可将单脚误劈为两半，必须回退到同朝向 hint_split_col
+        one_foot = [
+            synthesize_foot_frame(180, 195, 0, 0, FACING_AWAY_CHAIR, cop_shift=(0.0, -5.0))
+            for _ in range(15)
+        ]
+        rec_sls = frames_to_recording(np.arange(15) / 45.0, one_foot, facing=FACING_AWAY_CHAIR)
+        split_sls = find_left_right_split_col(
+            rec_sls.frames_body, hint_split_col=qm_away["split_col"], lr_pitch_mm=rec_sls.lr_pitch_mm
+        )
+        self.assertEqual(split_sls, qm_away["split_col"])
+
+        # 4. 验证 .meta.json 显式写入 row_pitch_mm / col_pitch_mm 时 load_trial_csv 优先采用
+        custom_csv = self.root / "custom_pitch.csv"
+        _write_csv(custom_csv, np.arange(10) / 45.0, wall_shifted[:10], FACING_WALL)
+        custom_csv.with_suffix(".meta.json").write_text(
+            json.dumps({
+                "rows": 32, "cols": 32, "facing": FACING_WALL, "mat_rotation_deg": 0,
+                "spec_id": "jqgy_yl_295", "row_span_mm": 800.0, "col_span_mm": 1500.0,
+                "row_pitch_mm": 25.0, "col_pitch_mm": 46.875, "storage_order": "row_major_landscape",
+            }),
+            encoding="utf-8",
+        )
+        loaded_custom = load_trial_csv(custom_csv)
+        self.assertAlmostEqual(loaded_custom.fwd_pitch_mm, 25.0)
+        self.assertAlmostEqual(loaded_custom.lr_pitch_mm, 46.875)
 
 
 if __name__ == "__main__":

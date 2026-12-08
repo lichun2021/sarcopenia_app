@@ -240,12 +240,19 @@ class TrialRecorder:
             self.duration_sec = round(last_elapsed, 3)
             if self.commit_requested and not self.error and self.rows:
                 self.partial_path.rename(self.path)
+                row_pitch_mm, col_pitch_mm = self.profile.cell_pitches_mm(self.rotation_deg)
+                row_span_mm, col_span_mm = self.profile.physical_size_mm(self.rotation_deg)
                 meta = {
                     **self.trial_meta,
                     "spec_id": self.profile.spec_id,
                     "model_code": self.profile.model_code,
                     "rows": int(self.profile.array_rows),
                     "cols": int(self.profile.array_cols),
+                    "row_span_mm": round(float(row_span_mm), 3),
+                    "col_span_mm": round(float(col_span_mm), 3),
+                    "row_pitch_mm": round(float(row_pitch_mm), 6),
+                    "col_pitch_mm": round(float(col_pitch_mm), 6),
+                    "storage_order": "row_major_landscape",
                     "mat_rotation_deg": self.rotation_deg,
                     "physical_length_mm": self.profile.physical_length_mm,
                     "physical_width_mm": self.profile.physical_width_mm,
@@ -915,12 +922,19 @@ class DetectionWizardDialog:
             try:
                 loaded = load_trial_csv(rec.path, facing=rec.trial_meta["facing"], mat_rotation_deg=rec.rotation_deg)
                 base_load = float(self.session_info.get("baseline_total_load") or 0.0)
+                base_meta = self.session_info.get("baseline_meta") or {}
+                same_facing_hint = (
+                    base_meta.get("split_col")
+                    if base_meta.get("facing") == rec.trial_meta["facing"]
+                    else None
+                )
                 assisted = bool(self.assisted_var.get()) if trial["action_code"] == ACTION_QUIET_STAND else False
                 metrics = analyze_trial_recording(
                     trial["action_code"], loaded,
                     baseline_load=base_load,
                     side=trial["side"],
                     assisted=assisted,
+                    hint_split_col=same_facing_hint,
                 )
             except Exception as exc:
                 metrics = {"valid": False, "summary_text": f"质检解析异常：{exc}"}
@@ -940,6 +954,7 @@ class DetectionWizardDialog:
                         "left_ratio": metrics["left_ratio"],
                         "right_ratio": metrics["right_ratio"],
                         "split_col": metrics["split_col"],
+                        "facing": rec.trial_meta["facing"],
                     },
                 )
                 self.session_info = self.db.get_session_by_id(self.session_info["id"]) or self.session_info
