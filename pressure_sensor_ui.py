@@ -265,6 +265,7 @@ class PressureSensorUI:
         menubar.add_cascade(label="传感垫设置", menu=dev_menu)
         dev_menu.add_command(label="⚙️ 传感垫连接与方向配置", command=self.show_device_config)
         dev_menu.add_command(label="🔄 翻转传感垫 180°", command=self.flip_mat_180)
+        dev_menu.add_command(label="✨ 切换热力图 高清平滑 / 原始网格", command=self.toggle_heatmap_smoothing)
         dev_menu.add_command(label="🔌 重新连接传感垫", command=lambda: self.auto_connect_device(force=True))
         dev_menu.add_separator()
         dev_menu.add_command(label="📷 保存当前热力图快照", command=self.save_snapshot)
@@ -298,24 +299,30 @@ class PressureSensorUI:
                    style="Hospital.TButton").grid(row=0, column=2, padx=(0, 8))
 
         ttk.Button(control_frame, text="🔄 翻转180°", command=self.flip_mat_180,
-                   style="Hospital.TButton").grid(row=0, column=3, padx=(0, 16))
+                   style="Hospital.TButton").grid(row=0, column=3, padx=(0, 8))
+
+        self.smooth_toggle_btn = ttk.Button(
+            control_frame, text="✨ 高清平滑", command=self.toggle_heatmap_smoothing,
+            style="Hospital.TButton",
+        )
+        self.smooth_toggle_btn.grid(row=0, column=4, padx=(0, 14))
 
         self.port_info_label = tk.Label(control_frame, text="端口: 未连接", bg="#ffffff", fg="#6c757d",
                                         font=("Microsoft YaHei UI", 9))
-        self.port_info_label.grid(row=0, column=4, padx=(0, 18))
+        self.port_info_label.grid(row=0, column=5, padx=(0, 16))
 
         self.start_detection_btn = ttk.Button(
             control_frame, text="🚀 快速检测", command=self.start_detection_process, style="Success.TButton"
         )
-        self.start_detection_btn.grid(row=0, column=5, padx=(0, 10))
+        self.start_detection_btn.grid(row=0, column=6, padx=(0, 10))
 
         self.generate_report_btn = ttk.Button(
             control_frame, text="📄 生成 PDF 报告", command=self.generate_report_for_patient, style="Hospital.TButton"
         )
-        self.generate_report_btn.grid(row=0, column=6, padx=(0, 10))
+        self.generate_report_btn.grid(row=0, column=7, padx=(0, 10))
 
         ttk.Button(control_frame, text="👥 患者档案", command=self.select_patient_for_detection,
-                   style="Hospital.TButton").grid(row=0, column=7, padx=(0, 10))
+                   style="Hospital.TButton").grid(row=0, column=8, padx=(0, 10))
 
         right_ctrl = ttk.Frame(control_frame, style="Hospital.TFrame")
         right_ctrl.grid(row=0, column=10, sticky="e", padx=(0, 6))
@@ -536,6 +543,14 @@ class PressureSensorUI:
     def flip_mat_180(self):
         cur = 180 if (self.device_manager.get_rotation_deg() % 360) == 180 else 0
         self.apply_mat_rotation(0 if cur == 180 else 180)
+
+    def toggle_heatmap_smoothing(self):
+        if not self.visualizer:
+            return
+        new_state = not self.visualizer.enable_smoothing
+        self.visualizer.set_smoothing_enabled(new_state)
+        self.smooth_toggle_btn.config(text="✨ 高清平滑" if new_state else "▦ 原始网格")
+        self.add_log("热力图视图已切换为：" + ("物理等比例高清平滑" if new_state else "原始 32×32 传感器网格"))
 
     def rotate_mat_90(self):
         self.flip_mat_180()

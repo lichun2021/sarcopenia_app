@@ -219,6 +219,13 @@ class MatProfileAndSerialTests(unittest.TestCase):
         diff_pixels = int(np.sum(np.any(buf_load[:, :, :3] != buf_zero[:, :, :3], axis=2)))
         self.assertGreater(diff_pixels, 2000)
 
+        # 高清平滑视图应升采样为等物理间距正方形像素缓冲且支持与原始 32×32 网格一键切换
+        self.assertTrue(viz.enable_smoothing)
+        self.assertEqual(viz.smooth_data(mat).shape, (144, 264))
+        viz.set_smoothing_enabled(False)
+        self.assertEqual(viz.smooth_data(mat).shape, (32, 32))
+        viz.set_smoothing_enabled(True)
+
         # 翻转 180° 后图像依然保持横向 1650×900 比例、不可设为 animated 且保持可渲染
         viz.set_rotation(180)
         self.assertEqual(viz.rotation_deg, 180)

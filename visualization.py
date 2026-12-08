@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-可视化模块 - 保持现有医院高对比度蓝-紫-红热力图配色，
-适配 JQGY-YL-295（1650 × 900 mm，32 × 32）真实物理长宽比与靠墙/靠椅方向标识。
+可视化模块 - 医用足底压力高清平滑热力图（方案 A：冰蓝底 → 青绿 → 明黄 → 橙红 → 深红），
+按 JQGY-YL-295（1650 × 900 mm，32 × 32）真实物理长宽比做等距三次样条升采样平滑渲染，
+绝不篡改底层 32×32 原始采集数据，并支持一键切换“高清平滑 / 原始 32×32 网格”视图。
 """
 
 import logging
@@ -21,7 +22,7 @@ plt.rcParams['axes.unicode_minus'] = False
 
 
 class HeatmapVisualizer:
-    """单张大垫压力热力图可视化器（按 1650×900 mm 真实物理比例渲染）。"""
+    """单张大垫压力热力图可视化器（按 1650×900 mm 真实物理比例高清平滑渲染）。"""
 
     def __init__(self, parent_frame, array_rows=32, array_cols=32,
                  profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
@@ -30,10 +31,15 @@ class HeatmapVisualizer:
         self.profile = profile
         self.array_rows = array_rows
         self.array_cols = array_cols
-        self.rotation_deg = (profile.default_rotation_deg if rotation_deg is None else int(rotation_deg)) % 360
+        raw_rot = profile.default_rotation_deg if rotation_deg is None else int(rotation_deg)
+        self.rotation_deg = 180 if (raw_rot % 360) == 180 else 0
 
-        self.enable_smoothing = False
-        self.smooth_sigma = 0.5
+        # 默认开启物理等比例高清平滑渲染（仅作用于显示缓冲区，不改变底层 32×32 原始数据）
+        self.enable_smoothing = True
+        self.smooth_sigma = 2.1  # 在 ~6.25 mm 等距显示像素空间下约 13 mm 的各向同性高斯平滑（零振铃伪影）
+        self.display_pixel_mm = 6.25  # 900mm->144px, 1650mm->264px，每显示像素为等距正方形
+        self._last_raw_matrix = None
+        self._last_stats = None
 
         # 30 FPS 节流渲染
         self.frame_skip_counter = 0
@@ -48,20 +54,21 @@ class HeatmapVisualizer:
         self.setup_figure()
 
     def setup_colormap(self):
-        """保持医院高对比蓝-紫-红色阶：已连接底色带极淡冰蓝(#EEF6FF)，未连接为极淡中性灰(#F4F6F8)。"""
+        """方案 A 医用足底压力热力色阶：在线冰蓝底(#EEF6FF) → 浅蓝 → 青绿 → 明黄 → 橙红 → 深红。"""
         base_zero = '#EEF6FF' if self.is_connected else '#F4F6F8'
         color_stops = [
-            (0.00, base_zero),  # 0 压力极淡状态底色，区分画布纯白并指示在线状态
-            (0.015, '#CBE6FF'), # 轻触/低压力即明显显色
-            (0.08, '#80C0FF'),  # 明亮浅蓝
-            (0.22, '#1A8CFF'),  # 明亮蓝
-            (0.40, '#0066CC'),  # 深蓝
-            (0.58, '#003366'),  # 深蓝紫
-            (0.74, '#4A148C'),  # 紫色
-            (0.88, '#B71C1C'),  # 深红
-            (1.00, '#2E0000'),  # 最高压力极深红
+            (0.000, base_zero),  # 0 压力极淡状态底色，区分画布纯白并指示在线状态
+            (0.022, '#CFEAFF'),  # 轻微接触平滑过渡
+            (0.090, '#4FC3F7'),  # 浅天蓝（低压力）
+            (0.200, '#00BCD4'),  # 医用青色
+            (0.340, '#2ECC71'),  # 翠绿色（中低压力）
+            (0.500, '#D4E157'),  # 黄绿过渡
+            (0.620, '#FFEB3B'),  # 明黄（中高压力）
+            (0.750, '#FF9800'),  # 橙色（高压力）
+            (0.880, '#F44336'),  # 鲜红（核心承重峰）
+            (1.000, '#9B0000'),  # 深红（满量程极值）
         ]
-        self.custom_cmap = colors.LinearSegmentedColormap.from_list('fast_pressure', color_stops, N=256)
+        self.custom_cmap = colors.LinearSegmentedColormap.from_list('medical_plantar_pressure', color_stops, N=256)
         self.norm = colors.Normalize(vmin=0, vmax=self.profile.adc_max)
 
     def _apply_status_chrome(self):
@@ -90,18 +97,63 @@ class HeatmapVisualizer:
         self.setup_colormap()
         self._apply_status_chrome()
         if not connected and hasattr(self, 'im') and self.im is not None:
+            self._last_raw_matrix = None
+            self._last_stats = None
             self.im.set_data(np.zeros((self.array_rows, self.array_cols), dtype=np.float32))
             self.update_title(None)
         if hasattr(self, 'canvas') and self.canvas is not None:
             self.canvas.draw_idle()
 
+    def set_smoothing_enabled(self, enabled: bool):
+        """一键切换高清物理等比例平滑热力图 vs 原始 32×32 传感器网格视图。"""
+        enabled = bool(enabled)
+        if enabled == self.enable_smoothing:
+            return
+        self.enable_smoothing = enabled
+        if hasattr(self, 'im') and self.im is not None:
+            self.im.set_interpolation('bilinear' if enabled else 'nearest')
+            if self._last_raw_matrix is not None:
+                self.im.set_data(self.smooth_data(self._last_raw_matrix))
+                self.update_title(self._last_stats)
+            if hasattr(self, 'canvas') and self.canvas is not None:
+                self.canvas.draw_idle()
+
     def smooth_data(self, data_matrix):
-        if not self.enable_smoothing:
-            return data_matrix
+        """
+        将 32×32 非正方形网格按 900:1650 真实物理比例升采样至等距正方形高密显示缓冲区
+        （约 144×264，6.25 mm/像素），做轻量物理各向同性平滑并保持峰值与底噪洁净。
+        仅用于热力图显示，不影响任何采集存盘或算法指标计算。
+        """
+        arr = np.asarray(data_matrix, dtype=np.float32)
+        if not self.enable_smoothing or arr.size == 0:
+            return arr
         try:
-            return ndimage.gaussian_filter(data_matrix, sigma=self.smooth_sigma, mode='nearest')
+            peak = float(arr.max())
+            if peak <= 2.0:
+                return np.zeros_like(arr)
+
+            # 滤除极微弱底噪，保证未踩区域保持纯净冰蓝底色
+            cleaned = np.where(arr > 2.0, arr, 0.0)
+            height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
+            rows, cols = cleaned.shape
+            zoom_r = max(1.0, (height_mm / self.display_pixel_mm) / max(rows, 1))
+            zoom_c = max(1.0, (width_mm / self.display_pixel_mm) / max(cols, 1))
+
+            # 严格保正物理等比例升采样（order=1 零振铃/无虚假鬼影点）+ 等距高斯平滑抹平长方形格线
+            upsampled = ndimage.zoom(cleaned, (zoom_r, zoom_c), order=1, mode='nearest')
+            if self.smooth_sigma > 0:
+                upsampled = ndimage.gaussian_filter(upsampled, sigma=self.smooth_sigma, mode='nearest')
+                # 保峰补偿：保持峰值颜色与真实 ADC 峰值对齐，避免平滑压低色彩饱和度
+                sm_peak = float(upsampled.max())
+                if sm_peak > 1e-3:
+                    upsampled *= (peak / sm_peak)
+
+            # 清除极低拖尾，使脚印外轮廓利落干净
+            upsampled[upsampled < 2.5] = 0.0
+            np.clip(upsampled, 0.0, float(self.profile.adc_max), out=upsampled)
+            return upsampled
         except Exception:
-            return data_matrix
+            return arr
 
     def _extent_and_figsize(self):
         height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
@@ -159,7 +211,7 @@ class HeatmapVisualizer:
             initial_data,
             cmap=self.custom_cmap,
             norm=self.norm,
-            interpolation='bilinear',
+            interpolation='bilinear' if self.enable_smoothing else 'nearest',
             aspect='equal',
             extent=extent,
             alpha=1.0,
@@ -175,14 +227,15 @@ class HeatmapVisualizer:
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
 
     def update_title(self, statistics=None):
+        mode_tag = "高清平滑" if self.enable_smoothing else "原始网格"
         if statistics:
             title = (
-                f"{self.profile.model_code} ({self.array_rows}×{self.array_cols})  |  "
+                f"{self.profile.model_code} ({self.array_rows}×{self.array_cols}·{mode_tag})  |  "
                 f"峰值: {statistics['max_value']}   总负荷: {statistics['sum_value']}   "
                 f"左/右: {statistics.get('left_ratio', 0.0):.1f}% / {statistics.get('right_ratio', 0.0):.1f}%"
             )
         else:
-            title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm, {self.array_rows}×{self.array_cols}) - 等待数据"
+            title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm, {mode_tag}) - 等待数据"
         self.ax.set_title(title, fontsize=12.5, fontweight='bold', color='#1976d2', pad=12)
 
     def set_rotation(self, rotation_deg: int):
@@ -206,7 +259,7 @@ class HeatmapVisualizer:
             initial_data,
             cmap=self.custom_cmap,
             norm=self.norm,
-            interpolation='bilinear',
+            interpolation='bilinear' if self.enable_smoothing else 'nearest',
             aspect='equal',
             extent=extent,
             alpha=1.0,
@@ -233,6 +286,8 @@ class HeatmapVisualizer:
             if matrix_2d.shape != (self.array_rows, self.array_cols):
                 self.set_array_size(matrix_2d.shape[0], matrix_2d.shape[1])
 
+            self._last_raw_matrix = matrix_2d
+            self._last_stats = statistics
             smoothed = self.smooth_data(matrix_2d)
             self.im.set_data(smoothed)
             self.im.set_clim(0, self.profile.adc_max)
