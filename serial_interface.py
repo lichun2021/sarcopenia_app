@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""串口连接、压力帧解析和多板同步。"""
+"""串口连接与单张大垫（JQGY-YL-295）高帧率压力帧解析。"""
 
 from collections import deque
 from datetime import datetime
@@ -14,16 +14,19 @@ import serial
 
 from date import FRAME_HEADER, auto_find_working_port, find_available_ports, test_port_connection
 from data_processor import DataProcessor
+from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile
 
 
 class SerialInterface:
     FRAME_HEADER = bytes(FRAME_HEADER)
-    # 协议没有设备时钟。按主机收到完整帧的时刻配对，时间差超出容差的旧帧作废。
     PAIR_TOLERANCE = 0.010
     PORT_BUFFER_SIZE = 32
 
-    def __init__(self, baudrate=1000000):
-        self.baudrate = baudrate
+    def __init__(self, baudrate=None, profile: MatHardwareProfile = DEFAULT_MAT_PROFILE):
+        self.profile = profile
+        self.baudrate = baudrate if baudrate is not None else profile.baudrate
+        self.FRAME_HEADER = profile.frame_header
+        self.expected_payload_bytes = profile.expected_payload_bytes
         self.serial_port = None
         self.serial_ports = {}
         self.multi_port_config = None
@@ -43,8 +46,15 @@ class SerialInterface:
         self._lifecycle_lock = threading.RLock()
         self._listener_lock = threading.Lock()
         self._frame_listener = None
-        self.jq_processor = DataProcessor(32, 32)
+        self.jq_processor = DataProcessor(profile.array_rows, profile.array_cols, profile=profile)
         self.set_device_mode("single")
+
+    def set_profile(self, profile: MatHardwareProfile):
+        self.profile = profile
+        self.baudrate = profile.baudrate
+        self.FRAME_HEADER = profile.frame_header
+        self.expected_payload_bytes = profile.expected_payload_bytes
+        self.jq_processor.set_profile(profile)
 
     def get_available_ports(self):
         return find_available_ports()
@@ -140,7 +150,6 @@ class SerialInterface:
         return True
 
     def _check_receivers(self, receiving):
-        # 在已打开的端口上验证输入，所有端口共用一次等待时间。
         deadline = time.monotonic() + 0.65
         for port_name, ready in receiving.items():
             if not ready.wait(max(0, deadline - time.monotonic())) or self._stopped.is_set():
@@ -205,10 +214,12 @@ class SerialInterface:
         buffer = bytearray()
         received = 0
         header = self.FRAME_HEADER
+        header_len = len(header)
+        chunk_limit = max(1028, header_len + self.expected_payload_bytes)
+        max_buffer = max(5000, chunk_limit * 5)
         try:
             while not self._stopped.is_set():
-                # 空闲时阻塞等待首字节，有数据时读取当前可用字节，避免等待凑满两帧。
-                chunk = port.read(min(1028, port.in_waiting) or 1)
+                chunk = port.read(min(chunk_limit, port.in_waiting) or 1)
                 if not chunk:
                     continue
                 received += len(chunk)
@@ -218,16 +229,16 @@ class SerialInterface:
                 while True:
                     start = buffer.find(header)
                     if start < 0:
-                        del buffer[:-3]
+                        del buffer[:-(header_len - 1)]
                         break
                     if start:
                         del buffer[:start]
-                    end = buffer.find(header, len(header))
+                    end = buffer.find(header, header_len)
                     if end < 0:
-                        if len(buffer) > 5000:
-                            del buffer[:-3]
+                        if len(buffer) > max_buffer:
+                            del buffer[:-(header_len - 1)]
                         break
-                    payload = bytes(buffer[len(header):end])
+                    payload = bytes(buffer[header_len:end])
                     del buffer[:end]
                     if payload:
                         yield time.monotonic(), datetime.now(), payload
@@ -246,7 +257,7 @@ class SerialInterface:
         for captured, wall_time, payload in self._read_frames(port, receiving):
             self.frame_count += 1
             frame = {}
-            if self.is_multi_device_mode and len(payload) == 1024:
+            if self.is_multi_device_mode and len(payload) == self.expected_payload_bytes:
                 segments.append(payload)
                 if len(segments) < self.expected_device_frames:
                     continue
@@ -261,7 +272,7 @@ class SerialInterface:
 
     def _multi_port_data_receiver(self, device_id, port, receiving):
         for captured, wall_time, payload in self._read_frames(port, receiving):
-            if len(payload) != 1024:
+            if len(payload) != self.expected_payload_bytes:
                 continue
             with self._pair_ready:
                 pending = self.device_data_buffers[device_id]
@@ -296,7 +307,7 @@ class SerialInterface:
                     results.append(f"设备{device_id}: JQ转化成功")
                 except ValueError as exc:
                     results.append(f"设备{device_id}: JQ转化失败({exc})")
-                matrices.append(data.reshape(32, 32))
+                matrices.append(data.reshape(self.profile.array_rows, self.profile.array_cols))
             merged = np.hstack(matrices).tobytes()
             captured, wall_time, _ = max(parts, key=lambda part: part[0])
             self.frame_count += 1
