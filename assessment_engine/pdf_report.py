@@ -251,8 +251,8 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             page-break-after: avoid;
         }
         .recommendation-item {
-            margin-bottom: 12px;
-            padding: 10px 14px;
+            margin-bottom: 8px;
+            padding: 8px 12px;
             border-left: 4px solid #2196F3;
             background: #f8f9fa;
             break-inside: avoid;
@@ -260,26 +260,30 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
         .recommendation-category {
             font-weight: bold;
             color: #222222;
-            margin-bottom: 4px;
-            font-size: 10.8pt;
+            margin-bottom: 3px;
+            font-size: 10.5pt;
         }
         .recommendation-content {
             color: #444444;
-            line-height: 1.65;
-            font-size: 10.2pt;
+            line-height: 1.55;
+            font-size: 9.8pt;
         }
 
-        /* 附录辅助说明 */
+        /* 附录辅助说明与签名区块绑定不拆页，杜绝孤立签名落单页 */
+        .report-footer-block {
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
         .footnote {
-            margin-top: 12px;
-            font-size: 9pt;
+            margin-top: 10px;
+            font-size: 8.8pt;
             color: #555555;
-            line-height: 1.5;
+            line-height: 1.45;
         }
 
         /* 签名区域（保持原有三栏样式） */
         .signature-section {
-            margin-top: 32px;
+            margin-top: 18px;
             display: flex;
             justify-content: space-around;
             break-inside: avoid;
@@ -292,7 +296,7 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             width: 120px;
             height: 1px;
             border-bottom: 1px solid #333333;
-            margin: 26px auto 6px;
+            margin: 18px auto 5px;
         }
     </style>
 </head>
@@ -401,27 +405,29 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             {% endfor %}
         </div>
 
-        <!-- 辅助参考与临床说明 -->
-        <div class="footnote">
-            <p><strong>【参考指标与说明】</strong>
-            {% if sls_cop_note %}{{ sls_cop_note }} {% endif %}
-            本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之大幅负荷变化信号自动分析生成；
-            五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 界值参考 Vellas 1997。本结果供康复医师与临床团队辅助制定改良训练方案参考。</p>
-        </div>
+        <!-- 辅助参考与签名区块（绑定防拆页） -->
+        <div class="report-footer-block">
+            <div class="footnote">
+                <p><strong>【参考指标与说明】</strong>
+                {% if sls_cop_note %}{{ sls_cop_note }} {% endif %}
+                本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之大幅负荷变化信号自动分析生成；
+                五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 界值参考 Vellas 1997。本结果供康复医师与临床团队辅助制定改良训练方案参考。</p>
+            </div>
 
-        <!-- 签名区域 -->
-        <div class="signature-section">
-            <div class="signature-item">
-                <div class="signature-line"></div>
-                <p>主治医师</p>
-            </div>
-            <div class="signature-item">
-                <div class="signature-line"></div>
-                <p>报告医师</p>
-            </div>
-            <div class="signature-item">
-                <div class="signature-line"></div>
-                <p>审核医师</p>
+            <!-- 签名区域 -->
+            <div class="signature-section">
+                <div class="signature-item">
+                    <div class="signature-line"></div>
+                    <p>主治医师</p>
+                </div>
+                <div class="signature-item">
+                    <div class="signature-line"></div>
+                    <p>报告医师</p>
+                </div>
+                <div class="signature-item">
+                    <div class="signature-line"></div>
+                    <p>审核医师</p>
+                </div>
             </div>
         </div>
     </div>

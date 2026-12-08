@@ -192,6 +192,10 @@ def build_dual_standard_report_data(
         cur_val = cur_flat.get(key)
         norm_status, norm_css = _eval_normal_status(cur_val, ref)
 
+        if key == "sts_total_time" and sts["performed"] and sts.get("completed_reps", 0) < sts.get("target_reps", 5):
+            norm_status = f"未满5次({sts['completed_reps']}/{sts['target_reps']}次)"
+            norm_css = "status-warning"
+
         if cur_val is None:
             cur_display = "未测 (0分)"
         elif key in ("sts_left_ratio", "hr_forefoot_left_ratio"):
@@ -208,6 +212,16 @@ def build_dual_standard_report_data(
             else:
                 base_display = f"{base_val:.1f}"
             change = _eval_baseline_change(cur_val, base_val, ref)
+            # 坐站次数不同时不可仅按原始耗时变短判定“改善”（例如 2次 3.5s 不应判定优于 3次 4.8s）
+            if key == "sts_total_time" and sts["performed"]:
+                base_sts = (compared_session.get("action_metrics") or {}).get("sit_to_stand") or {}
+                if base_sts.get("performed"):
+                    cur_reps = int(sts.get("completed_reps", 0))
+                    base_reps = int(base_sts.get("completed_reps", 0))
+                    if cur_reps < base_reps:
+                        change = {"text": f"完成次数减少({cur_reps} vs {base_reps}次) ↓", "arrow": "↓", "css_class": "abnormal-value", "status": "declined"}
+                    elif cur_reps > base_reps:
+                        change = {"text": f"完成次数增加({cur_reps} vs {base_reps}次) ↑", "arrow": "↑", "css_class": "status-normal", "status": "improved"}
         else:
             base_display = "首次建档"
             change = {"text": "基线留档", "arrow": "", "css_class": "normal-value", "status": "baseline"}
@@ -371,13 +385,18 @@ def _build_rehab_recommendations(
 
     if dims["lower_limb_strength"]["ratio"] < 0.80:
         sts_t = cur_flat.get("sts_total_time")
+        sts_info = am.get("sit_to_stand") or {}
         hr_r = cur_flat.get("hr_completion_rate")
         detail = []
         if sts_t is None:
             detail.append("本次未完成坐站起立，建议在安全扶手保护下从高位坐椅辅助起坐训练起步。")
+        elif sts_info.get("completed_reps", 5) < sts_info.get("target_reps", 5):
+            detail.append(f"本次坐站起立仅完成 {sts_info.get('completed_reps')}/{sts_info.get('target_reps', 5)} 次，提示股四头肌抗阻耐力不足，建议每日进行分段辅助起坐训练并逐步增至连续 5 次。")
         elif sts_t >= 12.0:
             detail.append(f"5 次坐站耗时 {sts_t:.1f}s（高于 AWGS 2019 参考界值 12s），建议每日进行 2–3 组、每组 8–10 次控制节奏的坐站抗阻训练，逐步减少手扶借力。")
-        if hr_r is None or hr_r < 90.0:
+        if hr_r is None:
+            detail.append("本次未执行提踵测试，建议在扶墙/桌保护下从低次数慢速抬脚跟起步，逐步强化小腿腓肠肌力量（注意仅抬脚跟不做抬脚尖）。")
+        elif hr_r < 90.0:
             detail.append("提踵足跟离地到位率仍有提升空间，建议扶墙/桌进行慢抬快停（顶峰停顿 1–2 秒）小腿腓肠肌强化训练，注意仅抬脚跟不做抬脚尖。")
         recs.append({"category": "下肢抗阻力量改良（大腿与小腿肌群）", "content": " ".join(detail) or "继续循序渐进强化大腿与小腿力量训练。"})
 

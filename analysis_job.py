@@ -75,7 +75,11 @@ def run_local_session_analysis(
     check_cancelled()
     notify("正在比对普通人标准与个人历史基准...", 60)
     history_before = db.get_comparable_history_sessions(patient["id"], session_id)
-    all_history = db.get_patient_completed_sessions(patient["id"], ascending=True)
+    # 趋势图仅纳入截至当前评估次序为止的历史记录，不混入晚于本次的后续复评刻度
+    all_history = [
+        s for s in db.get_patient_completed_sessions(patient["id"], ascending=True)
+        if s["id"] == session_id or (s["visit_number"] <= session["visit_number"] and s["id"] < session_id)
+    ]
 
     compared_session = None
     resolved_label = compared_label
@@ -105,7 +109,10 @@ def run_local_session_analysis(
                 action_metrics=old_eval["action_metrics"],
             )
             compared_session = db.get_session_by_id(compared_session["id"])
-            all_history = db.get_patient_completed_sessions(patient["id"], ascending=True)
+            all_history = [
+                s for s in db.get_patient_completed_sessions(patient["id"], ascending=True)
+                if s["id"] == session_id or (s["visit_number"] <= session["visit_number"] and s["id"] < session_id)
+            ]
 
     report_data = build_dual_standard_report_data(
         patient=patient,

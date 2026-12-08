@@ -38,9 +38,13 @@ def _callout_card(x: int, y: int, w: int, h: int, part: Dict[str, Any], align_ri
     accent = part.get("fill", "#e0e0e0")
     text_col = part.get("text_color", "#333333")
 
-    score_str = f"0.0 / {max_s:.0f} 分" if missing else f"{score:.1f} / {max_s:.0f} 分"
-    if trend:
-        score_str += f"  {trend}"
+    if missing:
+        score_line = f"0.0 / {max_s:.0f} 分  {trend}（0分）" if trend else f"0.0 / {max_s:.0f} 分（{tier_label}）"
+    else:
+        score_line = f"{score:.1f} / {max_s:.0f} 分"
+        if trend:
+            score_line += f"  {trend}"
+        score_line += f"（{tier_label}）"
 
     bar_x = x + w - 5 if align_right else x
     dash = ' stroke-dasharray="4,2"' if missing else ""
@@ -50,7 +54,7 @@ def _callout_card(x: int, y: int, w: int, h: int, part: Dict[str, Any], align_ri
       <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="4" fill="#ffffff" stroke="#cccccc" stroke-width="1"{dash}/>
       <rect x="{bar_x}" y="{y}" width="5" height="{h}" rx="2" fill="{accent}"/>
       <text x="{tx}" y="{y + 17}" font-size="11.5" font-weight="bold" fill="#222222">{label}</text>
-      <text x="{tx}" y="{y + 33}" font-size="11" font-weight="bold" fill="{text_col}">{score_str}（{tier_label}）</text>
+      <text x="{tx}" y="{y + 33}" font-size="10.8" font-weight="bold" fill="{text_col}">{score_line}</text>
       <text x="{tx}" y="{y + 47}" font-size="9.5" fill="#555555">{detail}</text>
     </g>
     """

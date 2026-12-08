@@ -67,7 +67,10 @@ class PatientManagerDialog:
 
         self.dialog.deiconify()
         self.dialog.lift()
+        self.dialog.focus_force()
         self.dialog.grab_set()
+        if hasattr(self, "name_entry"):
+            self.name_entry.focus_set()
         self.dialog.wait_window()
 
     def create_ui(self):
@@ -337,6 +340,15 @@ class PatientManagerDialog:
         except Exception:
             pass
 
+    def _select_patient_by_id(self, patient_id: int):
+        for iid in self.patient_tree.get_children():
+            if str(self.patient_tree.item(iid)["tags"][0]) == str(patient_id):
+                self.patient_tree.selection_set(iid)
+                self.patient_tree.focus(iid)
+                self.patient_tree.see(iid)
+                self.on_patient_select()
+                break
+
     def new_patient(self):
         dlg = PatientEditDialog(self.dialog, title="新建患者档案")
         self._restore_modal_focus()
@@ -344,23 +356,18 @@ class PatientManagerDialog:
             pid = self.db.add_patient(**dlg.result)
             if pid > 0:
                 self.refresh_patient_list()
-                # 自动选中刚新建的患者，方便用户直接点“确认选择”开始检测
-                for iid in self.patient_tree.get_children():
-                    if str(self.patient_tree.item(iid)["tags"][0]) == str(pid):
-                        self.patient_tree.selection_set(iid)
-                        self.patient_tree.focus(iid)
-                        self.patient_tree.see(iid)
-                        self.on_patient_select()
-                        break
+                self._select_patient_by_id(pid)
 
     def edit_patient(self):
         if not self.selected_patient:
             return
+        pid = self.selected_patient["id"]
         dlg = PatientEditDialog(self.dialog, title="编辑患者档案", patient_data=self.selected_patient)
         self._restore_modal_focus()
         if dlg.result:
-            self.db.update_patient(self.selected_patient["id"], **dlg.result)
+            self.db.update_patient(pid, **dlg.result)
             self.refresh_patient_list()
+            self._select_patient_by_id(pid)
 
     def delete_patients(self):
         selection = self.patient_tree.selection()
@@ -419,7 +426,10 @@ class PatientEditDialog:
 
         self.dialog.deiconify()
         self.dialog.lift()
+        self.dialog.focus_force()
         self.dialog.grab_set()
+        if hasattr(self, "name_entry"):
+            self.name_entry.focus_set()
         self.dialog.wait_window()
 
     def _build_ui(self):
@@ -436,8 +446,9 @@ class PatientEditDialog:
         self.weight_var = tk.StringVar()
         self.phone_var = tk.StringVar()
 
+        self.name_entry = ttk.Entry(form, textvariable=self.name_var, width=28)
         rows = [
-            ("姓名 *:", ttk.Entry(form, textvariable=self.name_var, width=28)),
+            ("姓名 *:", self.name_entry),
             ("性别 *:", ttk.Combobox(form, textvariable=self.gender_var, values=["男", "女"], state="readonly", width=25)),
             ("年龄 (岁) *:", ttk.Entry(form, textvariable=self.age_var, width=28)),
             ("身高 (cm):", ttk.Entry(form, textvariable=self.height_var, width=28)),
