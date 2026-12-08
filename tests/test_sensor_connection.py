@@ -198,9 +198,16 @@ class MatProfileAndSerialTests(unittest.TestCase):
         viz = HeatmapVisualizer(root, 32, 32, profile=DEFAULT_MAT_PROFILE)
         self.assertFalse(viz.im.get_animated())
 
-        # 全零基线图 vs 施加足底压力后的画布像素应显著增加彩色像素
+        # 全零基线图：未连接(浅灰) vs 已连接(极淡冰蓝) 底色与边框应明显区分
+        viz.canvas.draw()
+        buf_disconnected = np.asarray(viz.canvas.buffer_rgba()).copy()
+        viz.set_connection_state(True)
         viz.canvas.draw()
         buf_zero = np.asarray(viz.canvas.buffer_rgba()).copy()
+        state_diff = int(np.sum(np.any(buf_zero[:, :, :3] != buf_disconnected[:, :, :3], axis=2)))
+        self.assertGreater(state_diff, 10000)
+
+        # 施加足底压力后的画布像素应显著增加彩色像素
         mat = synthesize_foot_frame(160, 180, 150, 170, FACING_AWAY_CHAIR)
         viz.last_render_time = 0.0
         viz.update_data(mat, {"max_value": int(mat.max()), "sum_value": int(mat.sum()), "left_ratio": 50.0, "right_ratio": 50.0})

@@ -42,14 +42,17 @@ class HeatmapVisualizer:
         self.min_render_interval = 0.030
 
         self.colorbar = None
+        self.is_connected = False
+        self._status_watermark = None
         self.setup_colormap()
         self.setup_figure()
 
     def setup_colormap(self):
-        """保持医院高对比蓝-紫-红色阶，并增强低压力区（轻踩/手按）显色敏感度。"""
+        """保持医院高对比蓝-紫-红色阶：已连接底色带极淡冰蓝(#EEF6FF)，未连接为极淡中性灰(#F4F6F8)。"""
+        base_zero = '#EEF6FF' if self.is_connected else '#F4F6F8'
         color_stops = [
-            (0.00, '#FFFFFF'),  # 0 压力纯白
-            (0.015, '#D6EEFF'), # 轻触/低压力即明显显色
+            (0.00, base_zero),  # 0 压力极淡状态底色，区分画布纯白并指示在线状态
+            (0.015, '#CBE6FF'), # 轻触/低压力即明显显色
             (0.08, '#80C0FF'),  # 明亮浅蓝
             (0.22, '#1A8CFF'),  # 明亮蓝
             (0.40, '#0066CC'),  # 深蓝
@@ -60,6 +63,37 @@ class HeatmapVisualizer:
         ]
         self.custom_cmap = colors.LinearSegmentedColormap.from_list('fast_pressure', color_stops, N=256)
         self.norm = colors.Normalize(vmin=0, vmax=self.profile.adc_max)
+
+    def _apply_status_chrome(self):
+        """按连接状态更新坐标轴边框色、底色映射和未连接提示水印。"""
+        border_color = '#1976d2' if self.is_connected else '#b0bec5'
+        border_width = 1.8 if self.is_connected else 1.1
+        for spine in self.ax.spines.values():
+            spine.set_edgecolor(border_color)
+            spine.set_linewidth(border_width)
+        if hasattr(self, 'im') and self.im is not None:
+            self.im.set_cmap(self.custom_cmap)
+            if self.colorbar is not None:
+                try:
+                    self.colorbar.update_normal(self.im)
+                except Exception:
+                    pass
+        if self._status_watermark is not None:
+            self._status_watermark.set_visible(not self.is_connected)
+
+    def set_connection_state(self, connected: bool):
+        """切换传感垫连接状态视觉反馈（已连接=极淡冰蓝底色+蓝框，未连接=极淡灰底+灰框）。"""
+        connected = bool(connected)
+        if connected == self.is_connected:
+            return
+        self.is_connected = connected
+        self.setup_colormap()
+        self._apply_status_chrome()
+        if not connected and hasattr(self, 'im') and self.im is not None:
+            self.im.set_data(np.zeros((self.array_rows, self.array_cols), dtype=np.float32))
+            self.update_title(None)
+        if hasattr(self, 'canvas') and self.canvas is not None:
+            self.canvas.draw_idle()
 
     def smooth_data(self, data_matrix):
         if not self.enable_smoothing:
@@ -96,9 +130,18 @@ class HeatmapVisualizer:
         else:
             self.ax.set_xlabel(f"传感垫短边 ({width_mm:.0f} mm · 旋转 {rot}°)", fontsize=10, color='#37474f')
             self.ax.set_ylabel(f"长边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
-            self.ax.text(width_mm * 0.5, 55, f"竖向视图 ({width_mm:.0f}×{height_mm:.0f} mm · 旋转 {rot}°)", ha='center', va='top',
-                         fontsize=9.5, fontweight='bold', color='#1976d2',
+            self.ax.text(width_mm * 0.5, 55, f"竖向视图 ({width_mm:.0f}×{height_mm:.0f} mm · 旋转 {rot}°)",
+                         ha='center', va='top', fontsize=9.5, fontweight='bold', color='#1976d2',
                          bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85))
+        # 极淡中心十字站位辅助线，帮助操作员引导受试者站在垫面中央
+        self.ax.axvline(width_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45)
+        self.ax.axhline(height_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45)
+        self._status_watermark = self.ax.text(
+            width_mm * 0.5, height_mm * 0.5, "传感垫未连接（插上 USB 自动识别）",
+            ha='center', va='center', fontsize=12, fontweight='bold', color='#90a4ae',
+            bbox=dict(boxstyle='round,pad=0.35', facecolor='#ffffff', edgecolor='#cfd8dc', alpha=0.9),
+            visible=not self.is_connected,
+        )
 
     def _attach_colorbar(self):
         if self.colorbar is not None:
@@ -130,6 +173,7 @@ class HeatmapVisualizer:
             alpha=1.0,
         )
         self._draw_orientation_guides(height_mm, width_mm)
+        self._apply_status_chrome()
         self.update_title()
         self._attach_colorbar()
 
@@ -176,6 +220,7 @@ class HeatmapVisualizer:
             alpha=1.0,
         )
         self._draw_orientation_guides(height_mm, width_mm)
+        self._apply_status_chrome()
         self.update_title()
         self._attach_colorbar()
         self.fig.tight_layout()

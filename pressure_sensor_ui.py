@@ -400,6 +400,7 @@ class PressureSensorUI:
                 self.plot_frame, self.profile.array_rows, self.profile.array_cols,
                 profile=self.profile, rotation_deg=rot,
             )
+            self.visualizer.set_connection_state(self.is_running)
             self._visualizer_initialized = True
 
     def _stage1_show_window(self):
@@ -438,6 +439,8 @@ class PressureSensorUI:
             if self.is_running and self.serial_interface and not self.serial_interface.is_connected():
                 self.is_running = False
                 self.device_connection_state = "disconnected"
+                if self.visualizer:
+                    self.visualizer.set_connection_state(False)
                 self.mat_status_label.config(text="JQGY-YL-295 (已断开)", fg="#dc3545")
                 self.status_bar.config(text="⚠️ 传感垫已断开，正在等待重新插拔...")
                 self.add_log("检测到传感垫连接已断开，重新插入后将自动重连。")
@@ -572,6 +575,8 @@ class PressureSensorUI:
             self.is_running = False
             self.device_connection_state = "failed"
             self.device_connection_error = error or "连接失败"
+            if self.visualizer:
+                self.visualizer.set_connection_state(False)
             if info.get("port") and not info.get("is_simulated"):
                 self._last_failed_ports[info["port"]] = time.monotonic()
             self.mat_status_label.config(text=f"JQGY-YL-295 (未连接)", fg="#dc3545")
@@ -586,6 +591,8 @@ class PressureSensorUI:
         self.is_running = True
         self.device_connection_state = "connected"
         self.device_connection_error = None
+        if self.visualizer:
+            self.visualizer.set_connection_state(True)
         self.mat_status_label.config(text=f"JQGY-YL-295 ({mode_tag} · 旋转{rot}°)", fg="#28a745")
         self.status_bar.config(text=f"✅ 传感垫已连接（{mode_tag}，45 Hz）")
         self.add_log(f"传感垫已成功连接：{mode_tag}（旋转 {rot}°）")
