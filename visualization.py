@@ -186,8 +186,6 @@ class HeatmapVisualizer:
                         self.ax.draw_artist(self._vline)
                     if self._hline is not None:
                         self.ax.draw_artist(self._hline)
-                    if self._top_badge is not None:
-                        self.ax.draw_artist(self._top_badge)
                     self.canvas.blit(self.ax.bbox)
                     return
                 except Exception:
@@ -219,15 +217,17 @@ class HeatmapVisualizer:
         return extent, height_mm, width_mm, figsize
 
     def _draw_orientation_guides(self, height_mm: float, width_mm: float):
-        """横向 1650×900mm 矩形参考边标注（支持正常 0° 与倒置 180° 翻转）。"""
+        """横向 1650×900mm 矩形参考边标注（放置在热力图上边框外侧，绝不遮挡任何压力热点）。"""
         is_flipped = (self.rotation_deg % 360) == 180
         top_txt = f"▲ 靠墙/桌长边 ({width_mm:.0f} mm{' · 已翻转180°(远端在左)' if is_flipped else ' · 靠椅端在左'})"
         self.ax.set_xlabel(f"传感垫长边 ({width_mm:.0f} mm)", fontsize=10, color='#37474f')
         self.ax.set_ylabel(f"短边 ({height_mm:.0f} mm)", fontsize=10, color='#37474f')
         self._top_badge = self.ax.text(
-            width_mm * 0.5, 35, top_txt, ha='center', va='top',
+            0.5, 1.03, top_txt,
+            transform=self.ax.transAxes,
+            ha='center', va='bottom', clip_on=False,
             fontsize=9.5, fontweight='bold', color='#1976d2', zorder=4,
-            bbox=dict(boxstyle='round,pad=0.2', facecolor='#ffffff', edgecolor='#90caf9', alpha=0.85),
+            bbox=dict(boxstyle='round,pad=0.25', facecolor='#eef6ff', edgecolor='#90caf9', alpha=0.95),
         )
         # 极淡中心十字站位辅助线，帮助操作员引导受试者站在垫面中央
         self._vline = self.ax.axvline(width_mm * 0.5, color='#90caf9', linestyle='--', linewidth=0.9, alpha=0.45, zorder=3)
@@ -294,7 +294,7 @@ class HeatmapVisualizer:
         self.update_title()
         self._attach_colorbar()
 
-        self.fig.tight_layout()
+        self.fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.parent_frame)
         self.canvas.mpl_connect('draw_event', self._on_draw_event)
         self.canvas.draw()
@@ -302,15 +302,14 @@ class HeatmapVisualizer:
 
     def update_title(self, statistics=None):
         """使用原生 Tk 顶栏实时显示数值，避免每帧触发 Matplotlib 全图中文字体重新排版（省去 ~40ms/帧）。"""
-        mode_tag = "高清平滑" if self.enable_smoothing else "原始网格"
         if statistics:
             title = (
-                f"{self.profile.model_code} ({self.array_rows}×{self.array_cols}·{mode_tag})  |  "
+                f"{self.profile.model_code} ({self.array_rows}×{self.array_cols})  |  "
                 f"峰值: {statistics['max_value']}   总负荷: {statistics['sum_value']}   "
                 f"左/右: {statistics.get('left_ratio', 0.0):.1f}% / {statistics.get('right_ratio', 0.0):.1f}%"
             )
         else:
-            title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm, {mode_tag}) - 等待数据"
+            title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm) - 等待数据"
         if self._live_header_var is not None:
             self._live_header_var.set(title)
 
@@ -336,8 +335,6 @@ class HeatmapVisualizer:
                     self.ax.draw_artist(self._vline)
                 if self._hline is not None:
                     self.ax.draw_artist(self._hline)
-                if self._top_badge is not None:
-                    self.ax.draw_artist(self._top_badge)
                 self.canvas.blit(self.ax.bbox)
                 return
             except Exception:
@@ -370,7 +367,7 @@ class HeatmapVisualizer:
         self._apply_status_chrome()
         self.update_title()
         self._attach_colorbar()
-        self.fig.tight_layout()
+        self.fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
         self.canvas.draw_idle()
 
     def update_data(self, matrix_2d, statistics=None):
@@ -405,8 +402,6 @@ class HeatmapVisualizer:
                         self.ax.draw_artist(self._vline)
                     if self._hline is not None:
                         self.ax.draw_artist(self._hline)
-                    if self._top_badge is not None:
-                        self.ax.draw_artist(self._top_badge)
                     self.canvas.blit(self.ax.bbox)
                     return
                 except Exception:
