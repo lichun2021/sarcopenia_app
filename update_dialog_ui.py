@@ -15,7 +15,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, Optional
 
-from app_version import APP_NAME, APP_VERSION
+from app_version import APP_NAME, APP_PROTOCOL, APP_PUBLISHER, APP_VERSION
 from updater import (
     UpdateCheckResult,
     UpdateConfig,
@@ -63,7 +63,7 @@ class UpdateDialog:
         self._poll_after_id = None
 
         self.dialog = tk.Toplevel(parent)
-        self.dialog.title(f"检查更新 - {APP_NAME}")
+        self.dialog.title(f"关于 {APP_NAME}")
         self.dialog.withdraw()
         self.dialog.resizable(False, False)
         self.dialog.transient(parent)
@@ -105,8 +105,8 @@ class UpdateDialog:
 
     def _fit_and_center(self):
         self.dialog.update_idletasks()
-        w = max(440, min(500, self.dialog.winfo_reqwidth()))
-        h = max(210, self.dialog.winfo_reqheight())
+        w = max(460, min(520, self.dialog.winfo_reqwidth()))
+        h = max(250, self.dialog.winfo_reqheight())
         sw = self.dialog.winfo_screenwidth()
         sh = self.dialog.winfo_screenheight()
         x = max(0, (sw - w) // 2)
@@ -117,7 +117,7 @@ class UpdateDialog:
         self._root = tk.Frame(self.dialog, bg="#ffffff", padx=24, pady=20)
         self._root.pack(fill="both", expand=True)
 
-        # 1. 顶部产品标题
+        # 1. 顶部产品信息（关于系统）
         tk.Label(
             self._root,
             text=APP_NAME,
@@ -128,12 +128,24 @@ class UpdateDialog:
         ).pack(fill="x")
         tk.Label(
             self._root,
-            text="软件版本与在线升级",
+            text=f"{APP_PUBLISHER}  ·  {APP_PROTOCOL} 下肢功能康复评估系统",
             font=("Microsoft YaHei UI", 9),
+            bg="#ffffff",
+            fg="#546e7a",
+            anchor="w",
+        ).pack(fill="x", pady=(2, 8))
+        tk.Label(
+            self._root,
+            text=(
+                "适配硬件：JQGY-YL-295 步道传感垫（1650×900mm，32×32，45Hz）\n"
+                "核心特性：0+4 动作评估 · 7 维度 100 分 · 双标准对比 · 离线医疗 PDF 报告"
+            ),
+            font=("Microsoft YaHei UI", 8),
             bg="#ffffff",
             fg="#78909c",
             anchor="w",
-        ).pack(fill="x", pady=(2, 14))
+            justify="left",
+        ).pack(fill="x", pady=(0, 14))
 
         # 2. 核心版本对比卡片（只展示当前版本与远程最新版本）
         card = tk.Frame(
@@ -226,7 +238,7 @@ class UpdateDialog:
         self.btn_row.pack(fill="x", pady=(18, 0))
 
         self.check_btn = ttk.Button(
-            self.btn_row, text="重新检查", command=self._start_check, style="Hospital.TButton",
+            self.btn_row, text="检查更新", command=self._start_check, style="Hospital.TButton",
         )
         self.check_btn.pack(side="left")
 
@@ -556,3 +568,6 @@ class UpdateDialog:
             self._cancel_event.set()
         self._cancel_poll()
         self.dialog.destroy()
+
+
+AboutSystemDialog = UpdateDialog

@@ -41,7 +41,7 @@ from device_config import (
 from mat_profile import DEFAULT_MAT_PROFILE, get_mat_profile
 from patient_manager_ui import PatientManagerDialog, open_local_file
 from serial_interface import auto_discover_mat_port
-from update_dialog_ui import UpdateDialog
+from update_dialog_ui import AboutSystemDialog
 from updater import check_for_updates, cleanup_old_update_artifacts, load_update_config
 from visualization import HeatmapVisualizer
 from window_manager import WindowLevel, WindowManager, setup_fullscreen
@@ -295,8 +295,6 @@ class PressureSensorUI:
 
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="帮助", menu=help_menu)
-        help_menu.add_command(label="🔄 检查软件更新", command=self.show_update_dialog)
-        help_menu.add_separator()
         help_menu.add_command(label="💾 数据库安全备份", command=self.backup_database_dialog)
         help_menu.add_command(label="🧹 清理临时缓存文件", command=self.cleanup_temp_cache)
         help_menu.add_separator()
@@ -987,7 +985,7 @@ class PressureSensorUI:
         messagebox.showinfo("V2.0 评估流程说明", "\n".join(lines), parent=self.root)
 
     def show_update_dialog(self):
-        UpdateDialog(
+        AboutSystemDialog(
             self.root,
             initial_result=self._pending_update_result,
             on_ready_to_exit=self.on_closing,
@@ -1069,21 +1067,13 @@ class PressureSensorUI:
                 self._pending_update_result = res
                 self.update_badge_btn.config(text=f"🔔 新版本 v{res.manifest.version}")
                 self.update_badge_btn.pack(side="right", padx=(0, 10))
-                self.add_log(f"发现新版本 v{res.manifest.version}（当前 v{APP_VERSION}），点击顶部提醒或【帮助 → 检查软件更新】即可升级。")
+                self.add_log(f"发现新版本 v{res.manifest.version}（当前 v{APP_VERSION}），点击顶部提醒或【帮助 → 关于系统】即可升级。")
 
         threading.Thread(target=worker, name="startup-update-check", daemon=True).start()
         self.root.after(200, poll)
 
     def show_about_dialog(self):
-        messagebox.showinfo(
-            "关于智能肌少症检测系统",
-            f"智能肌少症检测系统（v{APP_VERSION} · V2.0 下肢功能康复评估方向）\n\n"
-            "• 适配硬件：JQGY-YL-295 1024 步道传感垫（1650×900mm，32×32，45Hz）\n"
-            "• 核心特性：0+4 精简大信号动作 · 7 维度 100 分 · 双标准对比 · 医学人形分部位着色 PDF 报告\n"
-            "• 在线升级：菜单【帮助 → 检查软件更新】支持远程 JSON 版本比对与自动替换升级\n"
-            "• 平台：肌智神护 AI 平台",
-            parent=self.root,
-        )
+        self.show_update_dialog()
 
     def clear_log(self):
         self.ai_log_text.delete("1.0", tk.END)
