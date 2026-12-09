@@ -161,12 +161,22 @@ class DesktopWorkflowTests(unittest.TestCase):
             orig_create(wiz)
 
             def verify_and_close():
+                wiz.dialog.update()
+                dw = wiz.dialog.winfo_width()
+                dh = wiz.dialog.winfo_height()
+                rx0, ry0 = wiz.dialog.winfo_rootx(), wiz.dialog.winfo_rooty()
+                # 严格断言：右侧站姿图示、红色急停按钮、结束出报告按钮绝不可被窗口边缘裁切
+                for w in (wiz.stance_canvas, wiz.abort_btn, wiz.complete_session_btn, wiz.start_btn):
+                    right_edge = (w.winfo_rootx() - rx0) + w.winfo_width()
+                    bottom_edge = (w.winfo_rooty() - ry0) + w.winfo_height()
+                    self.assertLessEqual(right_edge, dw, f"控件 {w} 右侧被裁切: {right_edge} > {dw}")
+                    self.assertLessEqual(bottom_edge, dh, f"控件 {w} 底部被裁切: {bottom_edge} > {dh}")
                 for idx in (0, 1, 3, 5, 6, 9):
                     wiz.current_idx = idx
                     wiz.update_trial_view()
                     self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
                     self.assertIsNotNone(wiz._stance_photo)
-                    self.assertEqual((wiz._stance_photo.width(), wiz._stance_photo.height()), (290, 148))
+                    self.assertEqual((wiz._stance_photo.width(), wiz._stance_photo.height()), (290, 144))
                     wiz.facing_var.set(FACING_WALL)
                     wiz._on_facing_changed()
                     self.assertEqual(len(wiz.stance_canvas.find_all()), 1)

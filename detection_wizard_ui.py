@@ -356,179 +356,25 @@ class DetectionWizardDialog:
         self.dialog.update_idletasks()
         sw = self.dialog.winfo_screenwidth()
         sh = self.dialog.winfo_screenheight()
-        w = min(880, max(720, sw - 60))
-        h = min(780, max(620, sh - 80))
+        req_w = self.dialog.winfo_reqwidth()
+        req_h = self.dialog.winfo_reqheight()
+        w = min(max(940, req_w + 16), max(840, sw - 40))
+        h = min(max(760, req_h + 16), max(660, sh - 60))
+        self.dialog.minsize(min(880, w), min(680, h))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
         self.dialog.geometry(f"{w}x{h}+{x}+{y}")
 
     def create_ui(self):
-        main_frame = ttk.Frame(self.dialog, padding="18", style="Hospital.TFrame")
+        main_frame = ttk.Frame(self.dialog, padding="14 10 14 10", style="Hospital.TFrame")
         main_frame.pack(fill="both", expand=True)
 
-        # 顶部患者与总体进度
-        header = ttk.Frame(main_frame, style="Hospital.TFrame")
-        header.pack(fill="x", pady=(0, 10))
+        # 底部两行按钮区优先固定在窗口底端，确保任何缩放/分辨率下急停与开始采集按钮绝不被裁切
+        bottom_area = ttk.Frame(main_frame, style="Hospital.TFrame")
+        bottom_area.pack(side="bottom", fill="x", pady=(6, 0))
 
-        visit_no = self.session_info.get("visit_number", 1)
-        ttk.Label(
-            header,
-            text=f"👤 患者: {self.patient_info['name']}（{self.patient_info['gender']}，{self.patient_info['age']}岁）  |  第 {visit_no} 次评估",
-            font=("Microsoft YaHei UI", 12, "bold"),
-            background="#ffffff",
-            foreground="#2c3e50",
-        ).pack(side="left")
-
-        self.progress_label = ttk.Label(
-            header, text="", font=("Microsoft YaHei UI", 11, "bold"),
-            background="#ffffff", foreground="#1976d2",
-        )
-        self.progress_label.pack(side="right")
-
-        # 5 阶段可视化指示条
-        stage_bar = ttk.Frame(main_frame, style="Hospital.TFrame")
-        stage_bar.pack(fill="x", pady=(0, 8))
-        self.stage_badges: Dict[str, tk.Label] = {}
-        for code in ACTION_ORDER:
-            ad = ACTION_DEFINITIONS[code]
-            lbl = tk.Label(
-                stage_bar,
-                text=f"{ad.stage_order}. {ad.short_name}",
-                font=("Microsoft YaHei UI", 9, "bold"),
-                bg="#f1f5f9",
-                fg="#475569",
-                padx=10,
-                pady=5,
-                relief="solid",
-                bd=1,
-            )
-            lbl.pack(side="left", expand=True, fill="x", padx=2)
-            self.stage_badges[code] = lbl
-
-        self.step_progress = ttk.Progressbar(main_frame, mode="determinate", maximum=max(1, self.total_trials))
-        self.step_progress.pack(fill="x", pady=(0, 12))
-
-        # 动作信息主卡片
-        content = ttk.LabelFrame(main_frame, text="当前评估试次", padding="14", style="Hospital.TLabelframe")
-        content.pack(fill="x", pady=(0, 10))
-
-        title_row = ttk.Frame(content, style="Hospital.TFrame")
-        title_row.pack(fill="x", pady=(0, 8))
-        self.step_title = ttk.Label(title_row, text="", font=("Microsoft YaHei UI", 15, "bold"),
-                                    background="#ffffff", foreground="#1976d2")
-        self.step_title.pack(side="left")
-        self.trial_status_badge = tk.Label(title_row, text="待检测", font=("Microsoft YaHei UI", 9, "bold"),
-                                           bg="#e3f2fd", fg="#1976d2", padx=8, pady=3)
-        self.trial_status_badge.pack(side="right")
-
-        # 设备、时长与可选支撑方式标注行
-        meta_row = ttk.Frame(content, style="Hospital.TFrame")
-        meta_row.pack(fill="x", pady=(0, 8))
-        self.device_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10), background="#ffffff")
-        self.device_label.pack(side="left", padx=(0, 18))
-        self.duration_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10, "bold"),
-                                        background="#ffffff", foreground="#28a745")
-        self.duration_label.pack(side="left", padx=(0, 18))
-
-        # 支撑方式轻量标注（或静立称重轻扶勾选）
-        self.option_container = ttk.Frame(meta_row, style="Hospital.TFrame")
-        self.option_container.pack(side="right")
-        self.support_var = tk.StringVar(value=SUPPORT_NONE)
-        self.assisted_var = tk.BooleanVar(value=bool(self.session_info.get("baseline_assisted", False)))
-
-        # 操作说明 + 可视化站姿图示 + 安全提示
-        desc_frame = ttk.LabelFrame(content, text="操作说明、站姿图示与安全要点", padding="10", style="Hospital.TLabelframe")
-        desc_frame.pack(fill="x", pady=(0, 8))
-
-        desc_body = ttk.Frame(desc_frame, style="Hospital.TFrame")
-        desc_body.pack(fill="x")
-
-        # 左侧：步骤说明与安全提醒
-        desc_left = ttk.Frame(desc_body, style="Hospital.TFrame")
-        desc_left.pack(side="left", fill="both", expand=True)
-
-        self.description_text = tk.Text(
-            desc_left, height=5, font=("Microsoft YaHei UI", 10),
-            wrap=tk.WORD, relief="flat", bg="#f8f9fa", fg="#2c3e50", state="disabled",
-        )
-        self.description_text.pack(fill="both", expand=True)
-        self.safety_label = tk.Label(
-            desc_left, text="", font=("Microsoft YaHei UI", 9, "bold"),
-            bg="#fff8e1", fg="#b45309", anchor="w", justify="left", wraplength=480, padx=8, pady=4,
-        )
-        self.safety_label.pack(fill="x", pady=(6, 0))
-
-        # 右侧：1650×900 传感垫俯视站姿图示 + 朝向切换
-        desc_right = ttk.Frame(desc_body, style="Hospital.TFrame")
-        desc_right.pack(side="right", padx=(12, 0), anchor="n")
-
-        self.stance_canvas = tk.Canvas(
-            desc_right, width=290, height=148, bg="#ffffff",
-            highlightthickness=1, highlightbackground="#cfd8dc",
-        )
-        self.stance_canvas.pack()
-        self._stance_photo = None
-
-        self.facing_var = tk.StringVar(value=FACING_AWAY_CHAIR)
-        facing_row = ttk.Frame(desc_right, style="Hospital.TFrame")
-        facing_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(facing_row, text="站向:", font=("Microsoft YaHei UI", 9, "bold"),
-                  background="#ffffff", foreground="#37474f").pack(side="left", padx=(0, 4))
-        ttk.Radiobutton(
-            facing_row, text="面向短边", variable=self.facing_var,
-            value=FACING_AWAY_CHAIR, command=self._on_facing_changed,
-        ).pack(side="left", padx=(0, 6))
-        ttk.Radiobutton(
-            facing_row, text="面向长边(墙/屏)", variable=self.facing_var,
-            value=FACING_WALL, command=self._on_facing_changed,
-        ).pack(side="left")
-
-        # 计时与实时监测区域
-        status_frame = ttk.LabelFrame(content, text="采集状态与实时反馈", padding="12", style="Hospital.TLabelframe")
-        status_frame.pack(fill="x", pady=(0, 8))
-
-        self.status_label = tk.Label(
-            status_frame, text="⏸️ 等待开始", font=("Microsoft YaHei UI", 13, "bold"),
-            bg="#ffffff", fg="#1976d2",
-        )
-        self.status_label.pack(pady=(0, 6))
-
-        time_row = ttk.Frame(status_frame, style="Hospital.TFrame")
-        time_row.pack(fill="x")
-        ttk.Label(time_row, text="已用时间:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
-        self.elapsed_label = tk.Label(time_row, text="00:00", font=("Consolas", 13, "bold"), bg="#ffffff", fg="#e65100")
-        self.elapsed_label.pack(side="left", padx=(6, 22))
-
-        ttk.Label(time_row, text="上限/剩余:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
-        self.remaining_label = tk.Label(time_row, text="00:10", font=("Consolas", 13, "bold"), bg="#ffffff", fg="#28a745")
-        self.remaining_label.pack(side="left", padx=(6, 22))
-
-        self.live_load_label = tk.Label(time_row, text="实时负荷：--  |  左/右：--", font=("Microsoft YaHei UI", 10),
-                                        bg="#ffffff", fg="#37474f")
-        self.live_load_label.pack(side="right")
-
-        self.time_progress = ttk.Progressbar(status_frame, mode="determinate")
-        self.time_progress.pack(fill="x", pady=(8, 4))
-
-        # 休息倒计时条（默认隐藏）
-        self.rest_frame = tk.Frame(status_frame, bg="#e8f5e9", bd=1, relief="solid", padx=10, pady=6)
-        self.rest_label = tk.Label(self.rest_frame, text="", font=("Microsoft YaHei UI", 10, "bold"),
-                                   bg="#e8f5e9", fg="#1b5e20")
-        self.rest_label.pack(side="left")
-        ttk.Button(self.rest_frame, text="⏭️ 跳过休息，直接开始", command=self.skip_rest_timer).pack(side="right")
-
-        # 试次即时质检结果区
-        data_frame = ttk.LabelFrame(main_frame, text="本试次质检结果", padding="10", style="Hospital.TLabelframe")
-        data_frame.pack(fill="x", pady=(0, 10))
-        self.data_info_label = tk.Label(
-            data_frame, text="📊 等待开始采集（完成后自动执行本地信号质检）",
-            font=("Microsoft YaHei UI", 10), bg="#ffffff", fg="#37474f", anchor="w", justify="left",
-        )
-        self.data_info_label.pack(fill="x")
-
-        # 底部按钮栏
-        btn_row1 = ttk.Frame(main_frame, style="Hospital.TFrame")
-        btn_row1.pack(fill="x", pady=(4, 6))
+        btn_row1 = ttk.Frame(bottom_area, style="Hospital.TFrame")
+        btn_row1.pack(fill="x", pady=(0, 6))
 
         self.prev_btn = ttk.Button(btn_row1, text="◀️ 上一项", command=self.prev_trial)
         self.prev_btn.pack(side="left", padx=(0, 6))
@@ -549,8 +395,7 @@ class DetectionWizardDialog:
         self.finish_btn = ttk.Button(btn_row1, text="✅ 完成本试次", command=self.finish_current_trial, state="disabled")
         self.finish_btn.pack(side="right")
 
-        # 第二行：安全急停 + 提前完成评估出报告
-        btn_row2 = ttk.Frame(main_frame, style="Hospital.TFrame")
+        btn_row2 = ttk.Frame(bottom_area, style="Hospital.TFrame")
         btn_row2.pack(fill="x")
 
         self.abort_btn = tk.Button(
@@ -564,6 +409,168 @@ class DetectionWizardDialog:
             btn_row2, text="📄 结束评估并生成 PDF 报告", command=self.finish_assessment_now,
         )
         self.complete_session_btn.pack(side="right")
+
+        # 顶部患者与总体进度
+        header = ttk.Frame(main_frame, style="Hospital.TFrame")
+        header.pack(fill="x", pady=(0, 6))
+
+        visit_no = self.session_info.get("visit_number", 1)
+        ttk.Label(
+            header,
+            text=f"👤 患者: {self.patient_info['name']}（{self.patient_info['gender']}，{self.patient_info['age']}岁）  |  第 {visit_no} 次评估",
+            font=("Microsoft YaHei UI", 12, "bold"),
+            background="#ffffff",
+            foreground="#2c3e50",
+        ).pack(side="left")
+
+        self.progress_label = ttk.Label(
+            header, text="", font=("Microsoft YaHei UI", 11, "bold"),
+            background="#ffffff", foreground="#1976d2",
+        )
+        self.progress_label.pack(side="right")
+
+        # 5 阶段可视化指示条
+        stage_bar = ttk.Frame(main_frame, style="Hospital.TFrame")
+        stage_bar.pack(fill="x", pady=(0, 6))
+        self.stage_badges: Dict[str, tk.Label] = {}
+        for code in ACTION_ORDER:
+            ad = ACTION_DEFINITIONS[code]
+            lbl = tk.Label(
+                stage_bar,
+                text=f"{ad.stage_order}. {ad.short_name}",
+                font=("Microsoft YaHei UI", 9, "bold"),
+                bg="#f1f5f9",
+                fg="#475569",
+                padx=8,
+                pady=4,
+                relief="solid",
+                bd=1,
+            )
+            lbl.pack(side="left", expand=True, fill="x", padx=2)
+            self.stage_badges[code] = lbl
+
+        self.step_progress = ttk.Progressbar(main_frame, mode="determinate", maximum=max(1, self.total_trials))
+        self.step_progress.pack(fill="x", pady=(0, 8))
+
+        # 动作信息主卡片
+        content = ttk.LabelFrame(main_frame, text="当前评估试次", padding="10", style="Hospital.TLabelframe")
+        content.pack(fill="x", pady=(0, 6))
+
+        title_row = ttk.Frame(content, style="Hospital.TFrame")
+        title_row.pack(fill="x", pady=(0, 6))
+        self.step_title = ttk.Label(title_row, text="", font=("Microsoft YaHei UI", 14, "bold"),
+                                    background="#ffffff", foreground="#1976d2")
+        self.step_title.pack(side="left")
+        self.trial_status_badge = tk.Label(title_row, text="待检测", font=("Microsoft YaHei UI", 9, "bold"),
+                                           bg="#e3f2fd", fg="#1976d2", padx=8, pady=2)
+        self.trial_status_badge.pack(side="right")
+
+        # 设备、时长与可选支撑方式标注行
+        meta_row = ttk.Frame(content, style="Hospital.TFrame")
+        meta_row.pack(fill="x", pady=(0, 6))
+        self.device_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10), background="#ffffff")
+        self.device_label.pack(side="left", padx=(0, 16))
+        self.duration_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10, "bold"),
+                                        background="#ffffff", foreground="#28a745")
+        self.duration_label.pack(side="left", padx=(0, 16))
+
+        # 支撑方式轻量标注（或静立称重轻扶勾选）
+        self.option_container = ttk.Frame(meta_row, style="Hospital.TFrame")
+        self.option_container.pack(side="right")
+        self.support_var = tk.StringVar(value=SUPPORT_NONE)
+        self.assisted_var = tk.BooleanVar(value=bool(self.session_info.get("baseline_assisted", False)))
+
+        # 操作说明 + 可视化站姿图示 + 安全提示（采用两列 Grid：右侧固定保留图示宽度绝不被挤压裁切）
+        desc_frame = ttk.LabelFrame(content, text="操作说明、站姿图示与安全要点", padding="8", style="Hospital.TLabelframe")
+        desc_frame.pack(fill="x", pady=(0, 6))
+
+        desc_body = ttk.Frame(desc_frame, style="Hospital.TFrame")
+        desc_body.pack(fill="x")
+        desc_body.columnconfigure(0, weight=1)
+        desc_body.columnconfigure(1, weight=0)
+
+        # 左侧：步骤说明与安全提醒（显式设小 width=42，避免默认 80 字符撑爆挤掉右侧图示）
+        desc_left = ttk.Frame(desc_body, style="Hospital.TFrame")
+        desc_left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+        self.description_text = tk.Text(
+            desc_left, width=42, height=5, font=("Microsoft YaHei UI", 9),
+            wrap=tk.WORD, relief="flat", bg="#f8f9fa", fg="#2c3e50", state="disabled",
+        )
+        self.description_text.pack(fill="both", expand=True)
+        self.safety_label = tk.Label(
+            desc_left, text="", font=("Microsoft YaHei UI", 9, "bold"),
+            bg="#fff8e1", fg="#b45309", anchor="w", justify="left", wraplength=500, padx=8, pady=4,
+        )
+        self.safety_label.pack(fill="x", pady=(5, 0))
+
+        # 右侧：1650×900 传感垫俯视站姿图示 + 朝向切换（固定列，永不被裁切）
+        desc_right = ttk.Frame(desc_body, style="Hospital.TFrame")
+        desc_right.grid(row=0, column=1, sticky="ne")
+
+        self.stance_canvas = tk.Canvas(
+            desc_right, width=290, height=144, bg="#ffffff",
+            highlightthickness=1, highlightbackground="#cfd8dc",
+        )
+        self.stance_canvas.pack()
+        self._stance_photo = None
+
+        self.facing_var = tk.StringVar(value=FACING_AWAY_CHAIR)
+        facing_row = ttk.Frame(desc_right, style="Hospital.TFrame")
+        facing_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(facing_row, text="站向:", font=("Microsoft YaHei UI", 9, "bold"),
+                  background="#ffffff", foreground="#37474f").pack(side="left", padx=(0, 4))
+        ttk.Radiobutton(
+            facing_row, text="面向短边", variable=self.facing_var,
+            value=FACING_AWAY_CHAIR, command=self._on_facing_changed,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Radiobutton(
+            facing_row, text="面向长边(墙/屏)", variable=self.facing_var,
+            value=FACING_WALL, command=self._on_facing_changed,
+        ).pack(side="left")
+
+        # 计时与实时监测区域
+        status_frame = ttk.LabelFrame(content, text="采集状态与实时反馈", padding="8", style="Hospital.TLabelframe")
+        status_frame.pack(fill="x", pady=(0, 2))
+
+        self.status_label = tk.Label(
+            status_frame, text="⏸️ 等待开始", font=("Microsoft YaHei UI", 12, "bold"),
+            bg="#ffffff", fg="#1976d2",
+        )
+        self.status_label.pack(pady=(0, 4))
+
+        time_row = ttk.Frame(status_frame, style="Hospital.TFrame")
+        time_row.pack(fill="x")
+        ttk.Label(time_row, text="已用时间:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
+        self.elapsed_label = tk.Label(time_row, text="00:00", font=("Consolas", 12, "bold"), bg="#ffffff", fg="#e65100")
+        self.elapsed_label.pack(side="left", padx=(6, 20))
+
+        ttk.Label(time_row, text="上限/剩余:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
+        self.remaining_label = tk.Label(time_row, text="00:10", font=("Consolas", 12, "bold"), bg="#ffffff", fg="#28a745")
+        self.remaining_label.pack(side="left", padx=(6, 20))
+
+        self.live_load_label = tk.Label(time_row, text="实时负荷：--  |  左/右：--", font=("Microsoft YaHei UI", 10),
+                                        bg="#ffffff", fg="#37474f")
+        self.live_load_label.pack(side="right")
+
+        self.time_progress = ttk.Progressbar(status_frame, mode="determinate")
+        self.time_progress.pack(fill="x", pady=(6, 2))
+
+        # 休息倒计时条（默认隐藏）
+        self.rest_frame = tk.Frame(status_frame, bg="#e8f5e9", bd=1, relief="solid", padx=8, pady=4)
+        self.rest_label = tk.Label(self.rest_frame, text="", font=("Microsoft YaHei UI", 10, "bold"),
+                                   bg="#e8f5e9", fg="#1b5e20")
+        self.rest_label.pack(side="left")
+        ttk.Button(self.rest_frame, text="⏭️ 跳过休息，直接开始", command=self.skip_rest_timer).pack(side="right")
+
+        # 试次即时质检结果区
+        data_frame = ttk.LabelFrame(main_frame, text="本试次质检结果", padding="8", style="Hospital.TLabelframe")
+        data_frame.pack(fill="x", pady=(0, 4))
+        self.data_info_label = tk.Label(
+            data_frame, text="📊 等待开始采集（完成后自动执行本地信号质检）",
+            font=("Microsoft YaHei UI", 10), bg="#ffffff", fg="#37474f", anchor="w", justify="left",
+        )
+        self.data_info_label.pack(fill="x")
 
     def _current_trial(self) -> Dict[str, Any]:
         return self.trials[self.current_idx]
@@ -612,7 +619,7 @@ class DetectionWizardDialog:
         side = trial.get("side", "BOTH")
         facing = self.facing_var.get() or trial.get("facing") or FACING_AWAY_CHAIR
 
-        pil_img = render_stance_diagram_image(action, side=side, facing=facing, width=290, height=148)
+        pil_img = render_stance_diagram_image(action, side=side, facing=facing, width=290, height=144)
         self._stance_photo = ImageTk.PhotoImage(pil_img, master=self.dialog)
         c.delete("all")
         c.create_image(0, 0, anchor="nw", image=self._stance_photo)
