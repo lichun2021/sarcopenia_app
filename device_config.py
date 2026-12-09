@@ -205,12 +205,7 @@ class DeviceManager:
 
 
 class DeviceConfigDialog:
-    """单张大垫（JQGY-YL-295）设备连接与摆放方向配置对话框（医院风格）。"""
-
-    ROTATION_CHOICES = [
-        (0, "正常方向（横向 1650×900 mm，顶边靠墙 / 左侧靠椅）"),
-        (180, "翻转 180°（横向 1650×900 mm，出线口换端时使用）"),
-    ]
+    """单张大垫（JQGY-YL-295）设备连接配置对话框（医院风格）。"""
 
     def __init__(self, parent, skip_port_detection=None, db: AssessmentDatabase = assessment_db):
         self.parent = parent
@@ -226,7 +221,7 @@ class DeviceConfigDialog:
 
     def show_dialog(self) -> Optional[Dict[str, Any]]:
         self.dialog = WindowManager.create_managed_window(
-            self.parent, WindowLevel.DIALOG, "传感垫连接与方向配置 (JQGY-YL-295)", (660, 520)
+            self.parent, WindowLevel.DIALOG, "传感垫连接配置 (JQGY-YL-295)", (620, 410)
         )
         self.dialog.withdraw()
         self.dialog.transient(self.parent)
@@ -293,23 +288,17 @@ class DeviceConfigDialog:
                                            font=("Microsoft YaHei UI", 9))
         self.scan_status_label.pack(anchor="w", pady=(4, 0))
 
-        # 摆放方向设置
-        rot_frame = ttk.LabelFrame(root_frame, text="传感垫摆放方向校准", padding=12)
-        rot_frame.pack(fill="x", pady=(0, 14))
+        # 摆放标准说明（固定横向 1650×900 mm，无需旋转或翻转）
+        rot_frame = ttk.LabelFrame(root_frame, text="传感垫标准摆放说明", padding=10)
+        rot_frame.pack(fill="x", pady=(0, 10))
 
         ttk.Label(
             rot_frame,
-            text="场地标准：长边(1650mm)平行靠墙/桌距 10–15cm，有扶手靠椅置于短边外。\n"
-                 "软件固定按横向 1650×900mm 真实矩形显示；如垫子首尾倒放（出线口在另一端），勾选“翻转 180°”即可。",
+            text="场地标准：长边(1650mm)平行靠墙/桌距 10–15cm，有扶手靠椅置于左侧短边外。\n"
+                 "软件固定按横向 1650×900 mm 真实矩形比例显示与采集。",
             font=("Microsoft YaHei UI", 9),
             foreground="#495057",
-        ).pack(anchor="w", pady=(0, 8))
-
-        self.rotation_var = tk.IntVar(value=DEFAULT_MAT_PROFILE.default_rotation_deg)
-        rot_row = ttk.Frame(rot_frame)
-        rot_row.pack(fill="x")
-        for deg, label in self.ROTATION_CHOICES:
-            ttk.Radiobutton(rot_row, text=label, variable=self.rotation_var, value=deg).pack(anchor="w", pady=2)
+        ).pack(anchor="w")
 
         # 底部按钮
         btn_row = ttk.Frame(root_frame)
@@ -325,8 +314,6 @@ class DeviceConfigDialog:
         cfg = self.db.get_mat_config()
         if not cfg:
             return
-        saved_rot = 180 if (int(cfg.get("rotation_deg", 0)) % 360) == 180 else 0
-        self.rotation_var.set(saved_rot)
         if cfg.get("is_simulated"):
             self.mode_var.set("sim")
         else:
@@ -408,7 +395,7 @@ class DeviceConfigDialog:
             messagebox.showwarning("未选择端口", "请选择一个 COM 端口，或切换至“内置模拟传感垫”。", parent=self.dialog)
             return
 
-        rot = int(self.rotation_var.get()) % 360
+        rot = 0
         self.db.save_mat_config(
             port=port_name,
             rotation_deg=rot,

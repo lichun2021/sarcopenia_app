@@ -436,8 +436,8 @@ class LiveHeatmapCanvas:
 
     严格按 JQGY-YL-295 真实 1650×900 mm（11:6）横向矩形比例绘制，与站姿俯视图 1:1 方向一致：
       - 顶部：靠墙/桌子/屏幕长边（1650mm）标注条
-      - 左侧（0°）/ 右侧（180°翻转）：靠椅端提示块
-      - 中央：实时医用足底热力图 + 淡蓝中心十字准线 + 实时压力中心(COP)光点
+      - 左侧：靠椅端提示块
+      - 中央：实时医用足底热力图 + 淡蓝中心十字准线
       - 右侧：精简方案 A 颜色标尺（0 → 255）
     """
 
@@ -525,14 +525,6 @@ class LiveHeatmapCanvas:
         self.canvas.create_line(xm, y0, xm, y1, fill="#90caf9", dash=(4, 4), width=1)
         self.canvas.create_line(x0, ym, x1, ym, fill="#90caf9", dash=(4, 4), width=1)
 
-        # 实时压力中心 (COP) 指示光点（默认隐藏，受力 > 60 时实时跟随）
-        self._cop_outer_id = self.canvas.create_oval(
-            -20, -20, -10, -10, outline="#ffffff", width=2, fill="", state="hidden",
-        )
-        self._cop_inner_id = self.canvas.create_oval(
-            -20, -20, -10, -10, outline="#0d47a1", width=1.5, fill="#1976d2", state="hidden",
-        )
-
         # 传感垫外边框（连接时蓝色，未连接时浅灰）
         self._border_id = self.canvas.create_rectangle(
             x0, y0, x1, y1,
@@ -594,23 +586,6 @@ class LiveHeatmapCanvas:
         pil_img = Image.fromarray(rgb, mode="RGB").resize((self.mat_w, self.mat_h), resample=resample)
         self._photo = ImageTk.PhotoImage(pil_img, master=self.canvas)
         self.canvas.itemconfigure(self._img_item_id, image=self._photo)
-
-        # 更新实时压力中心 (COP) 光点
-        raw = np.asarray(matrix_2d, dtype=np.float32)
-        tot = float(raw.sum())
-        if self.is_connected and tot > 60.0 and raw.ndim == 2 and raw.size > 0:
-            rows, cols = raw.shape
-            r_center = float(np.dot(np.arange(rows, dtype=np.float32), raw.sum(axis=1)) / tot)
-            c_center = float(np.dot(np.arange(cols, dtype=np.float32), raw.sum(axis=0)) / tot)
-            px = self.pad_l + (c_center + 0.5) / cols * self.mat_w
-            py = self.pad_t + (r_center + 0.5) / rows * self.mat_h
-            self.canvas.coords(self._cop_outer_id, px - 5.5, py - 5.5, px + 5.5, py + 5.5)
-            self.canvas.coords(self._cop_inner_id, px - 3.5, py - 3.5, px + 3.5, py + 3.5)
-            self.canvas.itemconfigure(self._cop_outer_id, state="normal")
-            self.canvas.itemconfigure(self._cop_inner_id, state="normal")
-        else:
-            self.canvas.itemconfigure(self._cop_outer_id, state="hidden")
-            self.canvas.itemconfigure(self._cop_inner_id, state="hidden")
 
     def render_blank(self):
         blank = np.zeros((self.profile.array_rows, self.profile.array_cols), dtype=np.float32)

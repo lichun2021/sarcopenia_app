@@ -4,7 +4,7 @@
 智能肌少症检测系统 — V2.0 主界面控制器
 
 严格保持现有医院纯白蓝字 UI 风格与布局：
-  - 顶部控制面板：单张 JQGY-YL-295 大垫连接状态、设备配置、一键翻转 180°、快速检测、生成 PDF 报告、当前患者状态
+  - 顶部控制面板：单张 JQGY-YL-295 大垫连接状态、设备配置、热力图视图切换、快速检测、生成 PDF 报告、当前患者状态
   - 中部左右分栏：左侧 1650×900mm 真实比例实时热力图，右侧实时统计 + 淡蓝底评估日志
   - 底部状态栏：接收帧数、系统状态、实时帧率
   - 报告生成：进程内本地引擎直接输出 A4 宋体 PDF（含医学人形分部位着色图），复评默认对比“上一次”并支持手选 T0 或任意历史次
@@ -275,8 +275,7 @@ class PressureSensorUI:
 
         dev_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="传感垫设置", menu=dev_menu)
-        dev_menu.add_command(label="⚙️ 传感垫连接与方向配置", command=self.show_device_config)
-        dev_menu.add_command(label="🔄 翻转传感垫 180°", command=self.flip_mat_180)
+        dev_menu.add_command(label="⚙️ 传感垫连接配置", command=self.show_device_config)
         dev_menu.add_command(label="✨ 切换热力图 高清平滑 / 原始网格", command=self.toggle_heatmap_smoothing)
         dev_menu.add_command(label="🔌 重新连接传感垫", command=lambda: self.auto_connect_device(force=True))
         dev_menu.add_separator()
@@ -293,76 +292,77 @@ class PressureSensorUI:
             self._setup_styles()
             self.__class__._styles_configured = True
 
+        sw = self.root.winfo_screenwidth()
+        pad_main = 10 if sw <= 1366 else 15
         main_frame = ttk.Frame(self.root, style="Hospital.TFrame")
-        main_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=15)
+        main_frame.pack(fill=tk.BOTH, expand=True, padx=pad_main, pady=pad_main)
 
-        # 顶部控制面板（保持医院风格与排布）
-        control_frame = ttk.LabelFrame(main_frame, text="🎛️ 控制面板", padding=12, style="Hospital.TLabelframe")
-        control_frame.pack(fill=tk.X, pady=(0, 14))
+        # 顶部控制面板（保持医院风格，小屏自动收紧间距适配 1280×720 / 1366×768 ~ 4K）
+        control_frame = ttk.LabelFrame(main_frame, text="🎛️ 控制面板", padding=8 if sw <= 1366 else 12, style="Hospital.TLabelframe")
+        control_frame.pack(fill=tk.X, pady=(0, 10 if sw <= 1366 else 14))
 
-        ttk.Label(control_frame, text="传感垫:", style="Hospital.TLabel").grid(row=0, column=0, padx=(0, 6))
+        ttk.Label(control_frame, text="传感垫:", style="Hospital.TLabel").grid(row=0, column=0, padx=(0, 5))
         self.mat_status_label = tk.Label(
             control_frame, text="JQGY-YL-295 (未配置)", bg="#ffffff", fg="#dc3545",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=("Microsoft YaHei UI", 9 if sw <= 1366 else 10, "bold"),
         )
-        self.mat_status_label.grid(row=0, column=1, padx=(0, 14))
+        self.mat_status_label.grid(row=0, column=1, padx=(0, 10))
 
         ttk.Button(control_frame, text="⚙️ 设备配置", command=self.show_device_config,
-                   style="Hospital.TButton").grid(row=0, column=2, padx=(0, 8))
-
-        ttk.Button(control_frame, text="🔄 翻转180°", command=self.flip_mat_180,
-                   style="Hospital.TButton").grid(row=0, column=3, padx=(0, 8))
+                   style="Hospital.TButton").grid(row=0, column=2, padx=(0, 6))
 
         self.smooth_toggle_btn = ttk.Button(
             control_frame, text="✨ 高清平滑", command=self.toggle_heatmap_smoothing,
             style="Hospital.TButton",
         )
-        self.smooth_toggle_btn.grid(row=0, column=4, padx=(0, 14))
+        self.smooth_toggle_btn.grid(row=0, column=3, padx=(0, 10))
 
         self.port_info_label = tk.Label(control_frame, text="端口: 未连接", bg="#ffffff", fg="#6c757d",
                                         font=("Microsoft YaHei UI", 9))
-        self.port_info_label.grid(row=0, column=5, padx=(0, 16))
+        self.port_info_label.grid(row=0, column=4, padx=(0, 12))
 
         self.start_detection_btn = ttk.Button(
             control_frame, text="🚀 快速检测", command=self.start_detection_process, style="Success.TButton"
         )
-        self.start_detection_btn.grid(row=0, column=6, padx=(0, 10))
+        self.start_detection_btn.grid(row=0, column=5, padx=(0, 8))
 
         self.generate_report_btn = ttk.Button(
             control_frame, text="📄 生成 PDF 报告", command=self.generate_report_for_patient, style="Hospital.TButton"
         )
-        self.generate_report_btn.grid(row=0, column=7, padx=(0, 10))
+        self.generate_report_btn.grid(row=0, column=6, padx=(0, 8))
 
         ttk.Button(control_frame, text="👥 患者档案", command=self.select_patient_for_detection,
-                   style="Hospital.TButton").grid(row=0, column=8, padx=(0, 10))
+                   style="Hospital.TButton").grid(row=0, column=7, padx=(0, 8))
 
         right_ctrl = ttk.Frame(control_frame, style="Hospital.TFrame")
-        right_ctrl.grid(row=0, column=10, sticky="e", padx=(0, 6))
-        control_frame.columnconfigure(10, weight=1)
+        right_ctrl.grid(row=0, column=9, sticky="e", padx=(0, 4))
+        control_frame.columnconfigure(9, weight=1)
 
         self.status_label = tk.Label(
             right_ctrl, text="⚙️ 未选择患者", foreground="#ff6b35", bg="#ffffff",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=("Microsoft YaHei UI", 9 if sw <= 1366 else 10, "bold"),
         )
         self.status_label.pack(side="right")
 
-        # 中部左右分栏（保持左热力图 + 右统计与日志）
+        # 中部左右分栏（响应式宽比：小屏自动压缩右栏宽度，确保左侧 1650×900 热力图始终宽大清晰）
         content_frame = ttk.Frame(main_frame, style="Hospital.TFrame")
         content_frame.pack(fill=tk.BOTH, expand=True)
+        content_frame.columnconfigure(0, weight=3, minsize=520)
+        content_frame.columnconfigure(1, weight=1, minsize=310 if sw <= 1366 else 380)
+        content_frame.rowconfigure(0, weight=1)
 
         self.plot_frame = ttk.LabelFrame(
             content_frame, text="压力传感器热力图 (JQGY-YL-295 · 1650×900mm)",
-            padding=12, style="Hospital.TLabelframe",
+            padding=8 if sw <= 1366 else 12, style="Hospital.TLabelframe",
         )
-        self.plot_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 14))
+        self.plot_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10 if sw <= 1366 else 14))
 
         right_panel = ttk.Frame(content_frame, style="Hospital.TFrame")
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH)
-        right_panel.config(width=480)
+        right_panel.grid(row=0, column=1, sticky="nsew")
 
         # 实时统计卡片
-        stats_frame = ttk.LabelFrame(right_panel, text="实时统计", padding=12, style="Hospital.TLabelframe")
-        stats_frame.pack(fill=tk.X, pady=(0, 14))
+        stats_frame = ttk.LabelFrame(right_panel, text="实时统计", padding=8 if sw <= 1366 else 12, style="Hospital.TLabelframe")
+        stats_frame.pack(fill=tk.X, pady=(0, 10 if sw <= 1366 else 14))
 
         self.stats_labels: Dict[str, tk.Label] = {}
         stats_items = [
@@ -374,22 +374,22 @@ class PressureSensorUI:
         for idx, (label_txt, key) in enumerate(stats_items):
             r, c = idx // 2, (idx % 2) * 2
             tk.Label(stats_frame, text=label_txt, bg="#ffffff", fg="#495057",
-                     font=("Microsoft YaHei UI", 10)).grid(row=r, column=c, sticky="e", padx=(0, 6), pady=4)
-            val_lbl = tk.Label(stats_frame, text="0", font=("Consolas", 11, "bold"), bg="#ffffff", fg="#1976d2")
-            val_lbl.grid(row=r, column=c + 1, sticky="w", padx=(0, 20), pady=4)
+                     font=("Microsoft YaHei UI", 9 if sw <= 1366 else 10)).grid(row=r, column=c, sticky="e", padx=(0, 4), pady=3)
+            val_lbl = tk.Label(stats_frame, text="0", font=("Consolas", 10 if sw <= 1366 else 11, "bold"), bg="#ffffff", fg="#1976d2")
+            val_lbl.grid(row=r, column=c + 1, sticky="w", padx=(0, 12), pady=3)
             self.stats_labels[key] = val_lbl
 
-        # 评估与分析日志区（保持淡蓝底）
-        log_frame = ttk.LabelFrame(right_panel, text="评估与分析日志", padding=(10, 6, 10, 8), style="Hospital.TLabelframe")
+        # 评估与分析日志区（保持淡蓝底，弹性列宽适配不同屏幕）
+        log_frame = ttk.LabelFrame(right_panel, text="评估与分析日志", padding=(8, 5, 8, 6), style="Hospital.TLabelframe")
         log_frame.pack(fill=tk.BOTH, expand=True)
 
         log_top = ttk.Frame(log_frame, style="Hospital.TFrame")
-        log_top.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(log_top, text="本地分析引擎：就绪（无需外部端口）", style="Hospital.TLabel").pack(side=tk.LEFT)
+        log_top.pack(fill=tk.X, pady=(0, 5))
+        ttk.Label(log_top, text="本地分析引擎：就绪", style="Hospital.TLabel").pack(side=tk.LEFT)
         ttk.Button(log_top, text="🗑️ 清除日志", command=self.clear_log, style="Hospital.TButton").pack(side=tk.RIGHT)
 
         self.ai_log_text = scrolledtext.ScrolledText(
-            log_frame, width=58, font=("Consolas", 9),
+            log_frame, width=36, font=("Consolas", 9),
             bg="#f8f9ff", fg="#2c3e50", borderwidth=1, relief="solid",
         )
         self.ai_log_text.pack(fill=tk.BOTH, expand=True)
