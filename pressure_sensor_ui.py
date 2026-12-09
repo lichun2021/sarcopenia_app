@@ -31,9 +31,18 @@ from app_runtime import (
     save_reports_storage_dir,
     setup_runtime_logging,
 )
-from app_version import APP_VERSION
+from app_version import APP_PROTOCOL, APP_PUBLISHER, APP_VERSION
 from assessment_database import AssessmentDatabase, assessment_db as db
-from assessment_protocol import ACTION_DEFINITIONS, ACTION_ORDER
+from assessment_protocol import (
+    ACTION_DEFINITIONS,
+    ACTION_HEEL_RAISE,
+    ACTION_ORDER,
+    ACTION_QUIET_STAND,
+    ACTION_SINGLE_LEG,
+    ACTION_SIT_TO_STAND,
+    ACTION_STEPPING,
+    DIMENSION_WEIGHTS,
+)
 from data_processor import DataProcessor
 from detection_wizard_ui import DetectionWizardDialog
 from device_config import (
@@ -323,6 +332,261 @@ class ReportStorageDialog:
             return
         self.saved_dir = str(saved)
         self.dialog.destroy()
+
+
+class ProtocolGuideDialog:
+    """V2.0 下肢功能评估流程说明（现代医院卡片式专业弹窗，支持小屏自动滚动）。"""
+
+    _STEP_BADGES = {
+        ACTION_QUIET_STAND: ("准备 0", "#1976d2", "#e3f2fd", "10 秒 · 必做基准"),
+        ACTION_SIT_TO_STAND: ("动作 1", "#00897b", "#e0f2f1", "5 次 · 面向短边"),
+        ACTION_HEEL_RAISE: ("动作 2", "#0288d1", "#e1f5fe", "10 次 · 面向长边"),
+        ACTION_SINGLE_LEG: ("动作 3", "#5e35b1", "#ede7f6", "左/右各 15 秒上限"),
+        ACTION_STEPPING: ("动作 4", "#2e7d32", "#e8f5e9", "30 秒 · 满10秒可完成"),
+    }
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title(f"{APP_PROTOCOL} 下肢功能评估流程说明")
+        self.dialog.withdraw()
+        self.dialog.transient(parent)
+        self.dialog.configure(bg="#ffffff")
+        self.dialog.resizable(False, True)
+        try:
+            self.dialog.iconbitmap("icon.ico")
+        except Exception:
+            pass
+
+        self._build_ui()
+        self.dialog.update_idletasks()
+        sw = self.dialog.winfo_screenwidth()
+        sh = self.dialog.winfo_screenheight()
+        w = min(760, max(640, sw - 80))
+        req_h = self._header.winfo_reqheight() + self._content_req_height() + self._footer.winfo_reqheight() + 14
+        h = min(req_h, max(540, sh - 80))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        self.dialog.geometry(f"{w}x{h}+{x}+{y}")
+        self.dialog.bind("<Escape>", lambda _e: self.dialog.destroy())
+        self.dialog.bind("<Return>", lambda _e: self.dialog.destroy())
+
+        self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.focus_force()
+        self.dialog.grab_set()
+        if self.dialog.winfo_exists():
+            self.dialog.wait_window()
+
+    def _content_req_height(self) -> int:
+        self._inner.update_idletasks()
+        return int(self._inner.winfo_reqheight())
+
+    def _build_ui(self):
+        # 1. 顶部医疗蓝白横幅
+        self._header = tk.Frame(self.dialog, bg="#f0f7ff", padx=22, pady=12)
+        self._header.pack(fill="x")
+        header = self._header
+        tk.Frame(self.dialog, bg="#d6e6f7", height=1).pack(fill="x")
+
+        tk.Label(
+            header,
+            text=f"{APP_PROTOCOL} 下肢功能足底压力评估流程",
+            font=("Microsoft YaHei UI", 14, "bold"),
+            bg="#f0f7ff",
+            fg="#1565c0",
+            anchor="w",
+        ).pack(fill="x")
+
+        pills = tk.Frame(header, bg="#f0f7ff")
+        pills.pack(fill="x", pady=(8, 0))
+        for text, bg, fg in (
+            ("单张 JQGY-YL-295 传感垫", "#e3f2fd", "#1565c0"),
+            ("共 6 步 · 每项测 1 遍", "#e8f5e9", "#2e7d32"),
+            ("全程约 5 分钟", "#fff3e0", "#e65100"),
+            ("7 维度满分 100 分", "#ede7f6", "#5e35b1"),
+        ):
+            tk.Label(
+                pills, text=text, font=("Microsoft YaHei UI", 8, "bold"),
+                bg=bg, fg=fg, padx=8, pady=3,
+            ).pack(side="left", padx=(0, 8))
+
+        # 2. 中部可滚动主体（高分辨率屏一屏全览，小屏自动支持滚轮滚动）
+        body_wrap = tk.Frame(self.dialog, bg="#ffffff")
+        body_wrap.pack(fill="both", expand=True)
+
+        self._canvas = tk.Canvas(body_wrap, bg="#ffffff", highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(body_wrap, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=sb.set)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self._inner = tk.Frame(self._canvas, bg="#ffffff", padx=22, pady=12)
+        win_id = self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
+
+        def _sync_width(event):
+            self._canvas.itemconfigure(win_id, width=event.width)
+
+        def _sync_scroll(_event=None):
+            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+            if self._inner.winfo_reqheight() <= self._canvas.winfo_height() + 4:
+                sb.pack_forget()
+            else:
+                if not sb.winfo_manager():
+                    sb.pack(side="right", fill="y")
+
+        self._canvas.bind("<Configure>", lambda e: (_sync_width(e), _sync_scroll()))
+        self._inner.bind("<Configure>", _sync_scroll)
+        self.dialog.bind(
+            "<MouseWheel>",
+            lambda e: self._canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            if self._inner.winfo_reqheight() > self._canvas.winfo_height()
+            else None,
+        )
+
+        # 区块 A：0+4 动作卡片
+        tk.Label(
+            self._inner,
+            text="一、评估动作流程（0 + 4 精简方案）",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            bg="#ffffff",
+            fg="#1976d2",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        for code in ACTION_ORDER:
+            ad = ACTION_DEFINITIONS[code]
+            step_tag, accent, accent_bg, dur_tag = self._STEP_BADGES.get(
+                code, (f"阶段 {ad.stage_order}", "#1976d2", "#e3f2fd", "")
+            )
+            card = tk.Frame(
+                self._inner,
+                bg="#ffffff",
+                highlightbackground="#dce6f1",
+                highlightthickness=1,
+            )
+            card.pack(fill="x", pady=(0, 6))
+            tk.Frame(card, bg=accent, width=4).pack(side="left", fill="y")
+
+            content = tk.Frame(card, bg="#ffffff", padx=12, pady=6)
+            content.pack(side="left", fill="both", expand=True)
+
+            top_row = tk.Frame(content, bg="#ffffff")
+            top_row.pack(fill="x")
+            tk.Label(
+                top_row, text=step_tag, font=("Microsoft YaHei UI", 8, "bold"),
+                bg=accent, fg="#ffffff", padx=7, pady=1,
+            ).pack(side="left", padx=(0, 8))
+            title_txt = ad.short_name + ("（左/右脚各 1 次）" if code == ACTION_SINGLE_LEG else "")
+            tk.Label(
+                top_row, text=title_txt, font=("Microsoft YaHei UI", 10, "bold"),
+                bg="#ffffff", fg="#263238",
+            ).pack(side="left")
+            if dur_tag:
+                tk.Label(
+                    top_row, text=dur_tag, font=("Microsoft YaHei UI", 8, "bold"),
+                    bg=accent_bg, fg=accent, padx=7, pady=1,
+                ).pack(side="right")
+
+            tk.Label(
+                content,
+                text=f"评估重点：{ad.evaluation_focus}",
+                font=("Microsoft YaHei UI", 9),
+                bg="#ffffff",
+                fg="#455a64",
+                anchor="w",
+                justify="left",
+                wraplength=650,
+            ).pack(fill="x", pady=(4, 4))
+
+            tip_clean = ad.safety_tip.replace("安全提示：", "").strip()
+            tip_box = tk.Frame(content, bg="#fff9eb", padx=8, pady=3)
+            tip_box.pack(fill="x")
+            tk.Label(
+                tip_box,
+                text=f"⚠ 安全要点：{tip_clean}",
+                font=("Microsoft YaHei UI", 8),
+                bg="#fff9eb",
+                fg="#9c5700",
+                anchor="w",
+                justify="left",
+                wraplength=635,
+            ).pack(fill="x")
+
+        # 区块 B：7 维度评分与双标准对比
+        tk.Label(
+            self._inner,
+            text="二、七维度 100 分权重与双标准对比规则",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            bg="#ffffff",
+            fg="#1976d2",
+            anchor="w",
+        ).pack(fill="x", pady=(6, 8))
+
+        score_panel = tk.Frame(
+            self._inner,
+            bg="#f8fafc",
+            highlightbackground="#dce6f1",
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+        )
+        score_panel.pack(fill="x")
+
+        dims_grid = tk.Frame(score_panel, bg="#f8fafc")
+        dims_grid.pack(fill="x", pady=(0, 8))
+        for idx, (_key, (dim_name, weight)) in enumerate(DIMENSION_WEIGHTS.items()):
+            dims_grid.columnconfigure(idx, weight=1)
+            chip = tk.Frame(
+                dims_grid,
+                bg="#ffffff",
+                highlightbackground="#e2e8f0",
+                highlightthickness=1,
+                padx=4,
+                pady=5,
+            )
+            chip.grid(row=0, column=idx, sticky="ew", padx=(0 if idx == 0 else 4, 0))
+            tk.Label(
+                chip, text=dim_name, font=("Microsoft YaHei UI", 8),
+                bg="#ffffff", fg="#546e7a",
+            ).pack()
+            tk.Label(
+                chip, text=f"{int(weight)} 分", font=("Microsoft YaHei UI", 9, "bold"),
+                bg="#ffffff", fg="#1976d2",
+            ).pack()
+
+        tk.Label(
+            score_panel,
+            text=(
+                "• 首次评估：自动对照【普通人参考标准】生成 7 维度评分，并存档为个人首次基线 T0。\n"
+                "• 复评随访：默认采用【普通人标准 + 上一次评估】双标准对比，并支持手动切换【首次基线 T0】或任意历史评估。"
+            ),
+            font=("Microsoft YaHei UI", 9),
+            bg="#f8fafc",
+            fg="#37474f",
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        ).pack(fill="x")
+
+        # 3. 底部固定栏
+        tk.Frame(self.dialog, bg="#e8eef5", height=1).pack(fill="x")
+        self._footer = tk.Frame(self.dialog, bg="#ffffff", padx=22, pady=10)
+        self._footer.pack(fill="x")
+        footer = self._footer
+        tk.Label(
+            footer,
+            text=f"{APP_PUBLISHER}  ·  {APP_PROTOCOL} 临床评估规范",
+            font=("Microsoft YaHei UI", 8),
+            bg="#ffffff",
+            fg="#90a4ae",
+        ).pack(side="left")
+        ttk.Button(
+            footer,
+            text="我知道了",
+            command=self.dialog.destroy,
+            style="Success.TButton",
+        ).pack(side="right")
 
 
 class PressureSensorUI:
@@ -1090,13 +1354,7 @@ class PressureSensorUI:
             self.add_log(f"热力图快照已保存：{path}")
 
     def show_protocol_help(self):
-        lines = ["V2.0 下肢功能足底压力评估流程（单张 JQGY-YL-295 传感垫，共 6 步，每项测 1 遍，约 5 分钟）：\n"]
-        for code in ACTION_ORDER:
-            ad = ACTION_DEFINITIONS[code]
-            lines.append(f"• {ad.name}（{ad.evaluation_focus}）\n  {ad.safety_tip}")
-        lines.append("\n评分与双标准说明：\n• 满分 100 分（下肢力量25 + 静态平衡20 + 动态平衡20 + 步态节律10 + 左右对称10 + 支撑依赖10 + 耐力疲劳5）\n"
-                     "• 第 1 次评估仅对照普通人标准；复评默认对照【普通人标准 + 上一次评估】，并支持手动切换为【首次测试 T0】或任意历史次。")
-        messagebox.showinfo("V2.0 评估流程说明", "\n".join(lines), parent=self.root)
+        ProtocolGuideDialog(self.root)
 
     def show_report_storage_dialog(self):
         dlg = ReportStorageDialog(self.root)
