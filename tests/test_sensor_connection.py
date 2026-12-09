@@ -112,7 +112,13 @@ class MatProfileAndSerialTests(unittest.TestCase):
         self.addCleanup(iface.disconnect)
         h = iface.FRAME_HEADER
         stream = bytearray(b"junk" + h)
-        for v in range(1, 5):
+        # 1. 混入一帧串口偶发丢字节的 1001 字节残帧，必须静默丢弃并自动重同步
+        stream.extend(bytes([9]) * 1001 + h)
+        # 2. 混入一帧载荷内部恰好出现帧头字节序列 AA 55 03 99 的正常 1024 字节帧，必须完整保留不被截断
+        embedded = bytes([1]) * 500 + h + bytes([1]) * 520
+        assert len(embedded) == 1024
+        stream.extend(embedded + h)
+        for v in range(2, 5):
             stream.extend(bytes([v]) * 1024 + h)
 
         class FakePort:
@@ -136,9 +142,12 @@ class MatProfileAndSerialTests(unittest.TestCase):
         port = FakePort()
         with patch("serial_interface.serial.Serial", return_value=port):
             self.assertTrue(iface.connect("COM9"))
-            for expected in range(1, 5):
+            first = iface.data_queue.get(timeout=1.0)
+            self.assertEqual(first["data"], embedded)
+            for expected in range(2, 5):
                 frame = iface.data_queue.get(timeout=1.0)
                 self.assertEqual(frame["data"], bytes([expected]) * 1024)
+            self.assertGreaterEqual(iface.dropped_frames, 1)
             iface.disconnect()
             self.assertFalse(port.is_open)
 

@@ -93,6 +93,7 @@ class SerialInterface:
         self.multi_port_threads = {}
         self.data_merge_thread = None
         self.frame_count = 0
+        self.dropped_frames = 0
         self.connection_generation = 0
         self.last_error = None
         self.device_data_buffers = {}
@@ -168,6 +169,12 @@ class SerialInterface:
                 if multi_port:
                     return self._connect_multi_port()
                 self.serial_port = serial.Serial(port_name, self.baudrate, timeout=0.1)
+                # 1Mbps 串口将 Windows 内核接收缓冲扩至 64KB（约 1.4 秒容量），防止弹窗初始化瞬间丢字节
+                try:
+                    self.serial_port.set_buffer_size(rx_size=65536, tx_size=16384)
+                except Exception:
+                    pass
+                self.dropped_frames = 0
                 receiving = threading.Event()
                 self.is_running = True
                 self.data_thread = threading.Thread(
@@ -272,11 +279,14 @@ class SerialInterface:
         received = 0
         header = self.FRAME_HEADER
         header_len = len(header)
-        chunk_limit = max(1028, header_len + self.expected_payload_bytes)
-        max_buffer = max(5000, chunk_limit * 5)
+        payload_len = self.expected_payload_bytes
+        frame_len = header_len + payload_len
+        chunk_limit = max(4096, frame_len * 2)
+        max_buffer = max(8192, frame_len * 6)
         try:
             while not self._stopped.is_set():
-                chunk = port.read(min(chunk_limit, port.in_waiting) or 1)
+                waiting = port.in_waiting
+                chunk = port.read(min(chunk_limit, waiting) if waiting > 0 else 1)
                 if not chunk:
                     continue
                 received += len(chunk)
@@ -286,19 +296,30 @@ class SerialInterface:
                 while True:
                     start = buffer.find(header)
                     if start < 0:
-                        del buffer[:-(header_len - 1)]
+                        if len(buffer) >= header_len:
+                            del buffer[:-(header_len - 1)]
                         break
-                    if start:
+                    if start > 0:
                         del buffer[:start]
-                    end = buffer.find(header, header_len)
-                    if end < 0:
+
+                    # 定长帧双帧头校验（4B 帧头 + 1024B 载荷 + 下一帧 4B 帧头），避免载荷偶现帧头或串口丢字节污染上层
+                    if len(buffer) < frame_len + header_len:
                         if len(buffer) > max_buffer:
                             del buffer[:-(header_len - 1)]
                         break
-                    payload = bytes(buffer[header_len:end])
-                    del buffer[:end]
-                    if payload:
+
+                    if buffer[frame_len:frame_len + header_len] == header:
+                        payload = bytes(buffer[header_len:frame_len])
+                        del buffer[:frame_len]
                         yield time.monotonic(), datetime.now(), payload
+                    else:
+                        # 串口偶发丢字节（如 1001 字节残帧）或前导伪帧头：静默丢弃并立刻重同步至下一个真实帧头
+                        self.dropped_frames += 1
+                        next_hdr = buffer.find(header, header_len)
+                        if next_hdr < 0:
+                            del buffer[:-(header_len - 1)]
+                            break
+                        del buffer[:next_hdr]
         except Exception as exc:
             if not self._stopped.is_set():
                 self.last_error = str(exc)
@@ -312,6 +333,9 @@ class SerialInterface:
     def _data_receiver_thread(self, port, receiving):
         segments = []
         for captured, wall_time, payload in self._read_frames(port, receiving):
+            if len(payload) != self.expected_payload_bytes:
+                self.dropped_frames += 1
+                continue
             self.frame_count += 1
             frame = {}
             if self.is_multi_device_mode and len(payload) == self.expected_payload_bytes:

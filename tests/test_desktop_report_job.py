@@ -13,7 +13,7 @@ import numpy as np
 
 from analysis_job import run_local_session_analysis
 from assessment_database import AssessmentDatabase
-from assessment_engine.analyzers import analyze_quiet_stand
+from assessment_engine.analyzers import analyze_quiet_stand, analyze_sit_to_stand
 from assessment_engine.body_map_svg import render_human_body_svg
 from assessment_engine.pdf_report import _fallback_reportlab_pdf
 from assessment_engine.preprocessor import find_left_right_split_col, frames_to_recording, load_trial_csv
@@ -257,6 +257,30 @@ class AssessmentEngineAndPdfTests(unittest.TestCase):
         loaded_custom = load_trial_csv(custom_csv)
         self.assertAlmostEqual(loaded_custom.fwd_pitch_mm, 25.0)
         self.assertAlmostEqual(loaded_custom.lr_pitch_mm, 46.875)
+
+        # 5. 验证坐站起立中“坐下时脚底压力几乎为 0（测不到）”也能准确识别全部 5 次起立
+        fps = 45.0
+        n = int(fps * 16.0)
+        t_sts = np.arange(n) / fps
+        zero_mat = np.zeros((32, 32), dtype=np.uint8)
+        stand_mat = synthesize_foot_frame(95, 100, 95, 100, FACING_AWAY_CHAIR)
+        base_f = float(stand_mat.sum())
+        frames_zero_sit = []
+        for t in t_sts:
+            # 前 4 秒完全静坐（全 0 压力），之后 5 次起立-回坐（每次坐下压力回落到 0）
+            if t < 4.0 or t >= 15.0:
+                frames_zero_sit.append(zero_mat)
+            else:
+                ph = ((t - 4.0) % 2.2) / 2.2
+                lvl = max(0.0, math.sin(math.pi * ph)) ** 1.2 if ph < 0.75 else 0.0
+                frames_zero_sit.append(
+                    synthesize_foot_frame(95 * lvl, 100 * lvl, 95 * lvl, 100 * lvl, FACING_AWAY_CHAIR)
+                    if lvl > 0.05 else zero_mat
+                )
+        rec_sts_zero = frames_to_recording(t_sts, frames_zero_sit, facing=FACING_AWAY_CHAIR)
+        sts_res = analyze_sit_to_stand(rec_sts_zero, baseline_load=base_f)
+        self.assertTrue(sts_res["valid"])
+        self.assertEqual(sts_res["completed_reps"], 5)
 
 
 if __name__ == "__main__":

@@ -132,7 +132,8 @@ def analyze_sit_to_stand(
 
     ratio = smooth_total / effective_base
     sit_floor = min(0.45, float(np.percentile(ratio, 15)))
-    stand_peak = float(np.percentile(ratio, 95))
+    # 兼容坐位压力接近 0 且起坐停顿较长的情况：取 97 分位捕捉真实站直平台峰值
+    stand_peak = float(np.percentile(ratio, 97))
     span = stand_peak - sit_floor
 
     if span < 0.25 or stand_peak < 0.45:

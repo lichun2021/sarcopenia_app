@@ -94,6 +94,7 @@ class TrialRecorder:
         self.stopping = threading.Event()
         self.done = threading.Event()
         self.rows = 0
+        self.dropped_bad_frames = 0
         self.duration_sec = 0.0
         self.error: Optional[str] = None
         self.commit_requested = False
@@ -217,10 +218,9 @@ class TrialRecorder:
                     if frame is None:
                         continue
                     if len(frame["data"]) != self.profile.expected_payload_bytes:
-                        raise ValueError(
-                            f"收到的帧字节数({len(frame['data'])})与规格 {self.profile.model_code}"
-                            f"({self.profile.expected_payload_bytes})不符"
-                        )
+                        # 串口偶发残帧静默跳过，避免因单帧丢字节中断整次患者评估
+                        self.dropped_bad_frames += 1
+                        continue
                     result = self.processor.process_frame_data(frame, enable_jq_transform=True)
                     if "error" in result:
                         raise ValueError(result["error"])
