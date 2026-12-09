@@ -220,10 +220,11 @@ class DeviceConfigDialog:
 
     def show_dialog(self) -> Optional[Dict[str, Any]]:
         self.dialog = WindowManager.create_managed_window(
-            self.parent, WindowLevel.DIALOG, "传感垫连接配置 (JQGY-YL-295)", (600, 365)
+            self.parent, WindowLevel.DIALOG, "传感垫连接配置", (560, 270)
         )
         self.dialog.withdraw()
         self.dialog.transient(self.parent)
+        self.dialog.configure(bg="#ffffff")
         try:
             self.dialog.iconbitmap("icon.ico")
         except Exception:
@@ -246,56 +247,47 @@ class DeviceConfigDialog:
         return self.result
 
     def _build_ui(self):
-        root_frame = ttk.Frame(self.dialog, padding=18)
+        root_frame = ttk.Frame(self.dialog, padding=18, style="Hospital.TFrame")
         root_frame.pack(fill="both", expand=True)
 
-        # 顶部规格说明卡
-        spec_frame = ttk.LabelFrame(root_frame, text="传感垫硬件规格", padding=12)
-        spec_frame.pack(fill="x", pady=(0, 12))
-        ttk.Label(
-            spec_frame,
-            text=(
-                f"型号：{DEFAULT_MAT_PROFILE.model_code}（1024 步道单张大垫）   |   "
-                f"物理尺寸：1650 × 900 mm   |   阵列：32 × 32\n"
-                f"串口参数：1,000,000 bps · 45 Hz · 帧头 AA 55 03 99 · 三步布线重映射（含左右镜像）"
-            ),
-            font=("Microsoft YaHei UI", 9),
-            foreground="#2c3e50",
-        ).pack(anchor="w")
-
         # 串口连接设置（正式商业版直连真实 COM 传感垫）
-        conn_frame = ttk.LabelFrame(root_frame, text="连接设置", padding=12)
+        conn_frame = ttk.LabelFrame(root_frame, text="连接设置", padding=12, style="Hospital.TLabelframe")
         conn_frame.pack(fill="x", pady=(0, 12))
 
-        port_row = ttk.Frame(conn_frame)
+        port_row = ttk.Frame(conn_frame, style="Hospital.TFrame")
         port_row.pack(fill="x", pady=(0, 6))
-        ttk.Label(port_row, text="选择 COM 端口:", font=("Microsoft YaHei UI", 10)).pack(side="left", padx=(0, 8))
+        ttk.Label(port_row, text="选择 COM 端口:", font=("Microsoft YaHei UI", 10), style="Hospital.TLabel").pack(side="left", padx=(0, 8))
         self.port_var = tk.StringVar(value="")
         self.port_combo = ttk.Combobox(port_row, textvariable=self.port_var, width=28, state="readonly")
         self.port_combo.pack(side="left", padx=(0, 10))
-        ttk.Button(port_row, text="🔄 刷新扫描", command=self._start_scan).pack(side="left")
+        ttk.Button(port_row, text="🔄 刷新扫描", command=self._start_scan, style="Hospital.TButton").pack(side="left")
 
-        self.scan_status_label = ttk.Label(conn_frame, text="🔍 正在扫描串口...", foreground="#1976d2",
-                                           font=("Microsoft YaHei UI", 9))
-        self.scan_status_label.pack(anchor="w", pady=(4, 0))
+        self.scan_status_label = tk.Label(
+            conn_frame, text="🔍 正在扫描串口...", bg="#ffffff", fg="#1976d2",
+            font=("Microsoft YaHei UI", 9), anchor="w",
+        )
+        self.scan_status_label.pack(fill="x", pady=(4, 0))
 
-        # 摆放标准说明（固定横向 1650×900 mm，无需旋转或翻转）
-        rot_frame = ttk.LabelFrame(root_frame, text="传感垫标准摆放说明", padding=10)
-        rot_frame.pack(fill="x", pady=(0, 10))
+        # 摆放标准说明（固定横向 1650×900 mm）
+        rot_frame = ttk.LabelFrame(root_frame, text="传感垫标准摆放说明", padding=10, style="Hospital.TLabelframe")
+        rot_frame.pack(fill="x", pady=(0, 12))
 
-        ttk.Label(
+        tk.Label(
             rot_frame,
             text="场地标准：长边(1650mm)平行靠墙/桌距 10–15cm，有扶手靠椅置于左侧短边外。\n"
                  "软件固定按横向 1650×900 mm 真实矩形比例显示与采集。",
             font=("Microsoft YaHei UI", 9),
-            foreground="#495057",
-        ).pack(anchor="w")
+            bg="#ffffff",
+            fg="#495057",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x")
 
         # 底部按钮
-        btn_row = ttk.Frame(root_frame)
-        btn_row.pack(fill="x", side="bottom", pady=(6, 0))
-        ttk.Button(btn_row, text="❌ 取消", command=self._on_close).pack(side="right", padx=(10, 0))
-        ttk.Button(btn_row, text="✅ 保存并连接", command=self._on_save, style="Success.TButton").pack(side="right")
+        btn_row = ttk.Frame(root_frame, style="Hospital.TFrame")
+        btn_row.pack(fill="x", side="bottom", pady=(4, 0))
+        ttk.Button(btn_row, text="取消", command=self._on_close, style="Hospital.TButton").pack(side="right", padx=(10, 0))
+        ttk.Button(btn_row, text="保存并连接", command=self._on_save, style="Success.TButton").pack(side="right")
 
     def _load_saved_to_ui(self):
         cfg = self.db.get_mat_config()
