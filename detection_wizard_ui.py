@@ -164,7 +164,9 @@ class TrialRecorder:
         side = self.trial_meta.get("side", "BOTH")
 
         # 旋转到人体规范坐标系用于单腿实时判定与左右统计
-        body_mat, _, _ = orient_to_body_frame(matrix_2d.astype(np.float64), facing, self.profile, self.rotation_deg)
+        body_mat, _, lr_pitch_mm = orient_to_body_frame(
+            matrix_2d.astype(np.float64), facing, self.profile, self.rotation_deg
+        )
         mid_c = body_mat.shape[1] // 2
         l_sum = float(body_mat[:, :mid_c].sum())
         r_sum = float(body_mat[:, mid_c:].sum())
@@ -181,16 +183,18 @@ class TrialRecorder:
             if action_code != ACTION_SINGLE_LEG and len(self._orient_buffer) < 90 and tot > 80.0:
                 self._orient_buffer.append(matrix_2d.copy())
 
-            # 单腿站立实时离地起表 / 触地自动停表监测
+            # 单腿站立实时物理宽度离地起表 / 对侧触地自动停表（兼容受试者站在中线或任意位置单腿站立）
             if action_code == ACTION_SINGLE_LEG:
                 base = self.baseline_load if self.baseline_load > 50.0 else max(tot, 1.0)
-                lifted_val = r_sum if side == SIDE_LEFT else l_sum
-                support_val = l_sum if side == SIDE_LEFT else r_sum
-                lifted_ratio = lifted_val / base
-                support_ratio = support_val / base
+                col_p = body_mat.sum(axis=0)
+                peak_c = float(col_p.max()) if col_p.size else 0.0
+                nz = np.nonzero(col_p > max(peak_c * 0.08, 8.0))[0]
+                span_mm = float(nz[-1] - nz[0] + 1) * lr_pitch_mm if nz.size > 0 else 0.0
+                single_max_mm = max(185.0, lr_pitch_mm * 3.6)
+                is_one_foot = (0.0 < span_mm <= single_max_mm) and (tot > base * 0.30)
 
                 if self.sls_lifted_since is None:
-                    if lifted_ratio < 0.06 and support_ratio > 0.30:
+                    if is_one_foot:
                         self._sls_off_streak += 1
                         if self._sls_off_streak >= 6:  # 约 0.13s 确认抬脚离地
                             self.sls_lifted_since = elapsed
@@ -199,7 +203,7 @@ class TrialRecorder:
                         self._sls_off_streak = 0
                 else:
                     self.sls_hold_sec = max(0.0, elapsed - self.sls_lifted_since)
-                    if lifted_ratio > 0.10:
+                    if (not is_one_foot) and (span_mm > single_max_mm + 25.0 or tot < base * 0.20):
                         self._sls_touch_streak += 1
                         if self._sls_touch_streak >= 4:  # 约 0.09s 确认对侧脚触地
                             self.sls_auto_touchdown = True
@@ -781,6 +785,7 @@ class DetectionWizardDialog:
 
     def start_current_trial(self):
         if self.recorder or self._waiting_device or self._finishing:
+            self.status_label.config(text="⏳ 正在完成上一项保存或设备连接，请稍候 1 秒后再点开始...", fg="#d48806")
             return
         trial = self._current_trial()
         if trial["status"] == "completed":

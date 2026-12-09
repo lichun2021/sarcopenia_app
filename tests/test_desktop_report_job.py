@@ -13,7 +13,7 @@ import numpy as np
 
 from analysis_job import run_local_session_analysis
 from assessment_database import AssessmentDatabase
-from assessment_engine.analyzers import analyze_quiet_stand, analyze_sit_to_stand
+from assessment_engine.analyzers import analyze_quiet_stand, analyze_single_leg, analyze_sit_to_stand
 from assessment_engine.body_map_svg import render_human_body_svg
 from assessment_engine.pdf_report import _fallback_reportlab_pdf
 from assessment_engine.preprocessor import find_left_right_split_col, frames_to_recording, load_trial_csv
@@ -281,6 +281,20 @@ class AssessmentEngineAndPdfTests(unittest.TestCase):
         sts_res = analyze_sit_to_stand(rec_sts_zero, baseline_load=base_f)
         self.assertTrue(sts_res["valid"])
         self.assertEqual(sts_res["completed_reps"], 5)
+
+        # 6. 验证单腿站立时受试者将支撑脚踩在垫面中线(第16列)也能精准识别保持时长与触地
+        both_f = synthesize_foot_frame(95, 100, 95, 100, FACING_AWAY_CHAIR)
+        center_one_f = synthesize_foot_frame(180, 195, 0, 0, FACING_AWAY_CHAIR, cop_shift=(0.0, 5.0))
+        t_sls = np.arange(int(45 * 8.0)) / 45.0
+        sls_frames = [
+            both_f if (t < 0.8 or t >= 6.8) else center_one_f
+            for t in t_sls
+        ]
+        rec_sls_center = frames_to_recording(t_sls, sls_frames, facing=FACING_AWAY_CHAIR)
+        sls_res = analyze_single_leg(rec_sls_center, baseline_load=float(both_f.sum()), support_side="LEFT")
+        self.assertTrue(sls_res["valid"])
+        self.assertGreater(sls_res["hold_time_sec"], 5.2)
+        self.assertEqual(sls_res["ended_by"], "对侧脚触地")
 
 
 if __name__ == "__main__":

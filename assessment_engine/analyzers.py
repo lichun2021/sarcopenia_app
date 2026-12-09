@@ -409,21 +409,55 @@ def analyze_single_leg(
         }
 
     t = rec.times
-    if support_side == SIDE_LEFT:
-        support_load = left
-        lifted_load = right
-        support_col_slice = slice(0, split_col)
+    h, w = rec.frames_body.shape[1], rec.frames_body.shape[2]
+    lr_pitch = float(rec.lr_pitch_mm) if rec.lr_pitch_mm > 0 else 28.125
+    col_p = rec.frames_body.sum(axis=1)  # shape (N, W)
+    frame_tot = col_p.sum(axis=1)
+
+    # 基于真实物理毫米宽度的单足自适应识别：兼容受试者站在垫面中线(第16列)或任意左右位置单腿站立
+    peak_per_frame = col_p.max(axis=1, keepdims=True)
+    active_mask = col_p > np.maximum(peak_per_frame * 0.08, 8.0)
+    spans_mm = np.zeros(col_p.shape[0], dtype=np.float64)
+    centroids_col = np.full(col_p.shape[0], -1.0, dtype=np.float64)
+    col_indices = np.arange(w, dtype=np.float64)
+    for i in range(col_p.shape[0]):
+        nz = np.nonzero(active_mask[i])[0]
+        if nz.size > 0:
+            spans_mm[i] = float(nz[-1] - nz[0] + 1) * lr_pitch
+            w_sub = col_p[i, nz]
+            w_sum = float(w_sub.sum())
+            if w_sum > 0:
+                centroids_col[i] = float(np.dot(nz, w_sub) / w_sum)
+
+    single_foot_max_mm = max(185.0, lr_pitch * 3.6)
+    one_foot_candidates = (spans_mm > 0.0) & (spans_mm <= single_foot_max_mm) & (frame_tot > effective_base * 0.30)
+    min_run = max(2, int(round(rec.fps * 0.12)))
+
+    if int(np.sum(one_foot_candidates)) >= min_run:
+        # 锁定支撑脚在单腿期内的中心列，构造 ±98mm 支撑足包络带，带外任何压力即判定为对侧脚触地
+        c_sup = float(np.median(centroids_col[one_foot_candidates]))
+        band_mask = np.abs(col_indices - c_sup) * lr_pitch <= 98.0
+        band_cols = np.nonzero(band_mask)[0]
+        c_lo = int(band_cols[0]) if band_cols.size else 0
+        c_hi = int(band_cols[-1]) + 1 if band_cols.size else w
+        support_col_slice = slice(c_lo, c_hi)
+        support_load = col_p[:, c_lo:c_hi].sum(axis=1)
+        lifted_load = np.maximum(0.0, frame_tot - support_load)
     else:
-        support_load = right
-        lifted_load = left
-        support_col_slice = slice(split_col, rec.frames_body.shape[2])
+        if support_side == SIDE_LEFT:
+            support_load = left
+            lifted_load = right
+            support_col_slice = slice(0, split_col)
+        else:
+            support_load = right
+            lifted_load = left
+            support_col_slice = slice(split_col, w)
 
     lifted_ratio = smooth_1d(lifted_load / effective_base, rec.fps, cutoff_hz=6.0)
     support_ratio = smooth_1d(support_load / effective_base, rec.fps, cutoff_hz=6.0)
 
-    # 抬起侧离地状态（< 6% 体重且支撑侧 > 30% 体重）
+    # 抬起侧离地状态（带外/对侧 < 6% 体重且支撑侧 > 30% 体重）
     off_mask = (lifted_ratio < 0.06) & (support_ratio > 0.30)
-    min_run = max(2, int(round(rec.fps * 0.12)))
     off_clean = _debounce_binary(off_mask, min_run_frames=min_run)
 
     # 寻找最长连续单腿保持段（以及起始后首次落地前的保持段）
