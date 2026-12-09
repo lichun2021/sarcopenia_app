@@ -116,9 +116,10 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertIsNone(rec.error)
         self.assertEqual(rec.rows, 120)
         snap = rec.get_live_snapshot()
-        self.assertTrue(snap["sls_lifted"])
+        self.assertFalse(snap["sls_lifted"])  # 触地后恢复双足状态，允许再次抬脚，不中断采集
         self.assertTrue(snap["sls_auto_touchdown"])
-        self.assertGreater(snap["sls_hold_sec"], 1.5)
+        self.assertEqual(snap["sls_touchdowns"], 1)
+        self.assertGreater(snap["sls_best_hold_sec"], 1.5)
 
         self.assertTrue(csv_path.is_file())
         self.assertTrue(csv_path.with_suffix(".meta.json").is_file())

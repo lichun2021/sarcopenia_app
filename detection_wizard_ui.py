@@ -7,7 +7,7 @@ V2.0 五阶段多试次检测向导（保持现有医院风格）。
   - 统一执行 准备0(静立称重) + 4 动作(坐站起立/提踵/单腿站立左·右/原地踏步) 共 6 个有序试次
   - 支持未做满次数按比例折算、跳过动作/单侧(记 0 分)、单试次重测
   - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示引导受试者调整朝向后重测
-  - 单腿站立实时监测离地起表与对侧触地自动停表（患者友好上限 15s，坚持不到 15s 落脚即停）
+  - 单腿站立实时监测抬脚时长与最长保持记录（15s 自动结束，中途触地不中断，支持手动提前完成）
   - 试次间可选短暂休息，支持直接进入下一项
   - 右侧常驻实时 1650×900 足底压力热力图（测前校准站位、测中实时可见），与下方站姿图示 1:1 方向同步
   - 每个试次保存后立即在本地执行轻量算法质检并展示即时结果
@@ -112,6 +112,8 @@ class TrialRecorder:
         self.live_right_ratio = 50.0
         self.sls_lifted_since: Optional[float] = None
         self.sls_hold_sec = 0.0
+        self.sls_best_hold_sec = 0.0
+        self.sls_touchdowns = 0
         self.sls_auto_touchdown = False
         self._sls_off_streak = 0
         self._sls_touch_streak = 0
@@ -156,6 +158,8 @@ class TrialRecorder:
                 "right_ratio": self.live_right_ratio,
                 "sls_lifted": self.sls_lifted_since is not None,
                 "sls_hold_sec": self.sls_hold_sec,
+                "sls_best_hold_sec": self.sls_best_hold_sec,
+                "sls_touchdowns": self.sls_touchdowns,
                 "sls_auto_touchdown": self.sls_auto_touchdown,
                 "orient_frames": len(self._orient_buffer),
             }
@@ -205,17 +209,19 @@ class TrialRecorder:
                         self._sls_off_streak = 0
                 else:
                     self.sls_hold_sec = max(0.0, elapsed - self.sls_lifted_since)
+                    if self.sls_hold_sec > self.sls_best_hold_sec:
+                        self.sls_best_hold_sec = self.sls_hold_sec
                     if (not is_one_foot) and (span_mm > single_max_mm + 25.0 or tot < base * 0.20):
                         self._sls_touch_streak += 1
                         if self._sls_touch_streak >= 4:  # 约 0.09s 确认对侧脚触地
                             if self.sls_hold_sec >= 0.8:
                                 self.sls_auto_touchdown = True
-                            else:
-                                # 短于 0.8s 视为上垫迈步过渡，自动重置等待正式单腿抬脚
-                                self.sls_lifted_since = None
-                                self.sls_hold_sec = 0.0
-                                self._sls_off_streak = 0
-                                self._sls_touch_streak = 0
+                                self.sls_touchdowns += 1
+                            # 触地仅记录事件与最长时长，不中断采集：重置当前段以允许受试者重新抬脚继续
+                            self.sls_lifted_since = None
+                            self.sls_hold_sec = 0.0
+                            self._sls_off_streak = 0
+                            self._sls_touch_streak = 0
                     else:
                         self._sls_touch_streak = 0
 
@@ -759,14 +765,14 @@ class DetectionWizardDialog:
                 sls_guide = (
                     "【当前引导：左脚踩稳垫面，请抬起右脚】\n"
                     "1. 侧对墙或桌子站在传感垫中央，左脚踩稳，将右脚完全抬离垫面约一拳高（右脚不要靠在左腿上）。\n"
-                    "2. 右脚离地后自动开始计时，最长 15 秒即达标自动结束；坚持不到 15 秒时右脚一落地即自动停表。\n"
+                    "2. 全程限时 15 秒自动结束；中途触地不会自动停表，可重新抬起右脚继续或点【完成本试次】提前结束，系统自动取最长有效单腿时长。\n"
                     "3. 完成左脚后再进入下一步测量右脚；如单侧无法完成可直接跳过。"
                 )
             else:
                 sls_guide = (
                     "【当前引导：右脚踩稳垫面，请抬起左脚】\n"
                     "1. 侧对墙或桌子站在传感垫中央，右脚踩稳，将左脚完全抬离垫面约一拳高（左脚不要靠在右腿上）。\n"
-                    "2. 左脚离地后自动开始计时，最长 15 秒即达标自动结束；坚持不到 15 秒时左脚一落地即自动停表。\n"
+                    "2. 全程限时 15 秒自动结束；中途触地不会自动停表，可重新抬起左脚继续或点【完成本试次】提前结束，系统自动取最长有效单腿时长。\n"
                     "3. 如单侧无法完成可直接跳过。"
                 )
             self.description_text.insert("1.0", f"{sls_guide}\n{ad.facing_tip}")
@@ -1048,19 +1054,12 @@ class DetectionWizardDialog:
         ad = ACTION_DEFINITIONS[trial["action_code"]]
         elapsed = max(0.0, time.monotonic() - rec.started_monotonic)
         elapsed_i = int(elapsed)
+        remaining = max(0, ad.target_duration_sec - elapsed_i)
 
         snap = rec.get_live_snapshot()
-        if trial["action_code"] == ACTION_SINGLE_LEG:
-            hold_sec = float(snap["sls_hold_sec"]) if snap["sls_lifted"] else 0.0
-            remaining = max(0, int(ad.target_duration_sec - hold_sec))
-            self.elapsed_label.config(text=f"{int(hold_sec) // 60:02d}:{int(hold_sec) % 60:02d}")
-            self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
-            self.time_progress["value"] = min(ad.target_duration_sec, hold_sec)
-        else:
-            remaining = max(0, ad.target_duration_sec - elapsed_i)
-            self.elapsed_label.config(text=f"{elapsed_i // 60:02d}:{elapsed_i % 60:02d}")
-            self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
-            self.time_progress["value"] = min(ad.target_duration_sec, elapsed)
+        self.elapsed_label.config(text=f"{elapsed_i // 60:02d}:{elapsed_i % 60:02d}")
+        self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
+        self.time_progress["value"] = min(ad.target_duration_sec, elapsed)
 
         base_load = float(self.session_info.get("baseline_total_load") or 0.0)
         if base_load > 50:
@@ -1121,29 +1120,26 @@ class DetectionWizardDialog:
                 rec.started_monotonic += (time.monotonic() - pause_start)
                 rec.paused.clear()
 
-        # ---- 单腿站立实时提示与触地自动停表 ----
+        # ---- 单腿站立实时提示（仅实时展示保持时长，绝不因触地自动停表）----
         if trial["action_code"] == ACTION_SINGLE_LEG:
             sup_cn = "左脚" if trial.get("side") == SIDE_LEFT else "右脚"
             lift_cn = "右脚" if trial.get("side") == SIDE_LEFT else "左脚"
+            best_s = float(snap.get("sls_best_hold_sec") or 0.0)
             if snap["sls_lifted"]:
                 self.status_label.config(
-                    text=f"🟢 {sup_cn}单腿保持中（{lift_cn}已离地）：{snap['sls_hold_sec']:.1f} 秒（满 {ad.target_duration_sec}s 即达标，落脚自动停表）",
+                    text=f"🟢 {sup_cn}单腿保持中（{lift_cn}已离地）：{snap['sls_hold_sec']:.1f} 秒（本次最长 {best_s:.1f}s）",
                     fg="#28a745",
                 )
-                if snap["sls_auto_touchdown"] or snap["sls_hold_sec"] >= ad.target_duration_sec:
-                    self.finish_current_trial(automatic=True)
-                    return
+            elif snap.get("sls_touchdowns", 0) > 0:
+                self.status_label.config(
+                    text=f"🟡 {lift_cn}已触地（本次最长 {best_s:.1f}s）— 可重新抬起{lift_cn}，或点【✅ 完成本试次】结束",
+                    fg="#d48806",
+                )
             else:
                 self.status_label.config(
-                    text=f"🔴 请【{sup_cn}踩稳】，抬起【{lift_cn}】离开垫面（离地起表，{lift_cn}落地即停）...",
+                    text=f"🔴 请【{sup_cn}踩稳】，抬起【{lift_cn}】离开垫面（{ad.target_duration_sec}s 自动结束，触地不中断）...",
                     fg="#d32f2f",
                 )
-            # 单腿站立预留最多 15s 站稳准备缓冲，避免准备几秒就把 15s 保持时间提前截断
-            if elapsed >= ad.target_duration_sec + 15:
-                self.finish_current_trial(automatic=True)
-            else:
-                self._schedule(200, self._timer_tick)
-            return
 
         if remaining == 0 and ad.auto_finish_on_time:
             self.finish_current_trial(automatic=True)
