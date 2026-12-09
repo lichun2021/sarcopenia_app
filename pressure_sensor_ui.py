@@ -21,6 +21,12 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Dict, List, Optional
 
 from analysis_job import run_local_session_analysis
+from app_runtime import (
+    SingleInstanceGuard,
+    cleanup_temp_cache_files,
+    install_global_exception_hooks,
+    setup_runtime_logging,
+)
 from app_version import APP_VERSION
 from assessment_database import AssessmentDatabase, assessment_db as db
 from assessment_protocol import ACTION_DEFINITIONS, ACTION_ORDER
@@ -290,6 +296,9 @@ class PressureSensorUI:
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="帮助", menu=help_menu)
         help_menu.add_command(label="🔄 检查软件更新", command=self.show_update_dialog)
+        help_menu.add_separator()
+        help_menu.add_command(label="💾 数据库安全备份", command=self.backup_database_dialog)
+        help_menu.add_command(label="🧹 清理临时缓存文件", command=self.cleanup_temp_cache)
         help_menu.add_separator()
         help_menu.add_command(label="📋 V2.0 精简评估流程说明", command=self.show_protocol_help)
         help_menu.add_command(label="ℹ️ 关于系统", command=self.show_about_dialog)
@@ -985,6 +994,44 @@ class PressureSensorUI:
             is_busy_check=lambda: bool(self.detection_in_progress or self._analysis_cancel is not None),
         )
 
+    def backup_database_dialog(self):
+        """使用 SQLite 在线热备份 API 安全导出数据库副本。"""
+        default_name = f"sarcopenia_backup_{datetime.now():%Y%m%d_%H%M%S}.db"
+        dest = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="数据库安全备份",
+            defaultextension=".db",
+            initialfile=default_name,
+            filetypes=[("SQLite 数据库备份", "*.db"), ("所有文件", "*.*")],
+        )
+        if not dest:
+            return
+        try:
+            saved = self.db.backup_database(dest)
+            self.add_log(f"数据库已安全备份至：{saved}")
+            messagebox.showinfo(
+                "备份成功",
+                f"患者档案与评估历史已一致性备份至：\n{saved}",
+                parent=self.root,
+            )
+        except Exception as exc:
+            messagebox.showerror("备份失败", f"数据库备份失败：\n{exc}", parent=self.root)
+
+    def cleanup_temp_cache(self):
+        """安全清理中断残留 .part、旧版临时 HTML 及更新残留文件，不触碰正式 PDF 与数据库。"""
+        if self.detection_in_progress or self._analysis_cancel is not None:
+            messagebox.showwarning("正在运行", "当前正在采集或生成报告，请稍后再清理临时缓存。", parent=self.root)
+            return
+        removed, freed = cleanup_temp_cache_files()
+        freed_mb = freed / (1024.0 * 1024.0)
+        self.add_log(f"临时缓存清理完成：共清理 {removed} 个冗余文件，释放 {freed_mb:.2f} MB。")
+        messagebox.showinfo(
+            "清理完成",
+            f"已安全清理 {removed} 个临时缓存/残留文件，共释放 {freed_mb:.2f} MB。\n"
+            "（正式 PDF 报告与患者数据库未受任何影响）",
+            parent=self.root,
+        )
+
     def _background_check_update(self):
         """启动后在后台静默检查远程 JSON 版本（离线或未配置地址时静默跳过，绝不阻塞主界面）。"""
         cfg = load_update_config()
@@ -1065,10 +1112,27 @@ class PressureSensorUI:
 
 
 def main():
-    root = tk.Tk()
-    app = PressureSensorUI(root)
-    root.protocol("WM_DELETE_WINDOW", app.on_closing)
-    root.mainloop()
+    log_path = setup_runtime_logging()
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        tmp_root = tk.Tk()
+        tmp_root.withdraw()
+        messagebox.showwarning(
+            "程序已在运行",
+            "智能肌少症检测系统已在运行中，请勿重复打开。\n（单实例保护可避免串口设备与患者数据库冲突）",
+            parent=tmp_root,
+        )
+        tmp_root.destroy()
+        return
+
+    try:
+        root = tk.Tk()
+        install_global_exception_hooks(root=root, log_path=log_path)
+        app = PressureSensorUI(root)
+        root.protocol("WM_DELETE_WINDOW", app.on_closing)
+        root.mainloop()
+    finally:
+        guard.release()
 
 
 if __name__ == "__main__":

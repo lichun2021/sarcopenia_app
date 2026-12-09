@@ -1,4 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
+"""
+智能肌少症检测系统 V2.0 — 正式商业交付目录版（onedir）PyInstaller 规格文件：
+  - 彻底排除 scipy / FastAPI / 旧版 V1 模块，大幅瘦身体积
+  - 关闭 UPX 以消除医院杀毒软件误报并实现秒级启动
+  - 配合 installer/SarcopeniaApp.iss 编译为正规 Windows 安装包（Setup.exe）
+"""
 
 a = Analysis(
     ['pressure_sensor_ui.py'],
@@ -16,22 +22,25 @@ a = Analysis(
         # Standard library
         'threading', 'time', 'os', 'json', 'sqlite3', 'datetime', 'configparser',
         'subprocess', 'pathlib', 'uuid', 'math', 'base64', 'io', 'csv', 're',
-        'logging', 'typing', 'queue', 'sys', 'shutil', 'tempfile', 'webbrowser',
-        'hashlib', 'zipfile', 'urllib.request', 'urllib.parse',
+        'logging', 'logging.handlers', 'typing', 'queue', 'sys', 'shutil',
+        'tempfile', 'webbrowser', 'hashlib', 'zipfile', 'ctypes',
+        'urllib.request', 'urllib.parse', 'contextlib', 'dataclasses',
 
-        # Third-party core packages (lean V2.0 — no FastAPI/Uvicorn needed)
+        # Third-party core packages (lean V2.0 — zero scipy, zero FastAPI/Uvicorn)
         'serial', 'serial.tools', 'serial.tools.list_ports',
         'PIL', 'PIL.Image', 'PIL.ImageTk', 'PIL.ImageDraw', 'PIL.ImageFont',
-        'numpy', 'scipy', 'scipy.ndimage', 'scipy.signal',
+        'numpy',
         'matplotlib', 'matplotlib.pyplot', 'matplotlib.backends.backend_tkagg',
         'matplotlib.backends.backend_agg', 'matplotlib.figure',
-        'matplotlib.colors', 'matplotlib.font_manager',
+        'matplotlib.colors', 'matplotlib.font_manager', 'matplotlib.patches',
         'jinja2',
         'reportlab', 'reportlab.platypus', 'reportlab.lib.pagesizes',
-        'reportlab.pdfbase.pdfmetrics', 'reportlab.pdfbase.ttfonts',
+        'reportlab.lib.styles', 'reportlab.lib.colors',
+        'reportlab.pdfbase', 'reportlab.pdfbase.pdfmetrics', 'reportlab.pdfbase.ttfonts',
 
         # Project V2.0 modules
-        'app_version', 'updater', 'update_dialog_ui', 'stance_diagram',
+        'app_version', 'app_runtime', 'security_utils',
+        'updater', 'update_dialog_ui', 'stance_diagram',
         'mat_profile', 'assessment_protocol', 'assessment_database',
         'serial_interface', 'data_processor', 'visualization',
         'device_config', 'window_manager', 'patient_manager_ui',
@@ -46,30 +55,48 @@ a = Analysis(
     hookspath=[],
     hooksconfig={'matplotlib': {'backends': ['TkAgg', 'Agg']}},
     runtime_hooks=['pyinstaller_portable.py'],
-    excludes=['jupyter', 'notebook', 'IPython', 'fastapi', 'uvicorn', 'sqlalchemy'],
+    excludes=[
+        'scipy',
+        'openpyxl',
+        'pytest',
+        'tkinter.test',
+        'lib2to3',
+        'pydoc_data',
+        'jupyter', 'notebook', 'IPython',
+        'fastapi', 'uvicorn', 'sqlalchemy', 'starlette', 'pydantic',
+        'sarcneuro_service', 'sarcopenia_database', 'multi_port_interface',
+        'integration_ui', 'detection_step_ui', 'patient_info_dialog', 'data_converter',
+    ],
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='SarcopeniaApp',
     icon='icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='SarcopeniaApp',
 )

@@ -132,7 +132,12 @@ def run_local_session_analysis(
 
     check_cancelled()
     notify("正在渲染医学人形图并导出 A4 PDF 报告...", 82)
-    pdf_path, html_path = export_session_pdf_report(report_data, output_dir=output_dir, keep_html=True)
+    pdf_path, html_path = export_session_pdf_report(
+        report_data,
+        output_dir=output_dir,
+        keep_html=False,
+        cancel=cancel,
+    )
 
     check_cancelled()
     notify("正在保存报告索引...", 95)

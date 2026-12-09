@@ -1,6 +1,5 @@
-# Core V2.0 dependencies (lean in-process engine + PDF report)
+# Core V2.0 dependencies (lean in-process engine + PDF report, zero scipy)
 numpy>=1.24.0
-scipy>=1.10.0
 matplotlib>=3.7.0
 pyserial>=3.5
 jinja2>=3.1.0

@@ -27,12 +27,9 @@ def main():
         sys.exit(1)
 
     from assessment_database import assessment_db  # noqa: F401
-    from pressure_sensor_ui import PressureSensorUI
+    from pressure_sensor_ui import main as launch_main
 
-    root = tk.Tk()
-    app = PressureSensorUI(root)
-    root.protocol("WM_DELETE_WINDOW", app.on_closing)
-    root.mainloop()
+    launch_main()
 
 
 if __name__ == "__main__":

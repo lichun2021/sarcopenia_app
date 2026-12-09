@@ -19,20 +19,20 @@ from tkinter import messagebox, ttk
 import webbrowser
 
 from assessment_database import AssessmentDatabase, assessment_db as db
+from security_utils import validate_openable_report_path, validate_patient_form
 from window_manager import WindowLevel, WindowManager
 
 
 def open_local_file(file_path: str):
-    """跨平台打开本地 PDF 或 HTML 报告文件。"""
-    if not file_path or not os.path.exists(file_path):
-        raise FileNotFoundError(f"报告文件不存在：\n{file_path}")
-    abs_path = os.path.abspath(file_path)
+    """跨平台安全打开本地 PDF/HTML/PNG 报告文件（严格拦截可执行与脚本后缀）。"""
+    safe_path = validate_openable_report_path(file_path)
+    abs_path = str(safe_path)
     if sys.platform == "win32":
         os.startfile(abs_path)
     elif sys.platform == "darwin":
         subprocess.Popen(["open", abs_path])
     else:
-        webbrowser.open(f"file:///{abs_path}")
+        webbrowser.open(safe_path.as_uri())
 
 
 class PatientManagerDialog:
@@ -484,41 +484,19 @@ class PatientEditDialog:
             self.notes_text.insert("1.0", p["notes"])
 
     def _save(self):
-        name = self.name_var.get().strip()
-        if not name:
-            messagebox.showerror("输入错误", "请输入患者姓名", parent=self.dialog)
-            return
         try:
-            age = int(self.age_var.get().strip())
-            if not (1 <= age <= 120):
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("输入错误", "请输入 1-120 之间的有效年龄", parent=self.dialog)
-            return
-
-        def opt_float(raw, lo, hi, label):
-            txt = raw.strip()
-            if not txt:
-                return None
-            val = float(txt)
-            if not (lo <= val <= hi):
-                raise ValueError(f"{label}应在 {lo}-{hi} 之间")
-            return val
-
-        try:
-            height = opt_float(self.height_var.get(), 50, 250, "身高")
-            weight = opt_float(self.weight_var.get(), 10, 300, "体重")
+            validated = validate_patient_form(
+                name=self.name_var.get(),
+                gender=self.gender_var.get(),
+                age_raw=self.age_var.get(),
+                height_raw=self.height_var.get(),
+                weight_raw=self.weight_var.get(),
+                phone_raw=self.phone_var.get(),
+                notes_raw=self.notes_text.get("1.0", tk.END),
+            )
         except ValueError as exc:
             messagebox.showerror("输入错误", str(exc), parent=self.dialog)
             return
 
-        self.result = {
-            "name": name,
-            "gender": self.gender_var.get(),
-            "age": age,
-            "height": height,
-            "weight": weight,
-            "phone": self.phone_var.get().strip() or None,
-            "notes": self.notes_text.get("1.0", tk.END).strip() or None,
-        }
+        self.result = validated
         self.dialog.destroy()

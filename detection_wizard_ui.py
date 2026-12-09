@@ -59,12 +59,17 @@ from mat_profile import (
     get_mat_profile,
     orient_to_body_frame,
 )
+from security_utils import check_disk_free_mb, sanitize_filename
 from stance_diagram import render_stance_diagram_image
 from visualization import LiveHeatmapCanvas
 
 
 class TrialRecorder:
     """采集线程仅入队；后台工作线程执行 JQGY-YL-295 三步重映射、旋转、写 CSV + .meta.json 并维护实时监控快照。"""
+
+    MIN_DISK_FREE_MB = 100.0
+    MAX_TRIAL_FRAMES = 9000
+    MAX_TRIAL_DURATION_SEC = 180.0
 
     def __init__(
         self,
@@ -73,6 +78,9 @@ class TrialRecorder:
         device_info: Dict[str, Any],
         trial_meta: Dict[str, Any],
         baseline_load: float = 0.0,
+        min_disk_free_mb: float = MIN_DISK_FREE_MB,
+        max_frames: int = MAX_TRIAL_FRAMES,
+        max_duration_sec: float = MAX_TRIAL_DURATION_SEC,
     ):
         self.path = Path(path)
         self.partial_path = self.path.with_suffix(".csv.partial")
@@ -91,6 +99,10 @@ class TrialRecorder:
         )
         self.trial_meta = dict(trial_meta)
         self.baseline_load = float(baseline_load or 0.0)
+        self.min_disk_free_mb = float(min_disk_free_mb)
+        self.max_frames = max(1, int(max_frames))
+        self.max_duration_sec = max(1.0, float(max_duration_sec))
+        self.limit_reached = False
 
         self.started_at = datetime.now()
         self.started_monotonic = time.monotonic()
@@ -121,6 +133,12 @@ class TrialRecorder:
         self.worker = threading.Thread(target=self._write, name="trial-csv-writer", daemon=False)
 
     def start(self):
+        ok, free_mb = check_disk_free_mb(self.path.parent, self.min_disk_free_mb)
+        if not ok:
+            raise RuntimeError(
+                f"磁盘可用空间不足（仅剩 {free_mb:.1f} MB，至少需要 {self.min_disk_free_mb:.0f} MB），"
+                "请先清理磁盘或点击【帮助 → 清理临时缓存文件】后再开始采集。"
+            )
         self.worker.start()
         self.interface.set_frame_listener(self.accept)
 
@@ -264,6 +282,10 @@ class TrialRecorder:
                     ))
                     self.rows += 1
                     self._update_live_monitors(matrix, elapsed, stats)
+                    if self.rows >= self.max_frames or elapsed >= self.max_duration_sec:
+                        self.limit_reached = True
+                        self.stopping.set()
+                        break
 
             self.duration_sec = round(last_elapsed, 3)
             if self.commit_requested and not self.error and self.rows:
@@ -1114,7 +1136,7 @@ class DetectionWizardDialog:
     def _begin_recording(self, interface):
         trial = self._current_trial()
         now = datetime.now()
-        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.patient_info["name"])
+        safe_name = sanitize_filename(self.patient_info["name"])
         support_mode = SUPPORT_NONE if trial["action_code"] == ACTION_QUIET_STAND else self.support_var.get()
         facing = self.facing_var.get() or trial["facing"]
 

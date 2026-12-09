@@ -539,3 +539,55 @@ class SimulatedMatInterface:
                 self._stopped.wait(wait)
             else:
                 next_tick = time.monotonic()
+
+
+def upsample_and_gaussian_smooth_2d(
+    matrix: np.ndarray,
+    zoom_r: float,
+    zoom_c: float,
+    sigma: float = 2.0,
+) -> np.ndarray:
+    """
+    纯 NumPy 双线性升采样 + 可分离各向同性高斯平滑（零 scipy 依赖，严格保正无振铃）。
+    用于热力图按 1650×900 mm 物理比例高密平滑显示，不修改任何底层采集数据。
+    """
+    arr = np.asarray(matrix, dtype=np.float32)
+    if arr.ndim != 2 or arr.size == 0:
+        return arr
+
+    in_h, in_w = arr.shape
+    out_h = max(1, int(round(in_h * max(float(zoom_r), 1.0))))
+    out_w = max(1, int(round(in_w * max(float(zoom_c), 1.0))))
+
+    if out_h != in_h or out_w != in_w:
+        r_coords = np.linspace(0.0, max(in_h - 1, 0), out_h, dtype=np.float32)
+        c_coords = np.linspace(0.0, max(in_w - 1, 0), out_w, dtype=np.float32)
+        r0 = np.floor(r_coords).astype(np.intp)
+        c0 = np.floor(c_coords).astype(np.intp)
+        r1 = np.minimum(r0 + 1, in_h - 1)
+        c1 = np.minimum(c0 + 1, in_w - 1)
+        dr = (r_coords - r0)[:, None]
+        dc = (c_coords - c0)[None, :]
+
+        top = arr[r0[:, None], c0[None, :]] * (1.0 - dc) + arr[r0[:, None], c1[None, :]] * dc
+        bot = arr[r1[:, None], c0[None, :]] * (1.0 - dc) + arr[r1[:, None], c1[None, :]] * dc
+        up = (top * (1.0 - dr) + bot * dr).astype(np.float32, copy=False)
+    else:
+        up = arr.copy()
+
+    sig = float(sigma)
+    if sig > 0.0 and up.shape[0] > 1 and up.shape[1] > 1:
+        radius = max(1, int(round(3.0 * sig)))
+        x = np.arange(-radius, radius + 1, dtype=np.float32)
+        kernel = np.exp(-0.5 * (x / sig) ** 2).astype(np.float32)
+        kernel /= float(kernel.sum())
+
+        pad0 = np.pad(up, ((radius, radius), (0, 0)), mode="edge")
+        win0 = np.lib.stride_tricks.sliding_window_view(pad0, 2 * radius + 1, axis=0)
+        up = np.tensordot(win0, kernel, axes=([-1], [0])).astype(np.float32, copy=False)
+
+        pad1 = np.pad(up, ((0, 0), (radius, radius)), mode="edge")
+        win1 = np.lib.stride_tricks.sliding_window_view(pad1, 2 * radius + 1, axis=1)
+        up = np.tensordot(win1, kernel, axes=([-1], [0])).astype(np.float32, copy=False)
+
+    return up

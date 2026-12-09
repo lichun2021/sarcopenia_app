@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+V2.0 商业化安全加固全量回归测试：
+  - P0-2: 报告路径扩展名白名单校验（拦截 .exe/.bat/.vbs/.lnk 任意执行）
+  - P0-3: Chromium 无头打印最小权限参数校验（无跨文件访问、禁 JS）、可取消回收、默认不留明文 HTML、SHA-256 校验码
+  - P0-4: Windows Named Mutex 单实例互斥锁 + SQLite busy_timeout
+  - P1-1: 文件名 Windows 保留字净化（CON/NUL/COM1/路径穿越）+ SVG 色值属性注入拦截
+  - P1-2: 患者表单边界/有限浮点/手机号/控制字符校验
+  - P1-3: load_trial_csv 超大帧数等步长防 OOM 抽帧 + TrialRecorder 磁盘空间与帧数硬保护
+  - P1-4: 脱敏滚动日志（手机号/身份证掩码）与临时缓存安全清理
+  - P1-5: 临床审计日志表（audit_logs）与 SQLite 在线热备份（backup_database）
+  - 去 scipy 瘦身校验：全部核心生产模块加载后 sys.modules 不含 scipy
+"""
+
+from __future__ import annotations
+
+from contextlib import closing
+import csv
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from app_runtime import SingleInstanceGuard, cleanup_temp_cache_files, setup_runtime_logging
+from assessment_database import AssessmentDatabase
+from assessment_engine.body_map_svg import render_human_body_svg
+from assessment_engine.pdf_report import (
+    _build_chromium_print_cmd,
+    _run_cancellable_process,
+    export_session_pdf_report,
+    render_report_html,
+)
+from assessment_engine.preprocessor import load_trial_csv, smooth_1d
+from detection_wizard_ui import TrialRecorder
+from mat_profile import DEFAULT_MAT_PROFILE, SimulatedMatInterface, upsample_and_gaussian_smooth_2d
+from patient_manager_ui import open_local_file
+from security_utils import (
+    compute_report_integrity_code,
+    mask_sensitive_text,
+    sanitize_filename,
+    validate_hex_color,
+    validate_openable_report_path,
+    validate_patient_form,
+)
+
+
+def _sample_body_parts(override_color: str = "#28a745"):
+    def _part(label: str, fill: str = override_color):
+        return {
+            "label": label,
+            "score": 16.0,
+            "max_score": 20.0,
+            "missing": False,
+            "tier": "good",
+            "tier_label": "良好",
+            "trend_text": "",
+            "detail": "正常",
+            "fill": fill,
+            "stroke": "#2c3e50",
+            "text_color": "#1e7e34",
+        }
+    return {
+        "upper_support": _part("上肢脱手"),
+        "left_thigh": _part("左大腿"),
+        "right_thigh": _part("右大腿"),
+        "left_calf": _part("左小腿"),
+        "right_calf": _part("右小腿"),
+        "left_balance": _part("左平衡"),
+        "right_balance": _part("右平衡"),
+        "dynamic_gait": _part("动态步态"),
+    }
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_filename_sanitization_and_report_path_whitelist(self):
+        self.assertEqual(sanitize_filename("CON"), "_CON")
+        self.assertEqual(sanitize_filename("nul.txt"), "_nul.txt")
+        self.assertEqual(sanitize_filename("COM1"), "_COM1")
+        self.assertNotIn("..", sanitize_filename("../../evil/name<>:?*"))
+        self.assertLessEqual(len(sanitize_filename("张" * 100, max_len=24)), 24)
+        self.assertEqual(sanitize_filename("   ...   "), "患者")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evil_exe = root / "report.exe"
+            evil_bat = root / "run.bat"
+            evil_lnk = root / "shortcut.lnk"
+            good_pdf = root / "report.pdf"
+            for f in (evil_exe, evil_bat, evil_lnk, good_pdf):
+                f.write_bytes(b"dummy")
+
+            for bad in (evil_exe, evil_bat, evil_lnk):
+                with self.assertRaises(ValueError):
+                    validate_openable_report_path(bad)
+                with self.assertRaises(ValueError):
+                    open_local_file(str(bad))
+
+            self.assertEqual(validate_openable_report_path(good_pdf), good_pdf.resolve())
+
+    def test_patient_form_validation_blocks_inf_oversize_and_control_chars(self):
+        good = validate_patient_form(
+            name="  李春\x00\x07 ",
+            gender="男",
+            age_raw="68",
+            height_raw="170.5",
+            weight_raw="65.2",
+            phone_raw="138-1234-5678",
+            notes_raw="复查备注\n第二行\x00",
+        )
+        self.assertEqual(good["name"], "李春")
+        self.assertEqual(good["age"], 68)
+        self.assertEqual(good["height"], 170.5)
+        self.assertEqual(good["notes"], "复查备注\n第二行")
+
+        with self.assertRaises(ValueError):
+            validate_patient_form("李" * 33, "男", "60")
+        with self.assertRaises(ValueError):
+            validate_patient_form("张三", "男", "60", height_raw="inf")
+        with self.assertRaises(ValueError):
+            validate_patient_form("张三", "男", "60", weight_raw="nan")
+        with self.assertRaises(ValueError):
+            validate_patient_form("张三", "男", "60", phone_raw="abc<script>")
+        with self.assertRaises(ValueError):
+            validate_patient_form("张三", "男", "60", notes_raw="备" * 501)
+
+    def test_svg_color_injection_neutralized(self):
+        payload = '#ff0000" onload="alert(1)'
+        self.assertEqual(validate_hex_color(payload, "#e0e0e0"), "#e0e0e0")
+        self.assertEqual(validate_hex_color("#28a745"), "#28a745")
+
+        parts = _sample_body_parts(override_color=payload)
+        svg = render_human_body_svg(parts, 78.5, "较上次 +3.0分")
+        self.assertNotIn("onload=", svg)
+        self.assertNotIn("alert(1)", svg)
+
+    def test_chromium_cmd_flags_cancellable_process_and_no_html_leak(self):
+        cmd = _build_chromium_print_cmd("msedge.exe", "C:/tmp/prof", Path("C:/tmp/out.pdf"), "file:///C:/tmp/in.html")
+        self.assertNotIn("--allow-file-access-from-files", cmd)
+        self.assertIn("--disable-javascript", cmd)
+
+        # 验证取消事件能够立即中止运行中的子进程
+        cancel = threading.Event()
+        timer = threading.Timer(0.15, cancel.set)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(InterruptedError):
+                _run_cancellable_process([sys.executable, "-c", "import time; time.sleep(10)"], timeout_sec=10.0, cancel=cancel)
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+        # 验证默认 keep_html=False 不会在输出目录留下明文 HTML 副本，且校验码存在
+        report_data = {
+            "patient": {"name": "CON", "gender": "男", "age": 70, "height": 170.0, "weight": 65.0},
+            "session": {"id": 1, "session_code": "AS-20261209-1", "visit_number": 1, "created_time": "2026-12-09T12:00:00"},
+            "action_metrics": {},
+            "body_parts": _sample_body_parts(),
+            "dimensions": {
+                "quiet_stand": {
+                    "label": "静立",
+                    "score": 8.0,
+                    "max_score": 10.0,
+                    "ratio": 0.8,
+                    "fill": "#28a745",
+                    "missing": False,
+                },
+            },
+            "total_score": 80.0,
+            "total_norm_status": "正常",
+            "total_norm_css": "normal-value",
+            "total_change_text": "首次基线",
+            "total_change_css": "normal-value",
+            "compared_session": None,
+            "compared_label": "普通人标准",
+            "has_baseline": False,
+            "history_sessions": [],
+            "table_rows": [],
+            "conclusions": ["下肢功能良好"],
+            "recommendations": [{"category": "力量训练", "content": "规律抗阻训练"}],
+        }
+        code = compute_report_integrity_code(report_data)
+        self.assertEqual(len(code), 12)
+        html = render_report_html(report_data)
+        self.assertIn(code, html)
+        self.assertIn("不作为独立临床诊断依据", html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("assessment_engine.pdf_report._find_chromium_executable", return_value=None):
+                pdf_path, html_path = export_session_pdf_report(report_data, output_dir=tmp)
+            self.assertIsNone(html_path)
+            self.assertTrue(Path(pdf_path).is_file())
+            self.assertTrue(Path(pdf_path).name.startswith("_CON-"))
+            self.assertEqual(list(Path(tmp).glob("*.html")), [])
+
+    def test_single_instance_mutex_and_db_audit_and_backup(self):
+        mutex_name = f"Local\\SarcopeniaTestMutex_{os.getpid()}_{time.time_ns()}"
+        g1 = SingleInstanceGuard(mutex_name)
+        g2 = SingleInstanceGuard(mutex_name)
+        try:
+            self.assertTrue(g1.acquire())
+            self.assertFalse(g2.acquire())
+        finally:
+            g1.release()
+        # 释放后新实例应可重新获得锁
+        try:
+            self.assertTrue(g2.acquire())
+        finally:
+            g2.release()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            backup_path = Path(tmp) / "backup" / "copy.db"
+            database = AssessmentDatabase(str(db_path))
+
+            with closing(database._connect()) as conn:
+                busy = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                self.assertGreaterEqual(int(busy), 8000)
+
+            pid = database.add_patient("王阿姨", "女", 72, 158.0, 54.0, "13912345678", "测试")
+            database.update_patient(pid, weight=55.0)
+            sid = database.create_assessment_session(pid)
+            database.save_session_report(sid, str(Path(tmp) / "r.pdf"), None, "普通人标准")
+
+            saved_backup = database.backup_database(backup_path)
+            self.assertTrue(saved_backup.is_file())
+
+            # 验证备份库完整可读
+            with closing(sqlite3.connect(str(saved_backup))) as bconn:
+                cnt = bconn.execute("SELECT count(*) FROM patients WHERE id = ?", (pid,)).fetchone()[0]
+                self.assertEqual(cnt, 1)
+
+            audits = database.get_recent_audit_logs(20)
+            actions = {a["action"] for a in audits}
+            self.assertTrue({"patient_create", "patient_update", "session_create", "report_generate", "db_backup"}.issubset(actions))
+
+    def test_oom_csv_downsampling_disk_guard_and_pure_numpy_smoothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "huge.csv"
+            row_data = json.dumps([0] * 1024, separators=(",", ":"))
+            with csv_path.open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["time", "max", "timestamp", "area", "press", "data"])
+                for i in range(250):
+                    w.writerow([round(i / 45.0, 4), 10, "2026/12/09 12:00:00:000", 5, 50, row_data])
+
+            rec = load_trial_csv(csv_path, max_frames=40)
+            self.assertLessEqual(rec.frame_count, 40)
+            self.assertGreaterEqual(rec.frame_count, 10)
+
+            # 磁盘空间不足拦截测试
+            sim = SimulatedMatInterface(DEFAULT_MAT_PROFILE)
+            recorder = TrialRecorder(
+                path=Path(tmp) / "trial.csv",
+                interface=sim,
+                device_info={"spec_id": DEFAULT_MAT_PROFILE.spec_id, "rotation_deg": 0},
+                trial_meta={"action_code": "quiet_stand"},
+                min_disk_free_mb=999_999_999.0,  # 模拟空间不足
+            )
+            with self.assertRaises(RuntimeError):
+                recorder.start()
+
+        # 纯 NumPy 1D / 2D 平滑验证（无 NaN、保正无振铃）
+        sig = np.concatenate([np.zeros(20), np.ones(40) * 100.0, np.zeros(20)])
+        sm1 = smooth_1d(sig, fps=45.0, cutoff_hz=4.0)
+        self.assertEqual(sm1.shape, sig.shape)
+        self.assertGreater(float(sm1[40]), 95.0)
+
+        mat = np.zeros((32, 32), dtype=np.float32)
+        mat[12:18, 12:18] = 180.0
+        sm2 = upsample_and_gaussian_smooth_2d(mat, 4.5, 8.25, sigma=2.0)
+        self.assertEqual(sm2.shape, (144, 264))
+        self.assertGreaterEqual(float(sm2.min()), 0.0)
+        self.assertGreater(float(sm2.max()), 50.0)
+
+    def test_log_masking_temp_cleanup_and_zero_scipy_imports(self):
+        self.assertEqual(mask_sensitive_text("患者手机13812345678身份证110101195501011234"),
+                         "患者手机138****5678身份证1101**********1234")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp) / "tmp"
+            rep_dir = tmp_dir / "2026-12-09" / "reports"
+            rep_dir.mkdir(parents=True)
+            (rep_dir / "a.pdf").write_bytes(b"%PDF-1.4")
+            (rep_dir / "a.html").write_text("<html>old</html>", encoding="utf-8")
+            (rep_dir / "orphan.part").write_bytes(b"12345")
+
+            removed, freed = cleanup_temp_cache_files(tmp_dir=tmp_dir, updates_dir=Path(tmp) / "updates")
+            self.assertEqual(removed, 2)
+            self.assertGreater(freed, 0)
+            self.assertTrue((rep_dir / "a.pdf").is_file())
+            self.assertFalse((rep_dir / "a.html").exists())
+            self.assertFalse((rep_dir / "orphan.part").exists())
+
+            log_file = setup_runtime_logging(log_dir=Path(tmp) / "logs", filename="mask_test.log")
+            self.assertEqual(log_file.name, "mask_test.log")
+            rt_logger = logging.getLogger("sarcopenia.runtime")
+            rt_logger.info("脱敏校验 13812345678")
+            for h in list(rt_logger.handlers):
+                if getattr(h, "baseFilename", "") == str(log_file.resolve()):
+                    h.flush()
+                    h.close()
+                    rt_logger.removeHandler(h)
+            log_text = log_file.read_text(encoding="utf-8")
+            self.assertIn("138****5678", log_text)
+            self.assertNotIn("13812345678", log_text)
+
+        # 独立子进程验证核心业务全模块零 scipy 导入
+        code = (
+            "import sys; "
+            "import pressure_sensor_ui, detection_wizard_ui, visualization, analysis_job, "
+            "assessment_engine.preprocessor, assessment_engine.report_visuals, assessment_engine.pdf_report; "
+            "assert not any(m == 'scipy' or m.startswith('scipy.') for m in sys.modules), "
+            "[m for m in sys.modules if m.startswith('scipy')]"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

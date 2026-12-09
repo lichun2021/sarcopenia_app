@@ -1,8 +1,16 @@
 /build/SarcopeniaApp
+/build
 /dist
+/Output
 /__pycache__
 *.pyc
-/build
 lower_limb_assessment.db
+sarcopenia_system.db
 *.db-wal
 *.db-shm
+/tmp
+/logs
+/updates
+*.part
+*.bak
+*.log

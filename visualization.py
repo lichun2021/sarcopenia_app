@@ -14,9 +14,8 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import matplotlib.colors as colors
 from PIL import Image, ImageTk
-from scipy import ndimage
 
-from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile
+from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile, upsample_and_gaussian_smooth_2d
 
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei', 'DejaVu Sans', 'Arial Unicode MS']
 plt.rcParams['axes.unicode_minus'] = False
@@ -75,9 +74,8 @@ def smooth_plantar_matrix(
         zoom_r = max(1.0, (height_mm / display_pixel_mm) / max(rows, 1))
         zoom_c = max(1.0, (width_mm / display_pixel_mm) / max(cols, 1))
 
-        upsampled = ndimage.zoom(cleaned, (zoom_r, zoom_c), order=1, mode='nearest')
+        upsampled = upsample_and_gaussian_smooth_2d(cleaned, zoom_r, zoom_c, sigma=smooth_sigma)
         if smooth_sigma > 0:
-            upsampled = ndimage.gaussian_filter(upsampled, sigma=smooth_sigma, mode='nearest')
             sm_peak = float(upsampled.max())
             if sm_peak > 1e-3:
                 upsampled *= (peak / sm_peak)

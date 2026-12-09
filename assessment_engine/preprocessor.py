@@ -25,11 +25,8 @@ from mat_profile import (
     orient_to_body_frame,
 )
 
-try:
-    from scipy.signal import butter, filtfilt
-    _HAS_SCIPY = True
-except Exception:
-    _HAS_SCIPY = False
+MAX_CSV_FILE_BYTES = 30 * 1024 * 1024  # 30 MB
+MAX_CSV_FRAMES = 12000
 
 
 @dataclass
@@ -49,27 +46,19 @@ class TrialRecording:
 
 
 def smooth_1d(values: np.ndarray, fps: float, cutoff_hz: float = 4.0) -> np.ndarray:
-    """对 1D 负荷曲线做零相移低通平滑，滤除毛刺并保留整脚离地/落地的跳变沿。"""
+    """纯 NumPy 零相移高斯加权低通平滑（不依赖 scipy），滤除毛刺并保留整脚离地/落地跳变沿。"""
     arr = np.asarray(values, dtype=np.float64)
     n = arr.size
     if n < 5:
         return arr.copy()
-    if _HAS_SCIPY and fps > cutoff_hz * 2.2 and n >= 15:
-        try:
-            b, a = butter(3, cutoff_hz / (0.5 * fps), btype="low")
-            return filtfilt(b, a, arr)
-        except Exception:
-            pass
-    # 降级：对称滑动平均
-    win = max(3, int(round(fps / max(cutoff_hz * 2.0, 1.0))))
-    if win % 2 == 0:
-        win += 1
-    win = min(win, n if n % 2 == 1 else n - 1)
-    if win < 3:
+    sigma = max(0.8, 0.28 * max(float(fps), 1.0) / max(float(cutoff_hz), 0.5))
+    radius = min(max(1, int(round(2.5 * sigma))), max(1, (n - 1) // 2))
+    if radius < 1:
         return arr.copy()
-    pad = win // 2
-    padded = np.pad(arr, (pad, pad), mode="edge")
-    kernel = np.ones(win, dtype=np.float64) / win
+    x = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (x / sigma) ** 2)
+    kernel /= kernel.sum()
+    padded = np.pad(arr, (radius, radius), mode="edge")
     return np.convolve(padded, kernel, mode="valid")
 
 
@@ -273,9 +262,11 @@ def load_trial_csv(
     mat_rotation_deg: Optional[int] = None,
     profile: Optional[MatHardwareProfile] = None,
     noise_floor: float = 2.0,
+    max_file_bytes: int = MAX_CSV_FILE_BYTES,
+    max_frames: int = MAX_CSV_FRAMES,
 ) -> TrialRecording:
     """
-    读取单个试次的 CSV 文件（兼容伴随 .meta.json 元数据）。
+    读取单个试次的 CSV 文件（兼容伴随 .meta.json 元数据），内置超大文件等步长抽帧防 OOM 保护。
     CSV 列格式：time, max, timestamp, area, press, data
     """
     path = Path(csv_path)
@@ -296,14 +287,25 @@ def load_trial_csv(
     rows = int(meta.get("rows", used_profile.array_rows))
     cols = int(meta.get("cols", used_profile.array_cols))
 
+    # 超大 CSV 预先估算抽帧步长，避免单次读取瞬间耗尽内存
+    file_size = path.stat().st_size
+    stride = 1
+    if max_file_bytes > 0 and file_size > max_file_bytes:
+        stride = max(2, int(np.ceil(file_size / float(max_file_bytes))))
+    cap_frames = max(10, int(max_frames))
+
     times: List[float] = []
     frames: List[np.ndarray] = []
+    valid_row_idx = 0
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             raw_t = row.get("time")
             raw_d = row.get("data")
             if raw_t is None or not raw_d:
+                continue
+            if stride > 1 and (valid_row_idx % stride) != 0:
+                valid_row_idx += 1
                 continue
             try:
                 t_val = float(raw_t)
@@ -317,8 +319,23 @@ def load_trial_csv(
                     rows, cols = used_profile.array_rows, used_profile.array_cols
                 else:
                     continue
+            valid_row_idx += 1
             times.append(t_val)
             frames.append(arr.reshape(rows, cols))
+            # 动态再抽帧，确保内存中累积帧数永远有上界
+            if len(frames) >= cap_frames * 2:
+                times = times[::2]
+                frames = frames[::2]
+                stride *= 2
+
+    if len(frames) > cap_frames:
+        idx = np.linspace(0, len(frames) - 1, cap_frames, dtype=int)
+        times = [times[i] for i in idx]
+        frames = [frames[i] for i in idx]
+        meta["downsampled_to_frames"] = cap_frames
+
+    if stride > 1:
+        meta["downsampled_stride"] = stride
 
     if len(frames) < 2:
         raise ValueError(f"试次文件有效压力帧不足（仅 {len(frames)} 帧）：{path.name}")

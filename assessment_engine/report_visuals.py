@@ -20,7 +20,6 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.patches import Ellipse
 import numpy as np
-from scipy import ndimage
 
 from assessment_protocol import (
     ACTION_HEEL_RAISE,
@@ -39,7 +38,7 @@ from assessment_engine.preprocessor import (
     find_left_right_split_col,
     load_trial_csv,
 )
-from mat_profile import FACING_AWAY_CHAIR
+from mat_profile import FACING_AWAY_CHAIR, upsample_and_gaussian_smooth_2d
 
 matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "SimSun", "DejaVu Sans"]
 matplotlib.rcParams["axes.unicode_minus"] = False
@@ -81,8 +80,7 @@ def _smooth_physical(mat: np.ndarray, row_pitch_mm: float, col_pitch_mm: float, 
     h, w = cleaned.shape
     zr = max(1.0, (h * max(row_pitch_mm, 10.0) / px_mm) / max(h, 1))
     zc = max(1.0, (w * max(col_pitch_mm, 10.0) / px_mm) / max(w, 1))
-    up = ndimage.zoom(cleaned, (zr, zc), order=1, mode="nearest")
-    up = ndimage.gaussian_filter(up, sigma=2.0, mode="nearest")
+    up = upsample_and_gaussian_smooth_2d(cleaned, zr, zc, sigma=2.0)
     sm_peak = float(up.max())
     if sm_peak > 1e-3:
         up *= (peak / sm_peak)

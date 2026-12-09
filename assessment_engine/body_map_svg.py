@@ -17,10 +17,12 @@ from __future__ import annotations
 from html import escape
 from typing import Any, Dict
 
+from security_utils import validate_hex_color
+
 
 def _style_attrs(part: Dict[str, Any], opacity: float = 0.88) -> str:
-    fill = part.get("fill", "#e0e0e0")
-    stroke = part.get("stroke", "#7f8c8d")
+    fill = validate_hex_color(part.get("fill"), "#e0e0e0")
+    stroke = validate_hex_color(part.get("stroke"), "#7f8c8d")
     if part.get("missing") or part.get("tier") == "missing":
         return f'fill="{fill}" fill-opacity="0.75" stroke="{stroke}" stroke-width="1.8" stroke-dasharray="5,3"'
     return f'fill="{fill}" fill-opacity="{opacity}" stroke="{stroke}" stroke-width="1.6"'
@@ -34,9 +36,8 @@ def _callout_card(x: int, y: int, w: int, h: int, part: Dict[str, Any], align_ri
     tier_label = "缺失(0分)" if missing else escape(str(part.get("tier_label") or _tier_cn(part.get("tier", ""))))
     trend = escape(str(part.get("trend_text", "")))
     detail = escape(str(part.get("detail", "")))
-    stroke = part.get("stroke", "#999999")
-    accent = part.get("fill", "#e0e0e0")
-    text_col = part.get("text_color", "#333333")
+    accent = validate_hex_color(part.get("fill"), "#e0e0e0")
+    text_col = validate_hex_color(part.get("text_color"), "#333333")
 
     if missing:
         score_line = f"0.0 / {max_s:.0f} 分  {trend}（0分）" if trend else f"0.0 / {max_s:.0f} 分（{tier_label}）"
@@ -75,6 +76,10 @@ def render_human_body_svg(body_parts: Dict[str, Dict[str, Any]], total_score: fl
     l_bal = body_parts["left_balance"]
     r_bal = body_parts["right_balance"]
     gait = body_parts["dynamic_gait"]
+
+    l_bal_fill = validate_hex_color(l_bal.get("fill"), "#e0e0e0")
+    r_bal_fill = validate_hex_color(r_bal.get("fill"), "#e0e0e0")
+    gait_fill = validate_hex_color(gait.get("fill"), "#e0e0e0")
 
     # 总分徽章颜色
     if total_score >= 80.0:
@@ -129,16 +134,16 @@ def render_human_body_svg(body_parts: Dict[str, Dict[str, Any]], total_score: fl
 
     <!-- 左右静态平衡稳定弧环（环绕左右髋/下肢外侧，对应【单腿站立】） -->
     <path d="M 301 196 A 52 52 0 0 0 296 296"
-          fill="none" stroke="{l_bal['fill']}" stroke-width="6"
+          fill="none" stroke="{l_bal_fill}" stroke-width="6"
           {'stroke-dasharray="6,4"' if l_bal['missing'] else ''} stroke-linecap="round"/>
     <circle cx="291" cy="246" r="10" {_style_attrs(l_bal, opacity=0.95)}/>
-    <text x="291" y="250" font-size="9" font-weight="bold" fill="{' #555' if l_bal['missing'] else '#fff'}" text-anchor="middle">平</text>
+    <text x="291" y="250" font-size="9" font-weight="bold" fill="{'#555555' if l_bal['missing'] else '#ffffff'}" text-anchor="middle">平</text>
 
     <path d="M 379 196 A 52 52 0 0 1 384 296"
-          fill="none" stroke="{r_bal['fill']}" stroke-width="6"
+          fill="none" stroke="{r_bal_fill}" stroke-width="6"
           {'stroke-dasharray="6,4"' if r_bal['missing'] else ''} stroke-linecap="round"/>
     <circle cx="389" cy="246" r="10" {_style_attrs(r_bal, opacity=0.95)}/>
-    <text x="389" y="250" font-size="9" font-weight="bold" fill="{' #555' if r_bal['missing'] else '#fff'}" text-anchor="middle">平</text>
+    <text x="389" y="250" font-size="9" font-weight="bold" fill="{'#555555' if r_bal['missing'] else '#ffffff'}" text-anchor="middle">平</text>
 
     <!-- 左大腿（对应【坐站起立左侧肌力】） -->
     <path d="M 314 194 L 337 198 L 335 256 L 314 256 Z"
@@ -202,7 +207,7 @@ def render_human_body_svg(body_parts: Dict[str, Dict[str, Any]], total_score: fl
   <g>
     <rect x="200" y="352" width="280" height="40" rx="4" fill="#ffffff" stroke="#cccccc" stroke-width="1"
           {'stroke-dasharray="4,2"' if gait['missing'] else ''}/>
-    <rect x="200" y="352" width="5" height="40" rx="2" fill="{gait['fill']}"/>
+    <rect x="200" y="352" width="5" height="40" rx="2" fill="{gait_fill}"/>
     <text x="214" y="369" font-size="11.5" font-weight="bold" fill="#222222">
       {escape(gait['label'])}：{"0.0" if gait['missing'] else f"{gait['score']:.1f}"} / {gait['max_score']:.0f} 分（{_tier_cn(gait['tier'])}）{escape(' ' + gait.get('trend_text', ''))}
     </text>

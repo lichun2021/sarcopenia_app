@@ -50,8 +50,9 @@ class AssessmentDatabase:
         self.init_database()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 8000")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
@@ -150,11 +151,63 @@ class AssessmentDatabase:
                     FOREIGN KEY (session_id) REFERENCES assessment_sessions (id) ON DELETE CASCADE
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id INTEGER,
+                    detail TEXT,
+                    created_time TEXT NOT NULL
+                )
+            """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_patients_order ON patients(is_active, updated_time DESC, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_patient ON assessment_sessions(patient_id, created_time DESC, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_date ON assessment_sessions(created_time DESC, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_trials_session ON action_trials(session_id, trial_order)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_session ON session_reports(session_id, created_time DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_time DESC, id DESC)")
+
+    # ==================== 临床操作审计与在线安全备份 ====================
+    def _insert_audit(self, conn: sqlite3.Connection, action: str, entity_type: str,
+                      entity_id: Optional[int] = None, detail: Optional[str] = None) -> None:
+        conn.execute(
+            "INSERT INTO audit_logs (action, entity_type, entity_id, detail, created_time) VALUES (?, ?, ?, ?, ?)",
+            (str(action), str(entity_type), entity_id, detail, datetime.now().isoformat()),
+        )
+
+    def record_audit(self, action: str, entity_type: str,
+                     entity_id: Optional[int] = None, detail: Optional[str] = None) -> None:
+        with closing(self._connect()) as conn, conn:
+            self._insert_audit(conn, action, entity_type, entity_id, detail)
+
+    def get_recent_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def backup_database(self, dest_path: str | Path) -> Path:
+        """使用 SQLite 原生 Online Backup API 执行 WAL 一致性热备份。"""
+        target = Path(dest_path).resolve()
+        source_resolved = Path(self.db_path).resolve()
+        if target == source_resolved:
+            raise ValueError("备份目标路径不能与当前数据库路径相同")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp_target = target.with_name(f"{target.name}.part")
+        temp_target.unlink(missing_ok=True)
+        try:
+            with closing(self._connect()) as src_conn:
+                with closing(sqlite3.connect(str(temp_target), timeout=10.0)) as dst_conn:
+                    src_conn.backup(dst_conn)
+            temp_target.replace(target)
+        except Exception:
+            temp_target.unlink(missing_ok=True)
+            raise
+        self.record_audit("db_backup", "database", None, f"backup -> {target.name}")
+        return target
 
     # ==================== 单张传感垫配置 ====================
     def save_mat_config(self, port: Optional[str], rotation_deg: int = DEFAULT_MAT_PROFILE.default_rotation_deg,
@@ -202,7 +255,9 @@ class AssessmentDatabase:
                 INSERT INTO patients (name, gender, age, height_cm, weight_kg, phone, notes, created_time, updated_time)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (name.strip(), gender, int(age), height, weight, phone, notes, now, now))
-            return int(cur.lastrowid)
+            pid = int(cur.lastrowid)
+            self._insert_audit(conn, "patient_create", "patient", pid, f"gender={gender},age={int(age)}")
+            return pid
 
     def update_patient(self, patient_id: int, **kwargs) -> bool:
         field_map = {
@@ -229,12 +284,17 @@ class AssessmentDatabase:
         values.append(patient_id)
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(f"UPDATE patients SET {', '.join(sets)} WHERE id = ? AND is_active = 1", values)
+            if cur.rowcount > 0:
+                updated_fields = ",".join(sorted(k for k in kwargs if k in field_map))
+                self._insert_audit(conn, "patient_update", "patient", patient_id, f"fields={updated_fields}")
             return cur.rowcount > 0
 
     def delete_patient(self, patient_id: int) -> bool:
         with closing(self._connect()) as conn, conn:
             cur = conn.execute("UPDATE patients SET is_active = 0, updated_time = ? WHERE id = ?",
                                (datetime.now().isoformat(), patient_id))
+            if cur.rowcount > 0:
+                self._insert_audit(conn, "patient_delete", "patient", patient_id, "soft_delete")
             return cur.rowcount > 0
 
     def get_patient_by_id(self, patient_id: int) -> Optional[Dict[str, Any]]:
@@ -318,6 +378,7 @@ class AssessmentDatabase:
                     bp.side, bp.label, bp.facing, int(bp.is_optional), bp.rest_after_sec,
                 ))
             conn.execute("UPDATE patients SET updated_time = ? WHERE id = ?", (now_iso, patient_id))
+            self._insert_audit(conn, "session_create", "session", session_id, f"patient_id={patient_id},visit={visit_number}")
             return session_id
 
     def _hydrate_session(self, row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
@@ -539,6 +600,8 @@ class AssessmentDatabase:
     def delete_session(self, session_id: int) -> bool:
         with closing(self._connect()) as conn, conn:
             cur = conn.execute("DELETE FROM assessment_sessions WHERE id = ?", (session_id,))
+            if cur.rowcount > 0:
+                self._insert_audit(conn, "session_delete", "session", session_id, "hard_delete")
             return cur.rowcount > 0
 
     # ==================== PDF 报告记录 ====================
@@ -560,7 +623,9 @@ class AssessmentDatabase:
                     session_id, compared_session_id, compared_label, pdf_path, html_path, summary_json, created_time
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (session_id, compared_session_id, compared_label, resolved_pdf, resolved_html, _json_dumps(summary), now))
-            return int(cur.lastrowid)
+            rid = int(cur.lastrowid)
+            self._insert_audit(conn, "report_generate", "report", rid, f"session_id={session_id},file={Path(resolved_pdf).name}")
+            return rid
 
     def get_session_reports(self, session_id: int) -> List[Dict[str, Any]]:
         with closing(self._connect()) as conn:

@@ -1,0 +1,4 @@
+# Installed release marker
+# Presence of this file tells SarcopeniaApp to isolate patient database,
+# config.ini, logs and reports under %LOCALAPPDATA%\SarcopeniaApp so that
+# software upgrades and uninstallation never touch clinical records.

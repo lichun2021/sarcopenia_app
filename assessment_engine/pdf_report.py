@@ -21,6 +21,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from typing import Any, Dict, Optional, Tuple
 import uuid
 
@@ -31,6 +33,7 @@ from assessment_engine.trend_charts import (
     render_dimension_comparison_chart,
     render_history_trend_charts,
 )
+from security_utils import compute_report_integrity_code, sanitize_filename
 
 
 REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).from_string("""<!DOCTYPE html>
@@ -712,11 +715,13 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
         <!-- 辅助参考说明与三栏医师签名（绑定防拆页） -->
         <div class="report-footer-block">
             <div class="footnote">
-                <p><strong>【参考指标与说明】</strong>
+                <p><strong>【参考指标、校验指纹与临床免责说明】</strong>
                 {% if sls_cop_note %}{{ sls_cop_note }} {% endif %}
                 本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之真实足底负荷与分布信号，
                 经自动边缘误踩过滤、空垫静默裁切与上/下垫路过脚步清洗后分析生成；
-                五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 防跌倒警戒线参考 Vellas 1997（单侧计时上限 15s）。本结果供康复医师与临床团队辅助制定改良训练方案参考。</p>
+                五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 防跌倒警戒线参考 Vellas 1997（单侧计时上限 15s）。
+                本结果仅作康复评估与下肢功能训练方案辅助参考，不作为独立临床诊断依据。
+                <strong>数据防篡改校验码（SHA-256）：{{ integrity_code }}</strong>。</p>
             </div>
 
             <div class="signature-section">
@@ -793,10 +798,12 @@ def render_report_html(report_data: Dict[str, Any]) -> str:
     eval_date = str(session.get("created_time") or datetime.now().isoformat())[:16].replace("T", " ")
     report_no = session.get("session_code") or f"RS-{uuid.uuid4().hex[:8]}"
     visit_code = str(report_no).split("-")[-1] if "-" in str(report_no) else str(report_no)[-8:]
+    integrity_code = compute_report_integrity_code(report_data)
 
     return REPORT_HTML_TEMPLATE.render(
         report_no=report_no,
         visit_code=visit_code,
+        integrity_code=integrity_code,
         patient=patient,
         eval_date=eval_date,
         visit_number=session.get("visit_number", 1),
@@ -859,45 +866,93 @@ def _find_chromium_executable() -> Optional[str]:
     return None
 
 
-def _convert_html_to_pdf_chromium(html_path: Path, pdf_path: Path, browser_exe: str) -> bool:
+def _build_chromium_print_cmd(
+    browser_exe: str,
+    user_data_dir: str,
+    pdf_path: Path,
+    uri: str,
+    headless_flag: str = "--headless=new",
+) -> list[str]:
+    """构造最小权限无头打印命令行（严禁跨文件访问，彻底禁用 JavaScript）。"""
+    return [
+        browser_exe,
+        headless_flag,
+        "--disable-gpu",
+        "--disable-javascript",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--no-pdf-header-footer",
+        f"--user-data-dir={user_data_dir}",
+        f"--print-to-pdf={str(pdf_path.resolve())}",
+        uri,
+    ]
+
+
+def _run_cancellable_process(
+    cmd: list[str],
+    timeout_sec: float = 45.0,
+    cancel: Optional[threading.Event] = None,
+    creationflags: int = 0,
+) -> int:
+    """运行无头子进程，支持取消事件即时终止与超时强制回收，避免残留孤儿浏览器进程。"""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return int(rc)
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise InterruptedError("已取消生成报告")
+            if time.monotonic() >= deadline:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                return -1
+            time.sleep(0.05)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+
+def _convert_html_to_pdf_chromium(
+    html_path: Path,
+    pdf_path: Path,
+    browser_exe: str,
+    cancel: Optional[threading.Event] = None,
+    timeout_sec: float = 45.0,
+) -> bool:
     """通过无头 Chromium 将本地 HTML 直接打印为矢量 A4 PDF（使用独立临时 Profile，不干扰用户浏览器）。"""
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     uri = html_path.resolve().as_uri()
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
     with tempfile.TemporaryDirectory(prefix="sarc_pdf_profile_") as user_data_dir:
-        cmd = [
-            browser_exe,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--allow-file-access-from-files",
-            "--no-pdf-header-footer",
-            f"--user-data-dir={user_data_dir}",
-            f"--print-to-pdf={str(pdf_path.resolve())}",
-            uri,
-        ]
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=45,
-            creationflags=creationflags,
-        )
-        if proc.returncode == 0 and pdf_path.is_file() and pdf_path.stat().st_size > 1024:
+        cmd = _build_chromium_print_cmd(browser_exe, user_data_dir, pdf_path, uri, "--headless=new")
+        rc = _run_cancellable_process(cmd, timeout_sec=timeout_sec, cancel=cancel, creationflags=creationflags)
+        if rc == 0 and pdf_path.is_file() and pdf_path.stat().st_size > 1024:
             return True
         # 兼容旧版 Edge 不识别 --headless=new 时降级为 --headless
-        cmd[1] = "--headless"
-        proc2 = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=45,
-            creationflags=creationflags,
-        )
-        return proc2.returncode == 0 and pdf_path.is_file() and pdf_path.stat().st_size > 1024
+        cmd2 = _build_chromium_print_cmd(browser_exe, user_data_dir, pdf_path, uri, "--headless")
+        rc2 = _run_cancellable_process(cmd2, timeout_sec=timeout_sec, cancel=cancel, creationflags=creationflags)
+        return rc2 == 0 and pdf_path.is_file() and pdf_path.stat().st_size > 1024
 
 
 def _fallback_reportlab_pdf(report_data: Dict[str, Any], pdf_path: Path) -> bool:
@@ -980,10 +1035,11 @@ def _fallback_reportlab_pdf(report_data: Dict[str, Any], pdf_path: Path) -> bool
 def export_session_pdf_report(
     report_data: Dict[str, Any],
     output_dir: Optional[str | Path] = None,
-    keep_html: bool = True,
+    keep_html: bool = False,
+    cancel: Optional[threading.Event] = None,
 ) -> Tuple[str, Optional[str]]:
     """
-    渲染并导出正式 A4 PDF 报告（同时可选保存离线 HTML 备份）。
+    渲染并导出正式 A4 PDF 报告（商业版默认不落盘保留明文 HTML 副本）。
     返回：(pdf_path_str, html_path_str_or_none)。
     """
     now = datetime.now()
@@ -991,32 +1047,44 @@ def export_session_pdf_report(
     base_dir.mkdir(parents=True, exist_ok=True)
 
     raw_name = str(report_data["patient"].get("name") or "患者")
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(". ")[:48] or "患者"
+    safe_name = sanitize_filename(raw_name, default="患者", max_len=48)
     visit = report_data["session"].get("visit_number", 1)
     stem = f"{safe_name}-第{visit}次评估报告-{now:%Y%m%d_%H%M%S}-{uuid.uuid4().hex[:6]}"
-    html_path = base_dir / f"{stem}.html"
     pdf_path = base_dir / f"{stem}.pdf"
 
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("已取消生成报告")
+
     html_content = render_report_html(report_data)
-    html_path.write_text(html_content, encoding="utf-8")
 
-    pdf_ok = False
-    browser_exe = _find_chromium_executable()
-    if browser_exe:
-        try:
-            pdf_ok = _convert_html_to_pdf_chromium(html_path, pdf_path, browser_exe)
-        except Exception:
-            pdf_ok = False
+    def _render_from_html_file(target_html: Path) -> bool:
+        target_html.write_text(html_content, encoding="utf-8")
+        browser_exe = _find_chromium_executable()
+        if browser_exe:
+            try:
+                if _convert_html_to_pdf_chromium(target_html, pdf_path, browser_exe, cancel=cancel):
+                    return True
+            except InterruptedError:
+                pdf_path.unlink(missing_ok=True)
+                raise
+            except Exception:
+                pass
+        if cancel is not None and cancel.is_set():
+            pdf_path.unlink(missing_ok=True)
+            raise InterruptedError("已取消生成报告")
+        return _fallback_reportlab_pdf(report_data, pdf_path)
 
-    if not pdf_ok:
-        pdf_ok = _fallback_reportlab_pdf(report_data, pdf_path)
+    saved_html: Optional[str] = None
+    if keep_html:
+        html_path = base_dir / f"{stem}.html"
+        pdf_ok = _render_from_html_file(html_path)
+        saved_html = str(html_path.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="sarc_pdf_html_") as html_tmp_dir:
+            temp_html = Path(html_tmp_dir) / f"{stem}.html"
+            pdf_ok = _render_from_html_file(temp_html)
 
     if not pdf_ok:
         raise RuntimeError("PDF 报告导出失败：未能通过 Edge/Chrome 或 ReportLab 生成有效 PDF")
-
-    saved_html = str(html_path.resolve())
-    if not keep_html:
-        html_path.unlink(missing_ok=True)
-        saved_html = None
 
     return str(pdf_path.resolve()), saved_html

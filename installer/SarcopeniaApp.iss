@@ -1,0 +1,127 @@
+﻿; 智能肌少症检测系统 V2.0 — 正式商业交付 Inno Setup 6 安装脚本
+; 特性：
+;   1. 目录版（onedir）解压一次到位，日常启动秒开且极低杀毒软件误报
+;   2. 通过 .installed_mode 标记实现“程序目录与患者数据目录严格分离”
+;      （程序在 {autopf}\SarcopeniaApp，患者数据库/报告在 %LOCALAPPDATA%\SarcopeniaApp）
+;   3. 支持管理员全局安装与医院受限账户当前用户免管理员安装
+;   4. 内置单实例互斥锁检测 + 自动关闭/升级后重启，与内置在线更新器无缝衔接
+
+#ifndef MyAppVersion
+  #define MyAppVersion "2.0.0"
+#endif
+
+#define MyAppName "智能肌少症检测系统"
+#define MyAppEnName "SarcopeniaApp"
+#define MyAppPublisher "肌智神护 AI 平台"
+#define MyAppExeName "SarcopeniaApp.exe"
+#define MyAppId "{{8C4E9A12-5B3D-4F71-9E2A-7D6C3B8F2026}"
+
+[Setup]
+AppId={#MyAppId}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} v{#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={autopf}\{#MyAppEnName}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+AllowNoIcons=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+OutputDir=..\dist\installer
+OutputBaseFilename=SarcopeniaApp_Setup_v{#MyAppVersion}
+SetupIconFile=..\icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName} v{#MyAppVersion}
+Compression=lzma2/max
+SolidCompression=yes
+LZMAUseSeparateProcess=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+WizardStyle=modern
+AppMutex=Global\SarcopeniaApp_SingleInstance_V2,Local\SarcopeniaApp_SingleInstance_V2
+CloseApplications=force
+RestartApplications=yes
+RestartIfNeededByRun=no
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} 正式交付安装程序
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SetupWindowTitle=安装 - %1
+SetupAppTitle=安装程序
+UninstallAppTitle=卸载
+UninstallAppFullTitle=卸载 %1
+ButtonBack=< 上一步(&B)
+ButtonNext=下一步(&N) >
+ButtonInstall=立即安装(&I)
+ButtonOK=确定
+ButtonCancel=取消
+ButtonYes=是(&Y)
+ButtonYesToAll=全是(&A)
+ButtonNo=否(&N)
+ButtonNoToAll=全否(&O)
+ButtonFinish=完成(&F)
+ButtonBrowse=浏览(&R)...
+ButtonWizardBrowse=浏览(&R)...
+ButtonNewFolder=新建文件夹(&M)
+WelcomeLabel1=欢迎使用 [name] 安装向导
+WelcomeLabel2=本向导将在您的计算机上安装 [name/ver]。%n%n• 采用程序与患者数据分离架构，后续覆盖升级不会影响历史患者档案与 PDF 报告。%n• 建议在继续安装前先关闭正在运行的检测软件。
+WizardSelectDir=选择安装位置
+SelectDirDesc=您希望将 [name] 安装到哪个文件夹？
+SelectDirLabel3=安装程序将把 [name] 安装至以下文件夹。
+SelectDirBrowseLabel=若要继续，请点击“下一步”。如需更改安装目录，请点击“浏览”。
+DiskSpaceGBLabel=至少需要 [gb] GB 的可用磁盘空间。
+DiskSpaceMBLabel=至少需要 [mb] MB 的可用磁盘空间。
+WizardSelectTasks=选择附加任务
+SelectTasksDesc=您希望安装程序执行哪些附加任务？
+SelectTasksLabel2=请选择在安装 [name] 时需要执行的附加任务，然后点击“下一步”。
+WizardReady=准备安装
+ReadyLabel1=安装程序已准备好在您的计算机上安装 [name]。
+ReadyLabel2a=点击“立即安装”开始安装，或点击“上一步”修改设置。
+ReadyMemoDir=目标位置：
+ReadyMemoTasks=附加任务：
+WizardInstalling=正在安装
+InstallingLabel=正在安装 [name]，请稍候...
+FinishedHeadingLabel=[name] 安装完成
+FinishedLabelNoIcons=安装程序已在您的计算机上完成 [name] 的安装。
+FinishedLabel=安装程序已在您的计算机上完成 [name] 的安装。您可以通过桌面或开始菜单快捷方式启动程序。
+ClickFinish=点击“完成”退出安装向导。
+ExitSetupTitle=退出安装程序
+ExitSetupMessage=安装尚未完成。如果现在退出，本软件将不会被安装。%n%n确定要退出安装向导吗？
+ConfirmUninstall=确定要彻底卸载 %1 及其程序文件吗？%n（注：为保障临床记录安全，%LOCALAPPDATA%\SarcopeniaApp 下的患者档案数据库与历史 PDF 报告将被完整保留）
+UninstalledAll=%1 已从您的计算机中成功移除。
+StatusExtractFiles=正在释放程序文件...
+StatusCreateIcons=正在创建快捷方式...
+StatusCreateIniEntries=正在写入配置...
+StatusCreateRegistryEntries=正在注册卸载信息...
+StatusRegisterFiles=正在注册组件...
+StatusSavingUninstall=正在保存卸载信息...
+StatusRunProgram=正在完成安装...
+StatusRollback=正在回滚更改...
+
+[CustomMessages]
+AdditionalIcons=快捷方式：
+CreateDesktopIcon=创建桌面快捷方式(&D)
+LaunchProgram=立即启动 %1
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[Files]
+; 打包 PyInstaller onedir 产出的完整目录
+Source: "..\dist\SarcopeniaApp\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 安装模式标记文件：告知客户端严格分离患者数据至 %LOCALAPPDATA%\SarcopeniaApp
+Source: "installed_mode.marker"; DestDir: "{app}"; DestName: ".installed_mode"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
