@@ -254,8 +254,10 @@ def render_stance_diagram_image(
     def foot_palette(which: str):
         if action_code == ACTION_SINGLE_LEG:
             if which == side:
-                return "#28a745", "#14532d", False, None, "撑", "#ffffff"
-            return "#e2e8f0", "#94a3b8", True, None, "抬", "#475569"
+                lbl = "左撑" if which == "LEFT" else "右撑"
+                return "#28a745", "#14532d", False, None, lbl, "#ffffff"
+            lbl = "抬左" if which == "LEFT" else "抬右"
+            return "#e2e8f0", "#94a3b8", True, None, lbl, "#475569"
         if action_code == ACTION_HEEL_RAISE:
             return "#fb923c", "#c2410c", False, "#ea580c", ("左" if which == "LEFT" else "右"), "#ffffff"
         return "#1e88e5", "#0d47a1", False, None, ("左" if which == "LEFT" else "右"), "#ffffff"

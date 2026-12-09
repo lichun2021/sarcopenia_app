@@ -432,25 +432,25 @@ class DetectionWizardDialog:
         )
         self.progress_label.pack(side="right")
 
-        # 5 阶段可视化指示条
+        # 6 步独立可视化指示条（将左脚单腿与右脚单腿明确拆为两步，避免漏看单侧引导）
         stage_bar = ttk.Frame(main_frame, style="Hospital.TFrame")
         stage_bar.pack(fill="x", pady=(0, 5))
-        self.stage_badges: Dict[str, tk.Label] = {}
-        for code in ACTION_ORDER:
-            ad = ACTION_DEFINITIONS[code]
+        self.stage_badges: List[tk.Label] = []
+        for idx, tr in enumerate(self.trials):
+            short_title = self._badge_title_for_trial(idx, tr)
             lbl = tk.Label(
                 stage_bar,
-                text=f"{ad.stage_order}. {ad.short_name}",
+                text=short_title,
                 font=("Microsoft YaHei UI", 9, "bold"),
                 bg="#f1f5f9",
                 fg="#475569",
-                padx=8,
+                padx=6,
                 pady=4,
                 relief="solid",
                 bd=1,
             )
             lbl.pack(side="left", expand=True, fill="x", padx=2)
-            self.stage_badges[code] = lbl
+            self.stage_badges.append(lbl)
 
         self.step_progress = ttk.Progressbar(main_frame, mode="determinate", maximum=max(1, self.total_trials))
         self.step_progress.pack(fill="x", pady=(0, 8))
@@ -697,18 +697,21 @@ class DetectionWizardDialog:
         c.delete("all")
         c.create_image(0, 0, anchor="nw", image=self._stance_photo)
 
+    def _badge_title_for_trial(self, idx: int, tr: Dict[str, Any]) -> str:
+        code = tr["action_code"]
+        if code == ACTION_SINGLE_LEG:
+            side_txt = "左脚单腿" if tr.get("side") == SIDE_LEFT else "右脚单腿"
+            return f"{idx + 1}. {side_txt}"
+        return f"{idx + 1}. {ACTION_DEFINITIONS[code].short_name}"
+
     def _refresh_stage_badges(self):
-        cur_code = self._current_trial()["action_code"]
-        for code in ACTION_ORDER:
-            stage_trials = [t for t in self.trials if t["action_code"] == code]
-            has_done = any(t["status"] == "completed" for t in stage_trials)
-            all_skipped = all(t["status"] == "skipped" for t in stage_trials)
-            badge = self.stage_badges[code]
-            if code == cur_code:
+        for idx, (tr, badge) in enumerate(zip(self.trials, self.stage_badges)):
+            st = tr.get("status", "pending")
+            if idx == self.current_idx:
                 badge.config(bg="#1976d2", fg="#ffffff")
-            elif has_done:
+            elif st == "completed":
                 badge.config(bg="#d4edda", fg="#155724")
-            elif all_skipped:
+            elif st == "skipped":
                 badge.config(bg="#e2e8f0", fg="#64748b")
             else:
                 badge.config(bg="#f1f5f9", fg="#475569")
@@ -723,7 +726,7 @@ class DetectionWizardDialog:
         self.step_progress["value"] = done_count
         self._refresh_stage_badges()
 
-        self.step_title.config(text=f"阶段 {ad.stage_order}：{trial['label']}")
+        self.step_title.config(text=f"第 {self.current_idx + 1} 步：{trial['label']}")
 
         status_styles = {
             "pending": ("待采集", "#e3f2fd", "#1976d2"),
@@ -751,7 +754,24 @@ class DetectionWizardDialog:
 
         self.description_text.config(state="normal")
         self.description_text.delete("1.0", tk.END)
-        self.description_text.insert("1.0", f"{ad.instructions}\n{ad.facing_tip}")
+        if trial["action_code"] == ACTION_SINGLE_LEG:
+            if trial.get("side") == SIDE_LEFT:
+                sls_guide = (
+                    "【当前引导：左脚踩稳垫面，请抬起右脚】\n"
+                    "1. 侧对墙或桌子站在传感垫中央，左脚踩稳，将右脚完全抬离垫面约一拳高（右脚不要靠在左腿上）。\n"
+                    "2. 右脚离地后自动开始计时，最长 15 秒即达标自动结束；坚持不到 15 秒时右脚一落地即自动停表。\n"
+                    "3. 完成左脚后再进入下一步测量右脚；如单侧无法完成可直接跳过。"
+                )
+            else:
+                sls_guide = (
+                    "【当前引导：右脚踩稳垫面，请抬起左脚】\n"
+                    "1. 侧对墙或桌子站在传感垫中央，右脚踩稳，将左脚完全抬离垫面约一拳高（左脚不要靠在右腿上）。\n"
+                    "2. 左脚离地后自动开始计时，最长 15 秒即达标自动结束；坚持不到 15 秒时左脚一落地即自动停表。\n"
+                    "3. 如单侧无法完成可直接跳过。"
+                )
+            self.description_text.insert("1.0", f"{sls_guide}\n{ad.facing_tip}")
+        else:
+            self.description_text.insert("1.0", f"{ad.instructions}\n{ad.facing_tip}")
         self.description_text.config(state="disabled")
         self.safety_label.config(text=f"⚠️ {ad.safety_tip}")
 
@@ -1103,16 +1123,21 @@ class DetectionWizardDialog:
 
         # ---- 单腿站立实时提示与触地自动停表 ----
         if trial["action_code"] == ACTION_SINGLE_LEG:
+            sup_cn = "左脚" if trial.get("side") == SIDE_LEFT else "右脚"
+            lift_cn = "右脚" if trial.get("side") == SIDE_LEFT else "左脚"
             if snap["sls_lifted"]:
                 self.status_label.config(
-                    text=f"🟢 单腿保持中：{snap['sls_hold_sec']:.1f} 秒（满 {ad.target_duration_sec}s 即达标，落脚自动停表）",
+                    text=f"🟢 {sup_cn}单腿保持中（{lift_cn}已离地）：{snap['sls_hold_sec']:.1f} 秒（满 {ad.target_duration_sec}s 即达标，落脚自动停表）",
                     fg="#28a745",
                 )
                 if snap["sls_auto_touchdown"] or snap["sls_hold_sec"] >= ad.target_duration_sec:
                     self.finish_current_trial(automatic=True)
                     return
             else:
-                self.status_label.config(text="🔴 请抬起非支撑脚离开垫面（离地起表，坚持不到 15s 落脚即自动停表）...", fg="#d32f2f")
+                self.status_label.config(
+                    text=f"🔴 请【{sup_cn}踩稳】，抬起【{lift_cn}】离开垫面（离地起表，{lift_cn}落地即停）...",
+                    fg="#d32f2f",
+                )
             # 单腿站立预留最多 15s 站稳准备缓冲，避免准备几秒就把 15s 保持时间提前截断
             if elapsed >= ad.target_duration_sec + 15:
                 self.finish_current_trial(automatic=True)
@@ -1219,16 +1244,36 @@ class DetectionWizardDialog:
                 self.trials = self.db.get_session_trials(self.session_info["id"])
                 self.update_trial_view()
 
-                # 自动推进逻辑：有休息间隔时自动翻到下一遍并开启休息倒计时
+                # 自动推进逻辑：单腿站立若保持过短(<2.0s，疑似误触/刚上垫落脚)则停留本步提醒重测或手动下一项，绝不悄悄跳过左脚
                 rest_sec = int(trial.get("rest_after_sec") or 0)
                 if self.current_idx < self.total_trials - 1:
                     next_trial = self.trials[self.current_idx + 1]
-                    if rest_sec > 0 and next_trial["action_code"] == trial["action_code"]:
+                    is_short_sls = (
+                        trial["action_code"] == ACTION_SINGLE_LEG
+                        and float(metrics.get("hold_time_sec") or 0.0) < 2.0
+                    )
+                    if is_short_sls:
+                        sup_cn = "左脚" if trial.get("side") == SIDE_LEFT else "右脚"
+                        hold_s = float(metrics.get("hold_time_sec") or 0.0)
+                        self.status_label.config(
+                            text=f"⚠️ {sup_cn}单腿仅保持 {hold_s:.1f}s（可点【🔄 重测此项】重测，或点【下一项 ▶️】继续）",
+                            fg="#d48806",
+                        )
+                    elif rest_sec > 0 and next_trial["action_code"] == trial["action_code"]:
                         self.current_idx += 1
                         self.update_trial_view()
                         self._start_rest_timer(rest_sec)
                     elif automatic:
-                        self._schedule(600, self.next_trial)
+                        def _advance_with_banner():
+                            prev_label = trial["label"]
+                            self.next_trial()
+                            if self.dialog and self.dialog.winfo_exists():
+                                cur_t = self._current_trial()
+                                self.status_label.config(
+                                    text=f"✅ 上一项已完成 → 当前请准备【{cur_t['label']}】",
+                                    fg="#1976d2",
+                                )
+                        self._schedule(1200, _advance_with_banner)
                 else:
                     if messagebox.askyesno("全部试次完成", "所有评估试次已完成！是否立即结束评估并生成 PDF 报告？", parent=self.dialog):
                         self.finish_assessment_now()

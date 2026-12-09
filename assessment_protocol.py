@@ -203,8 +203,8 @@ def build_session_trial_plan() -> List[TrialBlueprint]:
         TrialBlueprint(1, 0, ACTION_QUIET_STAND, 1, SIDE_BOTH, "静立称重（10秒）", FACING_AWAY_CHAIR, False, 0),
         TrialBlueprint(2, 1, ACTION_SIT_TO_STAND, 1, SIDE_BOTH, "坐站起立（5次）", FACING_AWAY_CHAIR, False, 0),
         TrialBlueprint(3, 2, ACTION_HEEL_RAISE, 1, SIDE_BOTH, "提踵（10次）", FACING_WALL, False, 0),
-        TrialBlueprint(4, 3, ACTION_SINGLE_LEG, 1, SIDE_LEFT, "单腿站立 · 左脚支撑", FACING_AWAY_CHAIR, False, 0),
-        TrialBlueprint(5, 3, ACTION_SINGLE_LEG, 1, SIDE_RIGHT, "单腿站立 · 右脚支撑", FACING_AWAY_CHAIR, False, 0),
+        TrialBlueprint(4, 3, ACTION_SINGLE_LEG, 1, SIDE_LEFT, "单腿站立 · 左脚支撑（抬起右脚）", FACING_AWAY_CHAIR, False, 0),
+        TrialBlueprint(5, 3, ACTION_SINGLE_LEG, 1, SIDE_RIGHT, "单腿站立 · 右脚支撑（抬起左脚）", FACING_AWAY_CHAIR, False, 0),
         TrialBlueprint(6, 4, ACTION_STEPPING, 1, SIDE_BOTH, "原地踏步（30秒）", FACING_AWAY_CHAIR, False, 0),
     ]
 
