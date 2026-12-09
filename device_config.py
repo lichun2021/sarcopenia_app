@@ -313,7 +313,7 @@ class DeviceConfigDialog:
                         self.update_queue.put(("status", (dev, "已连接")))
                         continue
                     ok = probe_mat_port(dev, profile=DEFAULT_MAT_PROFILE)
-                    self.update_queue.put(("status", (dev, "检测到 JQGY-YL-295 数据" if ok else "无有效帧")))
+                    self.update_queue.put(("status", (dev, "检测到传感垫数据" if ok else "无有效帧")))
             except Exception as exc:
                 self.update_queue.put(("error", str(exc)))
 
@@ -336,7 +336,7 @@ class DeviceConfigDialog:
                     dev, st = data
                     self.port_status[dev] = st
                     self._refresh_port_combo()
-                    if st in ("检测到 JQGY-YL-295 数据", "已连接") and not self.port_var.get():
+                    if st in ("检测到传感垫数据", "已连接") and not self.port_var.get():
                         self.port_var.set(f"{dev} ({st})")
                 elif kind == "error":
                     self.scan_status_label.config(text=f"❌ 串口扫描失败: {data}", foreground="#dc3545")
@@ -360,7 +360,7 @@ class DeviceConfigDialog:
             self.port_var.set(matched_display)
         elif items and not current_dev:
             # 优先选中检测到数据流的端口
-            preferred = next((it for it in items if "检测到 JQGY-YL-295 数据" in it or "已连接" in it), items[0])
+            preferred = next((it for it in items if "检测到传感垫数据" in it or "已连接" in it), items[0])
             self.port_var.set(preferred)
 
     def _on_save(self):

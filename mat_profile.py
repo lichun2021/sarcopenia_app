@@ -81,7 +81,7 @@ class MatHardwareProfile:
 # 规格书确认的默认单张大垫规格（实测 32 行 = 1650mm 长边，32 列 = 900mm 宽边）
 DEFAULT_MAT_PROFILE = MatHardwareProfile(
     spec_id="jqgy_yl_295",
-    display_name="1024 步道传感垫 (JQGY-YL-295, 1650×900mm)",
+    display_name="足底压力传感垫 (1650×900mm)",
     model_code="JQGY-YL-295",
     physical_length_mm=1650.0,
     physical_width_mm=900.0,

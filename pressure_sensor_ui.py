@@ -401,7 +401,7 @@ class ProtocolGuideDialog:
         pills = tk.Frame(header, bg="#f0f7ff")
         pills.pack(fill="x", pady=(8, 0))
         for text, bg, fg in (
-            ("单张 JQGY-YL-295 传感垫", "#e3f2fd", "#1565c0"),
+            ("足底压力传感垫 (1650×900mm)", "#e3f2fd", "#1565c0"),
             ("共 6 步 · 每项测 1 遍", "#e8f5e9", "#2e7d32"),
             ("全程约 5 分钟", "#fff3e0", "#e65100"),
             ("7 维度满分 100 分", "#ede7f6", "#5e35b1"),
@@ -709,7 +709,7 @@ class PressureSensorUI:
 
         ttk.Label(control_frame, text="传感垫:", style="Hospital.TLabel").grid(row=0, column=0, padx=(0, 5))
         self.mat_status_label = tk.Label(
-            control_frame, text="JQGY-YL-295 (未配置)", bg="#ffffff", fg="#dc3545",
+            control_frame, text="足底压力传感垫 (未配置)", bg="#ffffff", fg="#dc3545",
             font=("Microsoft YaHei UI", 9 if sw <= 1366 else 10, "bold"),
         )
         self.mat_status_label.grid(row=0, column=1, padx=(0, 10))
@@ -759,7 +759,7 @@ class PressureSensorUI:
         content_frame.rowconfigure(0, weight=1)
 
         self.plot_frame = ttk.LabelFrame(
-            content_frame, text="压力传感器热力图 (JQGY-YL-295 · 1650×900mm)",
+            content_frame, text="足底压力实时热力图 (1650×900mm)",
             padding=8 if sw <= 1366 else 12, style="Hospital.TLabelframe",
         )
         self.plot_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10 if sw <= 1366 else 14))
@@ -832,7 +832,7 @@ class PressureSensorUI:
     def _stage1_show_window(self):
         self.root.deiconify()
         setup_fullscreen(self.root, "智能肌少症检测系统")
-        self.add_log("智能肌少症检测系统 V2.0 已启动（JQGY-YL-295 单垫 + 7 维度 100 分 + 双标准 PDF 报告）")
+        self.add_log("智能肌少症检测系统 V2.0 已启动（足底压力评估 + 7 维度 100 分 + 双标准 PDF 报告）")
         self.root.after(200, self._load_initial_device_config)
 
     def _load_initial_device_config(self):
@@ -840,8 +840,8 @@ class PressureSensorUI:
         if configs:
             self._apply_device_config(configs)
         else:
-            self.status_bar.config(text="🔍 正在自动识别 JQGY-YL-295 传感垫...")
-            self.add_log("首次启动，正在自动扫描 COM 端口识别 JQGY-YL-295 传感垫...")
+            self.status_bar.config(text="🔍 正在自动识别足底压力传感垫...")
+            self.add_log("首次启动，正在自动扫描 COM 端口识别传感垫...")
             self._trigger_auto_discover(reason="启动自动识别")
         self._schedule_hotplug_watch()
 
@@ -865,7 +865,7 @@ class PressureSensorUI:
                 self.device_connection_state = "disconnected"
                 if self.visualizer:
                     self.visualizer.set_connection_state(False)
-                self.mat_status_label.config(text="JQGY-YL-295 (已断开)", fg="#dc3545")
+                self.mat_status_label.config(text="足底压力传感垫 (已断开)", fg="#dc3545")
                 self.status_bar.config(text="⚠️ 传感垫已断开，正在等待重新插拔...")
                 self.add_log("检测到传感垫连接已断开，重新插入后将自动重连。")
 
@@ -913,7 +913,7 @@ class PressureSensorUI:
                     port=found, rotation_deg=saved_rot,
                     spec_id=self.profile.spec_id, is_simulated=False,
                 )
-                self.add_log(f"{reason}成功：发现 JQGY-YL-295 传感垫 ({found})，正在自动连接...")
+                self.add_log(f"{reason}成功：发现足底压力传感垫 ({found})，正在自动连接...")
                 self._apply_device_config(read_device_config(database=self.db))
             elif not self.device_manager.get_current_device_info():
                 self.status_bar.config(text="⚠️ 未检测到传感垫（插上 USB 后将自动识别连接，也可在【设备配置】中手动选择 COM 口）")
@@ -923,7 +923,7 @@ class PressureSensorUI:
 
     def _format_mat_badge(self, mode_tag: str, rot: int) -> str:
         suffix = " · 翻转180°" if (rot % 360) == 180 else ""
-        return f"JQGY-YL-295 ({mode_tag}{suffix})"
+        return f"足底压力传感垫 ({mode_tag}{suffix})"
 
     def _apply_device_config(self, configs: Dict[str, Any]):
         self.device_manager.setup_devices(configs)
@@ -1020,7 +1020,7 @@ class PressureSensorUI:
                 self.visualizer.set_connection_state(False)
             if info.get("port"):
                 self._last_failed_ports[info["port"]] = time.monotonic()
-            self.mat_status_label.config(text="JQGY-YL-295 (未连接)", fg="#dc3545")
+            self.mat_status_label.config(text="足底压力传感垫 (未连接)", fg="#dc3545")
             self.status_bar.config(text=f"❌ 传感垫连接失败：{self.device_connection_error}（将自动搜索可用端口）")
             self.add_log(f"传感垫连接失败：{self.device_connection_error}")
             # 若原配置 COM 口失效（如换了 USB 口导致 COM 号变化），立刻自动搜索其他端口
@@ -1120,7 +1120,7 @@ class PressureSensorUI:
                 return
 
         if not self.device_manager.get_current_device_info():
-            if messagebox.askyesno("未配置传感垫", "尚未配置 JQGY-YL-295 传感垫，是否现在打开配置窗口？"):
+            if messagebox.askyesno("未配置传感垫", "尚未配置足底压力传感垫，是否现在打开配置窗口？"):
                 self.show_device_config()
             if not self.device_manager.get_current_device_info():
                 return

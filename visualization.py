@@ -304,12 +304,12 @@ class HeatmapVisualizer:
         """使用原生 Tk 顶栏实时显示数值，避免每帧触发 Matplotlib 全图中文字体重新排版（省去 ~40ms/帧）。"""
         if statistics:
             title = (
-                f"{self.profile.model_code} ({self.array_rows}×{self.array_cols})  |  "
+                f"足底压力分布  |  "
                 f"峰值: {statistics['max_value']}   总负荷: {statistics['sum_value']}   "
                 f"左/右: {statistics.get('left_ratio', 0.0):.1f}% / {statistics.get('right_ratio', 0.0):.1f}%"
             )
         else:
-            title = f"{self.profile.model_code} ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm) - 等待数据"
+            title = f"足底压力分布 ({self.profile.physical_length_mm:.0f}×{self.profile.physical_width_mm:.0f} mm) - 等待数据"
         if self._live_header_var is not None:
             self._live_header_var.set(title)
 

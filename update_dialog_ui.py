@@ -137,7 +137,7 @@ class UpdateDialog:
         tk.Label(
             self._root,
             text=(
-                "适配硬件：JQGY-YL-295 步道传感垫（1650×900mm，32×32，45Hz）\n"
+                "适配设备：柔性足底压力传感垫（1650×900mm，45Hz）\n"
                 "核心特性：0+4 动作评估 · 7 维度 100 分 · 双标准对比 · 离线医疗 PDF 报告"
             ),
             font=("Microsoft YaHei UI", 8),

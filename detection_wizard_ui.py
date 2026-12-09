@@ -910,7 +910,7 @@ class DetectionWizardDialog:
 
         configured = self._is_mat_configured()
         self.device_label.config(
-            text=f"{'✅' if configured else '❌'} JQGY-YL-295 单垫（1650×900）",
+            text=f"{'✅' if configured else '❌'} 足底压力传感垫（1650×900）",
             foreground="#28a745" if configured else "#dc3545",
         )
         dur_hint = f"{ad.target_duration_sec}秒" + (" 自动结束" if ad.auto_finish_on_time else " 上限 / 满次可结束")
@@ -1084,7 +1084,7 @@ class DetectionWizardDialog:
                 return
 
         if not self._is_mat_configured():
-            messagebox.showwarning("设备未配置", "请先在主界面配置 JQGY-YL-295 传感垫。", parent=self.dialog)
+            messagebox.showwarning("设备未配置", "请先在主界面配置足底压力传感垫。", parent=self.dialog)
             return
 
         self._cancel_rest_timer()
@@ -1169,7 +1169,7 @@ class DetectionWizardDialog:
         self.skip_btn.config(state="disabled")
         self.retry_btn.config(state="disabled")
         self._set_trial_options_locked(True)
-        self.data_info_label.config(text="📡 正在以 45 Hz 记录 JQGY-YL-295 压力矩阵帧...")
+        self.data_info_label.config(text="📡 正在以 45 Hz 实时采集足底压力数据...")
         self._timer_tick()
 
     def _device_lost(self) -> bool:
@@ -1541,4 +1541,4 @@ class DetectionWizardDialog:
 
     def check_initial_device_status(self):
         if not self._is_mat_configured():
-            messagebox.showwarning("设备未配置", "请先在主界面配置 JQGY-YL-295 传感垫后再开始采集。", parent=self.dialog)
+            messagebox.showwarning("设备未配置", "请先在主界面配置足底压力传感垫后再开始采集。", parent=self.dialog)

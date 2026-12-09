@@ -718,7 +718,7 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             <div class="footnote">
                 <p><strong>【参考指标、校验指纹与临床免责说明】</strong>
                 {% if sls_cop_note %}{{ sls_cop_note }} {% endif %}
-                本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之真实足底负荷与分布信号，
+                本报告基于柔性纤维足底压力传感垫（1650×900mm，45Hz）采集之真实足底负荷与分布信号，
                 经自动边缘误踩过滤、空垫静默裁切与上/下垫路过脚步清洗后分析生成；
                 五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 防跌倒警戒线参考 Vellas 1997（单侧计时上限 15s）。
                 本结果仅作康复评估与下肢功能训练方案辅助参考，不作为独立临床诊断依据。
