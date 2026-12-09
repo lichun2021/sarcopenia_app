@@ -177,9 +177,10 @@ class DesktopWorkflowTests(unittest.TestCase):
                     dw = wiz.dialog.winfo_width()
                     dh = wiz.dialog.winfo_height()
                     rx0, ry0 = wiz.dialog.winfo_rootx(), wiz.dialog.winfo_rooty()
-                    # 已移除红色急停按钮、180° 翻转按钮与热力图中心 COP 蓝点
+                    # 已移除红色急停按钮、180° 翻转按钮、热力图视图切换按钮与中心 COP 蓝点
                     self.assertFalse(hasattr(wiz, "abort_btn"))
                     self.assertFalse(hasattr(wiz, "hm_flip_btn"))
+                    self.assertFalse(hasattr(wiz, "hm_smooth_btn"))
                     self.assertFalse(hasattr(wiz.live_heatmap, "_cop_inner_id"))
 
                     # 严格断言：采集状态提示、时间行、进度条、质检栏、热力图、站姿图示与底部按钮均绝不被裁切
@@ -191,7 +192,6 @@ class DesktopWorkflowTests(unittest.TestCase):
                         wiz.time_progress,
                         wiz.data_info_label,
                         wiz.live_heatmap.canvas,
-                        wiz.hm_smooth_btn,
                         wiz.stance_canvas,
                         wiz.facing_short_rb,
                         wiz.facing_wall_rb,
@@ -213,7 +213,7 @@ class DesktopWorkflowTests(unittest.TestCase):
                     self.assertEqual(str(wiz.facing_short_rb.cget("state")), "normal")
                     self.assertEqual(str(wiz.facing_wall_rb.cget("state")), "normal")
 
-                    # 验证内嵌实时热力图可高速渲染足底压力帧并切换平滑/网格模式
+                    # 验证内嵌实时热力图可高速渲染足底压力帧（商业版固定高清平滑，不再暴露切换按钮）
                     foot_frame = synthesize_foot_frame(140, 180, 130, 175)
                     t0 = time.perf_counter()
                     wiz.live_heatmap.update_data(
@@ -224,10 +224,8 @@ class DesktopWorkflowTests(unittest.TestCase):
                     render_ms = (time.perf_counter() - t0) * 1000.0
                     self.assertLess(render_ms, 80.0, f"内嵌热力图单帧渲染过慢: {render_ms:.1f}ms")
                     self.assertTrue(wiz.live_heatmap.is_connected)
-                    wiz._toggle_wizard_smoothing()
-                    self.assertFalse(wiz.live_heatmap.enable_smoothing)
-                    wiz._toggle_wizard_smoothing()
                     self.assertTrue(wiz.live_heatmap.enable_smoothing)
+                    self.assertFalse(hasattr(wiz, "_toggle_wizard_smoothing"))
 
                     exp_sw, exp_sh = wiz._stance_size
                     for idx in range(6):

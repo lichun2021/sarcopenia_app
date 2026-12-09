@@ -4,7 +4,7 @@
 单张大尺寸压力传感垫（JQGY-YL-295）设备连接配置、方向旋转设置与后台连接工作线程。
 
 保留原有医院蓝白对话框风格与可靠的 DeviceConnectionWorker 线程切换机制，
-简化为单张大垫直连（支持真实 COM 口自动扫描验证 + 内置 45 Hz 模拟传感垫模式）。
+简化为单张大垫真实 COM 口自动扫描与直连配置。
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Dict, List, Optional
 
 from assessment_database import AssessmentDatabase, assessment_db
-from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile, SimulatedMatInterface, get_mat_profile
+from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile, get_mat_profile
 from serial_interface import SerialInterface, probe_mat_port
 from window_manager import WindowLevel, WindowManager
 
@@ -131,7 +131,9 @@ class DeviceConnectionWorker:
                         if self._generation != generation:
                             continue
                     if target is not None and active is None:
-                        port_arg = ports[0] if ports else "SIM_MAT"
+                        if not ports or not str(ports[0]).strip():
+                            raise OSError("未配置可用的 COM 端口，请先在【设备配置】中选择传感垫串口")
+                        port_arg = str(ports[0]).strip()
                         if not target.connect(port_arg):
                             raise OSError(getattr(target, "last_error", None) or "传感垫连接失败")
                         active = target
@@ -160,7 +162,7 @@ class DeviceManager:
         self.serial_interfaces: Dict[str, Any] = {}
 
     def setup_devices(self, device_configs: Dict[str, Dict[str, Any]]):
-        """设置单张传感垫配置并按是否模拟模式实例化采集接口。"""
+        """设置单张传感垫配置并实例化真实串口采集接口。"""
         # 清理旧接口
         for iface in list(self.serial_interfaces.values()):
             try:
@@ -172,10 +174,7 @@ class DeviceManager:
         for device_id, config in self.devices.items():
             profile = get_mat_profile(config.get("spec_id"))
             self.profile = profile
-            if config.get("is_simulated"):
-                self.serial_interfaces[device_id] = SimulatedMatInterface(profile=profile)
-            else:
-                self.serial_interfaces[device_id] = SerialInterface(profile=profile)
+            self.serial_interfaces[device_id] = SerialInterface(profile=profile)
         self.current_device = next(iter(self.devices), None)
 
     def get_current_device_info(self) -> Optional[Dict[str, Any]]:
@@ -221,7 +220,7 @@ class DeviceConfigDialog:
 
     def show_dialog(self) -> Optional[Dict[str, Any]]:
         self.dialog = WindowManager.create_managed_window(
-            self.parent, WindowLevel.DIALOG, "传感垫连接配置 (JQGY-YL-295)", (620, 410)
+            self.parent, WindowLevel.DIALOG, "传感垫连接配置 (JQGY-YL-295)", (600, 365)
         )
         self.dialog.withdraw()
         self.dialog.transient(self.parent)
@@ -264,17 +263,9 @@ class DeviceConfigDialog:
             foreground="#2c3e50",
         ).pack(anchor="w")
 
-        # 连接方式与端口选择
+        # 串口连接设置（正式商业版直连真实 COM 传感垫）
         conn_frame = ttk.LabelFrame(root_frame, text="连接设置", padding=12)
         conn_frame.pack(fill="x", pady=(0, 12))
-
-        self.mode_var = tk.StringVar(value="serial")
-        mode_row = ttk.Frame(conn_frame)
-        mode_row.pack(fill="x", pady=(0, 10))
-        ttk.Radiobutton(mode_row, text="🔌 真实串口传感垫（COM 口）", variable=self.mode_var,
-                        value="serial", command=self._on_mode_change).pack(side="left", padx=(0, 20))
-        ttk.Radiobutton(mode_row, text="🧪 内置模拟传感垫（45 Hz 演示/离线联调）", variable=self.mode_var,
-                        value="sim", command=self._on_mode_change).pack(side="left")
 
         port_row = ttk.Frame(conn_frame)
         port_row.pack(fill="x", pady=(0, 6))
@@ -306,21 +297,13 @@ class DeviceConfigDialog:
         ttk.Button(btn_row, text="❌ 取消", command=self._on_close).pack(side="right", padx=(10, 0))
         ttk.Button(btn_row, text="✅ 保存并连接", command=self._on_save, style="Success.TButton").pack(side="right")
 
-    def _on_mode_change(self):
-        is_sim = self.mode_var.get() == "sim"
-        self.port_combo.config(state="disabled" if is_sim else "readonly")
-
     def _load_saved_to_ui(self):
         cfg = self.db.get_mat_config()
-        if not cfg:
+        if not cfg or cfg.get("is_simulated"):
             return
-        if cfg.get("is_simulated"):
-            self.mode_var.set("sim")
-        else:
-            self.mode_var.set("serial")
-            if cfg.get("port"):
-                self.port_var.set(cfg["port"])
-        self._on_mode_change()
+        saved_port = str(cfg.get("port") or "").strip()
+        if saved_port and saved_port.upper() != "SIM_MAT":
+            self.port_var.set(saved_port)
 
     def _start_scan(self):
         self._stop_probes.clear()
@@ -356,7 +339,7 @@ class DeviceConfigDialog:
                     if data:
                         self.scan_status_label.config(text=f"✅ 发现 {len(data)} 个 COM 端口（正在检测数据流...）", foreground="#28a745")
                     else:
-                        self.scan_status_label.config(text="⚠️ 未检测到物理 COM 端口（可选择上方“内置模拟传感垫”进行离线测试）", foreground="#d48806")
+                        self.scan_status_label.config(text="⚠️ 未检测到传感垫 COM 端口，请检查 USB 线缆或驱动后点击【刷新扫描】", foreground="#d48806")
                 elif kind == "status":
                     dev, st = data
                     self.port_status[dev] = st
@@ -389,10 +372,9 @@ class DeviceConfigDialog:
             self.port_var.set(preferred)
 
     def _on_save(self):
-        is_sim = self.mode_var.get() == "sim"
-        port_name = "SIM_MAT" if is_sim else (self.port_var.get().split(" ")[0].strip() if self.port_var.get() else "")
-        if not is_sim and not port_name:
-            messagebox.showwarning("未选择端口", "请选择一个 COM 端口，或切换至“内置模拟传感垫”。", parent=self.dialog)
+        port_name = self.port_var.get().split(" ")[0].strip() if self.port_var.get() else ""
+        if not port_name or port_name.upper() == "SIM_MAT":
+            messagebox.showwarning("未选择端口", "请先连接传感垫并选择一个可用的 COM 端口。", parent=self.dialog)
             return
 
         rot = 0
@@ -400,7 +382,7 @@ class DeviceConfigDialog:
             port=port_name,
             rotation_deg=rot,
             spec_id=DEFAULT_MAT_PROFILE.spec_id,
-            is_simulated=is_sim,
+            is_simulated=False,
         )
         self.result = {
             "primary_mat": {
@@ -413,7 +395,7 @@ class DeviceConfigDialog:
                 "com_ports": 1,
                 "device_type": "single",
                 "rotation_deg": rot,
-                "is_simulated": is_sim,
+                "is_simulated": False,
             }
         }
         self._on_close()

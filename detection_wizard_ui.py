@@ -723,7 +723,6 @@ class DetectionWizardDialog:
         self.hm_stats_label.pack(side="left")
 
         init_connected = self._ready_interface() is not None
-        init_smooth = bool(getattr(getattr(self.main_ui, "visualizer", None), "enable_smoothing", True))
         self.hm_conn_badge = tk.Label(
             hm_top,
             text="● 实时在线" if init_connected else "○ 未连接",
@@ -737,21 +736,12 @@ class DetectionWizardDialog:
             hm_frame,
             profile=self._get_mat_profile(),
             rotation_deg=0,
-            enable_smoothing=init_smooth,
+            enable_smoothing=True,
             connected=init_connected,
             mat_width_px=m["mat_w"],
             mat_height_px=m["mat_h"],
         )
         self.live_heatmap.canvas.pack()
-
-        hm_ctrl = ttk.Frame(hm_frame, style="Hospital.TFrame")
-        hm_ctrl.pack(fill="x", pady=(3, 0))
-        self.hm_smooth_btn = ttk.Button(
-            hm_ctrl,
-            text="✨ 高清平滑" if init_smooth else "▦ 原始网格",
-            command=self._toggle_wizard_smoothing,
-        )
-        self.hm_smooth_btn.pack(side="left")
 
         # 右下：1650×900 传感垫俯视站姿图示 + 站向切换（测试期间自动锁定不可修改）
         stance_frame = ttk.LabelFrame(
@@ -1015,17 +1005,6 @@ class DetectionWizardDialog:
                     f"触点: {stats.get('nonzero_count', 0)}"
                 )
             )
-
-    def _toggle_wizard_smoothing(self):
-        if not hasattr(self, "live_heatmap"):
-            return
-        new_state = not self.live_heatmap.enable_smoothing
-        self.live_heatmap.set_smoothing_enabled(new_state)
-        self.hm_smooth_btn.config(text="✨ 高清平滑" if new_state else "▦ 原始网格")
-        # 同步到主界面热力图，保持两处视图一致
-        if self.main_ui and getattr(self.main_ui, "visualizer", None):
-            if self.main_ui.visualizer.enable_smoothing != new_state:
-                self.main_ui.toggle_heatmap_smoothing()
 
     def _is_mat_configured(self) -> bool:
         return bool(self.main_ui and self.main_ui.device_manager.get_current_device_info())

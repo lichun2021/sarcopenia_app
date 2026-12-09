@@ -416,7 +416,6 @@ class PressureSensorUI:
         dev_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="传感垫设置", menu=dev_menu)
         dev_menu.add_command(label="⚙️ 传感垫连接配置", command=self.show_device_config)
-        dev_menu.add_command(label="✨ 切换热力图 高清平滑 / 原始网格", command=self.toggle_heatmap_smoothing)
         dev_menu.add_command(label="🔌 重新连接传感垫", command=lambda: self.auto_connect_device(force=True))
         dev_menu.add_separator()
         dev_menu.add_command(label="📷 保存当前热力图快照", command=self.save_snapshot)
@@ -452,30 +451,24 @@ class PressureSensorUI:
         self.mat_status_label.grid(row=0, column=1, padx=(0, 10))
 
         ttk.Button(control_frame, text="⚙️ 设备配置", command=self.show_device_config,
-                   style="Hospital.TButton").grid(row=0, column=2, padx=(0, 6))
-
-        self.smooth_toggle_btn = ttk.Button(
-            control_frame, text="✨ 高清平滑", command=self.toggle_heatmap_smoothing,
-            style="Hospital.TButton",
-        )
-        self.smooth_toggle_btn.grid(row=0, column=3, padx=(0, 10))
+                   style="Hospital.TButton").grid(row=0, column=2, padx=(0, 10))
 
         self.port_info_label = tk.Label(control_frame, text="端口: 未连接", bg="#ffffff", fg="#6c757d",
                                         font=("Microsoft YaHei UI", 9))
-        self.port_info_label.grid(row=0, column=4, padx=(0, 12))
+        self.port_info_label.grid(row=0, column=3, padx=(0, 12))
 
         self.start_detection_btn = ttk.Button(
             control_frame, text="🚀 快速检测", command=self.start_detection_process, style="Success.TButton"
         )
-        self.start_detection_btn.grid(row=0, column=5, padx=(0, 8))
+        self.start_detection_btn.grid(row=0, column=4, padx=(0, 8))
 
         self.generate_report_btn = ttk.Button(
             control_frame, text="📄 生成 PDF 报告", command=self.generate_report_for_patient, style="Hospital.TButton"
         )
-        self.generate_report_btn.grid(row=0, column=6, padx=(0, 8))
+        self.generate_report_btn.grid(row=0, column=5, padx=(0, 8))
 
         ttk.Button(control_frame, text="👥 患者档案", command=self.select_patient_for_detection,
-                   style="Hospital.TButton").grid(row=0, column=7, padx=(0, 8))
+                   style="Hospital.TButton").grid(row=0, column=6, padx=(0, 8))
 
         right_ctrl = ttk.Frame(control_frame, style="Hospital.TFrame")
         right_ctrl.grid(row=0, column=9, sticky="e", padx=(0, 4))
@@ -602,8 +595,6 @@ class PressureSensorUI:
         if not self.root.winfo_exists():
             return
         try:
-            info = self.device_manager.get_current_device_info()
-            is_sim = bool(info and info.get("is_simulated"))
             # 检测真机运行中意外拔出
             if self.is_running and self.serial_interface and not self.serial_interface.is_connected():
                 self.is_running = False
@@ -614,10 +605,9 @@ class PressureSensorUI:
                 self.status_bar.config(text="⚠️ 传感垫已断开，正在等待重新插拔...")
                 self.add_log("检测到传感垫连接已断开，重新插入后将自动重连。")
 
-            # 未连接且未选模拟模式时，后台自动扫描插上的真机
+            # 未连接时，后台自动扫描插上的传感垫
             if (
                 not self.is_running
-                and not is_sim
                 and not self._auto_discovering
                 and not self._in_device_config_dialog
                 and self.device_connection_state != "connecting"
@@ -662,7 +652,7 @@ class PressureSensorUI:
                 self.add_log(f"{reason}成功：发现 JQGY-YL-295 传感垫 ({found})，正在自动连接...")
                 self._apply_device_config(read_device_config(database=self.db))
             elif not self.device_manager.get_current_device_info():
-                self.status_bar.config(text="⚠️ 未检测到传感垫（插上 USB 将自动连接，或点击【设备配置】启用模拟模式）")
+                self.status_bar.config(text="⚠️ 未检测到传感垫（插上 USB 后将自动识别连接，也可在【设备配置】中手动选择 COM 口）")
 
         threading.Thread(target=_scan, name="mat-auto-discover", daemon=True).start()
         self.root.after(80, _poll_discover)
@@ -682,7 +672,7 @@ class PressureSensorUI:
         self.data_processor.set_profile(self.profile, rotation_deg=rot)
         if self.visualizer:
             self.visualizer.set_rotation(rot)
-        mode_tag = "模拟45Hz" if info.get("is_simulated") else str(info.get("port") or "未选口")
+        mode_tag = str(info.get("port") or "未选口")
         self.mat_status_label.config(text=self._format_mat_badge(mode_tag, rot), fg="#1976d2")
         self.port_info_label.config(text=f"端口: {mode_tag}")
         self.auto_connect_device(force=True)
@@ -700,9 +690,9 @@ class PressureSensorUI:
                 port=info.get("port"),
                 rotation_deg=rot,
                 spec_id=info.get("spec_id", DEFAULT_MAT_PROFILE.spec_id),
-                is_simulated=bool(info.get("is_simulated", False)),
+                is_simulated=False,
             )
-            mode_tag = "模拟45Hz" if info.get("is_simulated") else str(info.get("port") or "未选口")
+            mode_tag = str(info.get("port") or "未选口")
             self.mat_status_label.config(
                 text=self._format_mat_badge(mode_tag, rot),
                 fg="#28a745" if self.is_running else "#1976d2",
@@ -712,14 +702,6 @@ class PressureSensorUI:
     def flip_mat_180(self):
         cur = 180 if (self.device_manager.get_rotation_deg() % 360) == 180 else 0
         self.apply_mat_rotation(0 if cur == 180 else 180)
-
-    def toggle_heatmap_smoothing(self):
-        if not self.visualizer:
-            return
-        new_state = not self.visualizer.enable_smoothing
-        self.visualizer.set_smoothing_enabled(new_state)
-        self.smooth_toggle_btn.config(text="✨ 高清平滑" if new_state else "▦ 原始网格")
-        self.add_log("热力图视图已切换为：" + ("物理等比例高清平滑" if new_state else "原始 32×32 传感器网格"))
 
     def rotate_mat_90(self):
         self.flip_mat_180()
@@ -763,7 +745,7 @@ class PressureSensorUI:
             return
         _, active, error = res
         info = self.device_manager.get_current_device_info() or {}
-        mode_tag = "模拟45Hz" if info.get("is_simulated") else str(info.get("port") or "")
+        mode_tag = str(info.get("port") or "")
         rot = int(info.get("rotation_deg", self.profile.default_rotation_deg)) % 360
         if error or active is None:
             self.serial_interface = None
@@ -772,14 +754,13 @@ class PressureSensorUI:
             self.device_connection_error = error or "连接失败"
             if self.visualizer:
                 self.visualizer.set_connection_state(False)
-            if info.get("port") and not info.get("is_simulated"):
+            if info.get("port"):
                 self._last_failed_ports[info["port"]] = time.monotonic()
-            self.mat_status_label.config(text=f"JQGY-YL-295 (未连接)", fg="#dc3545")
+            self.mat_status_label.config(text="JQGY-YL-295 (未连接)", fg="#dc3545")
             self.status_bar.config(text=f"❌ 传感垫连接失败：{self.device_connection_error}（将自动搜索可用端口）")
             self.add_log(f"传感垫连接失败：{self.device_connection_error}")
             # 若原配置 COM 口失效（如换了 USB 口导致 COM 号变化），立刻自动搜索其他端口
-            if not info.get("is_simulated"):
-                self._trigger_auto_discover(reason="端口失效自动重寻")
+            self._trigger_auto_discover(reason="端口失效自动重寻")
             return
 
         self.serial_interface = active
