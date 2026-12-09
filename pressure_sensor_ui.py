@@ -939,7 +939,7 @@ class PressureSensorUI:
             self.add_log(f"热力图快照已保存：{path}")
 
     def show_protocol_help(self):
-        lines = ["V2.0 下肢功能足底压力评估流程（单张 JQGY-YL-295 传感垫，总计 ≤ 13 分钟）：\n"]
+        lines = ["V2.0 下肢功能足底压力评估流程（单张 JQGY-YL-295 传感垫，共 6 步，每项测 1 遍，约 5 分钟）：\n"]
         for code in ACTION_ORDER:
             ad = ACTION_DEFINITIONS[code]
             lines.append(f"• {ad.name}（{ad.evaluation_focus}）\n  {ad.safety_tip}")

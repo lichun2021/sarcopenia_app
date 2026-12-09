@@ -108,12 +108,12 @@ ACTION_DEFINITIONS: Dict[str, ActionDefinition] = {
         target_duration_sec=180,
         auto_finish_on_time=False,
         min_finish_sec=3,
-        rest_between_trials_sec=60,
+        rest_between_trials_sec=0,
         is_mandatory=False,
         instructions=(
             "1. 坐在短边外靠椅前半部，背部离椅背，双脚平放传感垫上与肩同宽。\n"
-            "2. 听到“开始”后，以安全的最快速度完全站直再坐下，连续完成 5 次。\n"
-            "3. 建议做 2 遍（间休 1 分钟）；完成第 1 遍即可结束，未满 5 次按实际次数折算。"
+            "2. 听到“开始”后，以安全的最快速度完全站直再坐下，连续完成 5 次后点击完成。\n"
+            "3. 未满 5 次按实际完成次数折算得分，无需重复测试（不满意可点重测）。"
         ),
         safety_tip="安全提示：靠椅须靠墙放稳、椅脚不压垫面；衰弱受试者身旁须有人保护。",
         facing_tip="站立朝向：背靠短边椅子，起立后面向传感垫另一短边。",
@@ -129,12 +129,12 @@ ACTION_DEFINITIONS: Dict[str, ActionDefinition] = {
         target_duration_sec=180,
         auto_finish_on_time=False,
         min_finish_sec=3,
-        rest_between_trials_sec=30,
+        rest_between_trials_sec=0,
         is_mandatory=False,
         instructions=(
             "1. 面对墙或桌子站在传感垫中央，双脚与肩同宽。\n"
-            "2. 缓慢抬起双侧脚跟至最高处，停顿约 1 秒后缓慢放下，连续 10 次为 1 组。\n"
-            "3. 建议做 2 组（间休 30 秒）；完成第 1 组即可结束，未满 10 次按实际次数折算。"
+            "2. 缓慢抬起双侧脚跟至最高处，停顿约 1 秒后缓慢放下，连续完成 10 次即可结束。\n"
+            "3. 未满 10 次按实际到位次数折算得分（不满意可点重测）。"
         ),
         safety_tip="安全提示：只做抬脚跟，严禁做抬脚尖（勾脚易向后倾倒）！",
         facing_tip="站立朝向：面对长边墙壁或桌子站立（与坐站方向呈 90°）。",
@@ -155,7 +155,7 @@ ACTION_DEFINITIONS: Dict[str, ActionDefinition] = {
         instructions=(
             "1. 侧对墙或桌子站在传感垫中央，按提示抬起非支撑脚离开垫面（约一拳高，不贴支撑腿）。\n"
             "2. 尽量保持，单次最长 30 秒；抬起脚落地自动结束计时（也可手动点击完成）。\n"
-            "3. 左/右各 2 次（交替进行，取较好一次）；不能完成单侧或整项可直接跳过。"
+            "3. 左/右脚各测 1 次；不能完成单侧或整项可直接跳过。"
         ),
         safety_tip="安全提示：工作人员须站在受试者非扶手一侧近身保护！",
         facing_tip="站立朝向：侧对长边墙壁/桌子，面向传感垫短边。",
@@ -171,11 +171,11 @@ ACTION_DEFINITIONS: Dict[str, ActionDefinition] = {
         target_duration_sec=30,
         auto_finish_on_time=True,
         min_finish_sec=10,
-        rest_between_trials_sec=30,
+        rest_between_trials_sec=0,
         is_mandatory=False,
         instructions=(
             "1. 站在传感垫中央，以平时自然步速原地交替抬脚，脚完全离地即可，无需高抬腿。\n"
-            "2. 每次持续 30 秒（10 秒后允许提前完成），建议做 2 遍（间休 30 秒）。\n"
+            "2. 持续 30 秒自动结束（满 10 秒可提前完成）。\n"
             "3. 感到头晕或疲劳时请立即停止。"
         ),
         safety_tip="安全提示：原地进行无需走动；若双手扶墙可切换为面朝墙站立，不适立即停止。",
@@ -198,19 +198,14 @@ class TrialBlueprint:
 
 
 def build_session_trial_plan() -> List[TrialBlueprint]:
-    """生成 V2.0 标准会话的有序试次列表（共 11 个试次：1 + 2 + 2 + 4 + 2）。"""
+    """生成 V2.0 精简单遍会话的有序试次列表（共 6 步：静立 + 坐站 + 提踵 + 左/右单腿 + 踏步，无重复第 2 次）。"""
     return [
         TrialBlueprint(1, 0, ACTION_QUIET_STAND, 1, SIDE_BOTH, "静立称重（10秒）", FACING_AWAY_CHAIR, False, 0),
-        TrialBlueprint(2, 1, ACTION_SIT_TO_STAND, 1, SIDE_BOTH, "坐站起立 · 第 1 遍", FACING_AWAY_CHAIR, False, 60),
-        TrialBlueprint(3, 1, ACTION_SIT_TO_STAND, 2, SIDE_BOTH, "坐站起立 · 第 2 遍（可选）", FACING_AWAY_CHAIR, True, 0),
-        TrialBlueprint(4, 2, ACTION_HEEL_RAISE, 1, SIDE_BOTH, "提踵 · 第 1 组", FACING_WALL, False, 30),
-        TrialBlueprint(5, 2, ACTION_HEEL_RAISE, 2, SIDE_BOTH, "提踵 · 第 2 组（可选）", FACING_WALL, True, 0),
-        TrialBlueprint(6, 3, ACTION_SINGLE_LEG, 1, SIDE_LEFT, "单腿站立 · 左脚支撑 第 1 次", FACING_AWAY_CHAIR, False, 0),
-        TrialBlueprint(7, 3, ACTION_SINGLE_LEG, 1, SIDE_RIGHT, "单腿站立 · 右脚支撑 第 1 次", FACING_AWAY_CHAIR, False, 0),
-        TrialBlueprint(8, 3, ACTION_SINGLE_LEG, 2, SIDE_LEFT, "单腿站立 · 左脚支撑 第 2 次（可选）", FACING_AWAY_CHAIR, True, 0),
-        TrialBlueprint(9, 3, ACTION_SINGLE_LEG, 2, SIDE_RIGHT, "单腿站立 · 右脚支撑 第 2 次（可选）", FACING_AWAY_CHAIR, True, 0),
-        TrialBlueprint(10, 4, ACTION_STEPPING, 1, SIDE_BOTH, "原地踏步 · 第 1 遍", FACING_AWAY_CHAIR, False, 30),
-        TrialBlueprint(11, 4, ACTION_STEPPING, 2, SIDE_BOTH, "原地踏步 · 第 2 遍（可选）", FACING_AWAY_CHAIR, True, 0),
+        TrialBlueprint(2, 1, ACTION_SIT_TO_STAND, 1, SIDE_BOTH, "坐站起立（5次）", FACING_AWAY_CHAIR, False, 0),
+        TrialBlueprint(3, 2, ACTION_HEEL_RAISE, 1, SIDE_BOTH, "提踵（10次）", FACING_WALL, False, 0),
+        TrialBlueprint(4, 3, ACTION_SINGLE_LEG, 1, SIDE_LEFT, "单腿站立 · 左脚支撑", FACING_AWAY_CHAIR, False, 0),
+        TrialBlueprint(5, 3, ACTION_SINGLE_LEG, 1, SIDE_RIGHT, "单腿站立 · 右脚支撑", FACING_AWAY_CHAIR, False, 0),
+        TrialBlueprint(6, 4, ACTION_STEPPING, 1, SIDE_BOTH, "原地踏步（30秒）", FACING_AWAY_CHAIR, False, 0),
     ]
 
 
@@ -275,9 +270,9 @@ NORMAL_REFERENCES: Dict[str, NormalReference] = {
         clinical_basis="双侧前掌均衡发力参考",
     ),
     "hr_fatigue_drop": NormalReference(
-        key="hr_fatigue_drop", action_code=ACTION_HEEL_RAISE, label="组间到位率衰减", unit="%",
+        key="hr_fatigue_drop", action_code=ACTION_HEEL_RAISE, label="组内到位率衰减", unit="%",
         direction="lower", display_text="≤ 10.0", ref_line=10.0, high=10.0,
-        clinical_basis="第 2 组相对第 1 组小腿耐力维持参考",
+        clinical_basis="后半段相对前半段小腿耐力维持参考",
     ),
     "sls_best_left": NormalReference(
         key="sls_best_left", action_code=ACTION_SINGLE_LEG, label="左腿较佳保持时间", unit="s",

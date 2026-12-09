@@ -85,6 +85,14 @@ def _aggregate_sit_to_stand(trials: List[Dict[str, Any]]) -> Dict[str, Any]:
         out["trial2_slowdown_pct"] = round(max(0.0, (t2 - t1) / max(t1, 1e-6) * 100.0), 1)
     else:
         out["trial2_slowdown_pct"] = None
+    reps = best.get("rep_durations") or []
+    if len(reps) >= 4:
+        mid = len(reps) // 2
+        m1 = float(np.mean(reps[:mid]))
+        m2 = float(np.mean(reps[mid:]))
+        out["intra_slowdown_pct"] = round(max(0.0, (m2 - m1) / max(m1, 1e-6) * 100.0), 1)
+    else:
+        out["intra_slowdown_pct"] = 0.0
     return out
 
 
@@ -188,6 +196,7 @@ def _aggregate_stepping(trials: List[Dict[str, Any]]) -> Dict[str, Any]:
         "rhythm_cv_pct": best["rhythm_cv_pct"],
         "duration_sec": best["duration_sec"],
         "duration_ratio": best["duration_ratio"],
+        "intra_cadence_drop_pct": best.get("intra_cadence_drop_pct", 0.0),
         "support_ratio_pct": round(float(np.mean([m["support_ratio_pct"] for m in valid])), 1),
     }
     if len(valid) >= 2:
@@ -291,27 +300,26 @@ def compute_scores_from_aggregates(
         avg_support_ratio = None
         dim_support = 0.0
 
-    # --- 7. 耐力疲劳（5 分 = 提踵 3 + 坐站/踏步维持 2）---
+    # --- 7. 耐力疲劳（5 分 = 提踵 3 + 坐站/踏步维持 2，单遍内前半 vs 后半即可打满 5 分）---
     if hr["performed"]:
         drop = hr["fatigue_drop_pct"]
         hr_end_q = _piecewise(drop, [(0.0, 1.0), (10.0, 1.0), (25.0, 0.60), (45.0, 0.20), (70.0, 0.0)])
-        if not hr["has_two_groups"]:
-            hr_end_q *= 0.75  # 仅做 1 组时按组内衰减估算并保留第 2 组进阶空间
-        hr_endurance = round(3.0 * hr_end_q, 2)
+        hr_comp = min(1.0, hr["attempted_reps"] / float(max(hr.get("target_reps", 10), 1)))
+        hr_endurance = round(3.0 * hr_comp * hr_end_q, 2)
     else:
         hr_endurance = 0.0
 
     sec_endurance_parts = []
     if sts["performed"]:
-        if sts["trial2_slowdown_pct"] is not None:
-            sec_endurance_parts.append(_piecewise(sts["trial2_slowdown_pct"], [(0.0, 1.0), (10.0, 1.0), (30.0, 0.50), (60.0, 0.15)]))
-        else:
-            sec_endurance_parts.append(0.75 * sts["completion_ratio"])
+        slow = sts["trial2_slowdown_pct"] if sts["trial2_slowdown_pct"] is not None else sts.get("intra_slowdown_pct", 0.0)
+        sts_end_q = _piecewise(slow, [(0.0, 1.0), (10.0, 1.0), (30.0, 0.50), (60.0, 0.15)])
+        sec_endurance_parts.append(sts["completion_ratio"] * sts_end_q)
     if step["performed"]:
         if step["trial2_ds_increase_pct"] is not None:
-            sec_endurance_parts.append(_piecewise(step["trial2_ds_increase_pct"], [(0.0, 1.0), (5.0, 1.0), (15.0, 0.55), (30.0, 0.15)]))
+            step_end_q = _piecewise(step["trial2_ds_increase_pct"], [(0.0, 1.0), (5.0, 1.0), (15.0, 0.55), (30.0, 0.15)])
         else:
-            sec_endurance_parts.append(0.75 * step["duration_ratio"])
+            step_end_q = _piecewise(step.get("intra_cadence_drop_pct", 0.0), [(0.0, 1.0), (8.0, 1.0), (20.0, 0.55), (40.0, 0.15)])
+        sec_endurance_parts.append(step["duration_ratio"] * step_end_q)
     sec_endurance = round(2.0 * (float(np.mean(sec_endurance_parts)) if sec_endurance_parts else 0.0), 2)
     dim_endurance = round(hr_endurance + sec_endurance, 2)
 

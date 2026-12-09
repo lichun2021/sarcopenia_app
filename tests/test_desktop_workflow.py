@@ -68,9 +68,18 @@ class DesktopWorkflowTests(unittest.TestCase):
 
         sid1 = self.db.create_assessment_session(pids[0], "首评")
         trials = self.db.get_session_trials(sid1)
-        self.assertEqual(len(trials), 11)
-        self.assertEqual(trials[0]["action_code"], "QUIET_STAND")
-        self.assertEqual(trials[-1]["action_code"], "STEPPING")
+        self.assertEqual(len(trials), 6)
+        self.assertEqual(
+            [(t["action_code"], t["side"], t["trial_index"]) for t in trials],
+            [
+                ("QUIET_STAND", "BOTH", 1),
+                ("SIT_TO_STAND", "BOTH", 1),
+                ("HEEL_RAISE", "BOTH", 1),
+                ("SINGLE_LEG", "LEFT", 1),
+                ("SINGLE_LEG", "RIGHT", 1),
+                ("STEPPING", "BOTH", 1),
+            ],
+        )
 
         today_sessions = self.db.get_sessions_on_date(date.today())
         self.assertEqual(today_sessions[0]["id"], sid1)
@@ -171,7 +180,7 @@ class DesktopWorkflowTests(unittest.TestCase):
                     bottom_edge = (w.winfo_rooty() - ry0) + w.winfo_height()
                     self.assertLessEqual(right_edge, dw, f"控件 {w} 右侧被裁切: {right_edge} > {dw}")
                     self.assertLessEqual(bottom_edge, dh, f"控件 {w} 底部被裁切: {bottom_edge} > {dh}")
-                for idx in (0, 1, 3, 5, 6, 9):
+                for idx in range(6):
                     wiz.current_idx = idx
                     wiz.update_trial_view()
                     self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
@@ -189,7 +198,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         with patch.object(DetectionWizardDialog, "create_ui", hooked_create), \
              patch("detection_wizard_ui.messagebox.showwarning"):
             wiz = DetectionWizardDialog(root, pat, ses, database=self.db)
-        self.assertEqual(wiz.total_trials, 11)
+        self.assertEqual(wiz.total_trials, 6)
         self.assertEqual(checked["diagrams"], 6)
 
 
