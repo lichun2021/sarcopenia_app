@@ -433,19 +433,51 @@ class DetectionWizardDialog:
         self.support_var = tk.StringVar(value=SUPPORT_NONE)
         self.assisted_var = tk.BooleanVar(value=bool(self.session_info.get("baseline_assisted", False)))
 
-        # 操作说明 + 朝向与安全提示
-        desc_frame = ttk.LabelFrame(content, text="操作说明与安全要点", padding="10", style="Hospital.TLabelframe")
+        # 操作说明 + 可视化站姿图示 + 安全提示
+        desc_frame = ttk.LabelFrame(content, text="操作说明、站姿图示与安全要点", padding="10", style="Hospital.TLabelframe")
         desc_frame.pack(fill="x", pady=(0, 8))
+
+        desc_body = ttk.Frame(desc_frame, style="Hospital.TFrame")
+        desc_body.pack(fill="x")
+
+        # 左侧：步骤说明与安全提醒
+        desc_left = ttk.Frame(desc_body, style="Hospital.TFrame")
+        desc_left.pack(side="left", fill="both", expand=True)
+
         self.description_text = tk.Text(
-            desc_frame, height=4, font=("Microsoft YaHei UI", 10),
+            desc_left, height=5, font=("Microsoft YaHei UI", 10),
             wrap=tk.WORD, relief="flat", bg="#f8f9fa", fg="#2c3e50", state="disabled",
         )
-        self.description_text.pack(fill="x")
+        self.description_text.pack(fill="both", expand=True)
         self.safety_label = tk.Label(
-            desc_frame, text="", font=("Microsoft YaHei UI", 9, "bold"),
-            bg="#fff8e1", fg="#b45309", anchor="w", padx=8, pady=4,
+            desc_left, text="", font=("Microsoft YaHei UI", 9, "bold"),
+            bg="#fff8e1", fg="#b45309", anchor="w", justify="left", wraplength=480, padx=8, pady=4,
         )
         self.safety_label.pack(fill="x", pady=(6, 0))
+
+        # 右侧：1650×900 传感垫俯视站姿图示 + 朝向切换
+        desc_right = ttk.Frame(desc_body, style="Hospital.TFrame")
+        desc_right.pack(side="right", padx=(12, 0), anchor="n")
+
+        self.stance_canvas = tk.Canvas(
+            desc_right, width=280, height=138, bg="#ffffff",
+            highlightthickness=1, highlightbackground="#cfd8dc",
+        )
+        self.stance_canvas.pack()
+
+        self.facing_var = tk.StringVar(value=FACING_AWAY_CHAIR)
+        facing_row = ttk.Frame(desc_right, style="Hospital.TFrame")
+        facing_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(facing_row, text="站向:", font=("Microsoft YaHei UI", 9, "bold"),
+                  background="#ffffff", foreground="#37474f").pack(side="left", padx=(0, 4))
+        ttk.Radiobutton(
+            facing_row, text="面向短边", variable=self.facing_var,
+            value=FACING_AWAY_CHAIR, command=self._on_facing_changed,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Radiobutton(
+            facing_row, text="面向长边(墙/屏)", variable=self.facing_var,
+            value=FACING_WALL, command=self._on_facing_changed,
+        ).pack(side="left")
 
         # 计时与实时监测区域
         status_frame = ttk.LabelFrame(content, text="采集状态与实时反馈", padding="12", style="Hospital.TLabelframe")
@@ -551,7 +583,100 @@ class DetectionWizardDialog:
                     text=SUPPORT_LABELS[code],
                     variable=self.support_var,
                     value=code,
+                    command=self._on_support_mode_changed,
                 ).pack(side="left", padx=3)
+
+    def _on_support_mode_changed(self):
+        trial = self._current_trial()
+        if trial["action_code"] == ACTION_STEPPING:
+            if self.support_var.get() == SUPPORT_TWO_HANDS:
+                self.facing_var.set(FACING_WALL)
+            else:
+                self.facing_var.set(trial.get("facing") or FACING_AWAY_CHAIR)
+            self._draw_stance_diagram()
+
+    def _on_facing_changed(self):
+        self._draw_stance_diagram()
+
+    def _draw_stance_diagram(self):
+        """在向导右侧绘制 1650×900 传感垫俯视站姿图示（含墙/桌、靠椅、左右脚印与脚尖朝向箭头）。"""
+        c = getattr(self, "stance_canvas", None)
+        if c is None:
+            return
+        c.delete("all")
+        trial = self._current_trial()
+        action = trial["action_code"]
+        side = trial.get("side", "BOTH")
+        facing = self.facing_var.get() or trial.get("facing") or FACING_AWAY_CHAIR
+
+        # 顶部墙壁 / 桌子长边标识
+        wall_fill = "#1976d2" if facing == FACING_WALL else "#90a4ae"
+        c.create_rectangle(42, 4, 266, 20, fill=wall_fill, outline="")
+        c.create_text(154, 12, text="▲ 墙壁 / 桌子 / 屏幕（长边 1650 mm）",
+                      fill="#ffffff", font=("Microsoft YaHei UI", 8, "bold"))
+
+        # 左侧靠椅标识（坐站与面向短边时高亮）
+        chair_active = (facing == FACING_AWAY_CHAIR) or (action == ACTION_SIT_TO_STAND)
+        c.create_rectangle(
+            4, 42, 34, 108,
+            fill="#ffe0b2" if chair_active else "#f1f5f9",
+            outline="#f57c00" if chair_active else "#cbd5e1",
+            width=1.5,
+        )
+        c.create_text(
+            19, 75, text="靠\n椅",
+            fill="#e65100" if chair_active else "#94a3b8",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+
+        # 传感垫本体（按 1650×900 比例 224×96）
+        mx1, my1, mx2, my2 = 42, 26, 266, 122
+        cx, cy = (mx1 + mx2) // 2, (my1 + my2) // 2
+        c.create_rectangle(mx1, my1, mx2, my2, fill="#EEF6FF", outline="#1976d2", width=2)
+        c.create_line(cx, my1 + 2, cx, my2 - 2, fill="#90caf9", dash=(3, 3))
+        c.create_line(mx1 + 2, cy, mx2 - 2, cy, fill="#90caf9", dash=(3, 3))
+
+        def foot_style(which: str):
+            if action == ACTION_SINGLE_LEG:
+                is_support = (which == side)
+                if is_support:
+                    return "#28a745", "#1b5e20", "", "支撑"
+                return "#e2e8f0", "#94a3b8", (3, 2), "抬起"
+            if action == ACTION_HEEL_RAISE:
+                return "#ff9800", "#e65100", "", ("左" if which == "LEFT" else "右")
+            return "#1e88e5", "#0d47a1", "", ("左" if which == "LEFT" else "右")
+
+        if facing == FACING_AWAY_CHAIR:
+            # 面向右侧短边：脚尖朝右 →，左脚在水平虚线上方，右脚在下方
+            for which, fy in (("LEFT", cy - 20), ("RIGHT", cy + 20)):
+                fill, outline, dash, lbl = foot_style(which)
+                # 足跟圆 + 前掌椭圆，直观表现脚尖朝右
+                c.create_oval(cx - 26, fy - 8, cx - 6, fy + 8, fill=fill, outline=outline, width=1.4, dash=dash)
+                c.create_oval(cx - 10, fy - 10, cx + 22, fy + 10, fill=fill, outline=outline, width=1.4, dash=dash)
+                c.create_text(cx + 2, fy, text=lbl, fill="#ffffff" if fill != "#e2e8f0" else "#475569",
+                              font=("Microsoft YaHei UI", 8, "bold"))
+            # 朝向大箭头 →
+            c.create_line(cx + 30, cy, mx2 - 12, cy, arrow=tk.LAST, fill="#d32f2f", width=2.5)
+            c.create_text(cx + 66, cy - 12, text="脚尖朝右", fill="#d32f2f", font=("Microsoft YaHei UI", 8, "bold"))
+            bottom_tip = "面向短边（脚踩虚线上下两侧）"
+        else:
+            # 面向顶部墙壁/长边：脚尖朝上 ↑，左脚在竖直虚线左侧，右脚在右侧
+            for which, fx in (("LEFT", cx - 26), ("RIGHT", cx + 26)):
+                fill, outline, dash, lbl = foot_style(which)
+                c.create_oval(fx - 9, cy + 4, fx + 9, cy + 26, fill=fill, outline=outline, width=1.4, dash=dash)
+                c.create_oval(fx - 11, cy - 22, fx + 11, cy + 10, fill=fill, outline=outline, width=1.4, dash=dash)
+                c.create_text(fx, cy + 2, text=lbl, fill="#ffffff" if fill != "#e2e8f0" else "#475569",
+                              font=("Microsoft YaHei UI", 8, "bold"))
+            # 朝向大箭头 ↑
+            c.create_line(cx, cy + 6, cx, my1 + 6, arrow=tk.LAST, fill="#d32f2f", width=2.5)
+            c.create_text(cx + 66, cy - 10, text="脚尖朝墙/屏↑", fill="#d32f2f", font=("Microsoft YaHei UI", 8, "bold"))
+            bottom_tip = "面向长边（脚踩虚线左右两侧）"
+
+        if action == ACTION_HEEL_RAISE:
+            bottom_tip += " · 抬脚跟"
+        elif action == ACTION_SINGLE_LEG:
+            bottom_tip = f"{'左脚支撑/抬右脚' if side == 'LEFT' else '右脚支撑/抬左脚'}"
+        c.create_text(154, 131, text=bottom_tip, fill="#1976d2", font=("Microsoft YaHei UI", 8, "bold"))
 
     def _refresh_stage_badges(self):
         cur_code = self._current_trial()["action_code"]
@@ -602,6 +727,8 @@ class DetectionWizardDialog:
         self.duration_label.config(text=f"⏱️ {dur_hint}")
 
         self._rebuild_option_widgets(trial)
+        self.facing_var.set(trial.get("facing") or ad.default_facing)
+        self._draw_stance_diagram()
 
         self.description_text.config(state="normal")
         self.description_text.delete("1.0", tk.END)
@@ -754,8 +881,7 @@ class DetectionWizardDialog:
         now = datetime.now()
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.patient_info["name"])
         support_mode = SUPPORT_NONE if trial["action_code"] == ACTION_QUIET_STAND else self.support_var.get()
-        # 原地踏步双手扶墙时默认面向长边墙壁
-        facing = FACING_WALL if (trial["action_code"] == ACTION_STEPPING and support_mode == SUPPORT_TWO_HANDS) else trial["facing"]
+        facing = self.facing_var.get() or trial["facing"]
 
         filename = (
             f"{safe_name}-S{self.session_info['id']}-T{trial['trial_order']:02d}-"
@@ -861,14 +987,25 @@ class DetectionWizardDialog:
             )
             if chk.is_mismatch:
                 self._cancel_callback()
-                retest = messagebox.askyesno(
-                    "检测到受试者站立朝向与动作要求不一致",
+                other_facing = FACING_WALL if rec.trial_meta["facing"] == FACING_AWAY_CHAIR else FACING_AWAY_CHAIR
+                other_cn = "面向长边(墙/屏)" if other_facing == FACING_WALL else "面向短边(背靠椅)"
+                choice = messagebox.askyesnocancel(
+                    "检测到受试者站立朝向与图示不一致",
                     f"{chk.message}\n\n"
-                    "点击【是】：停止本次采集，请引导受试者调整站立朝向后重测；\n"
-                    "点击【否】：忽略提示，继续当前采集。",
+                    f"【是】：按您当前站姿自动切换为【{other_cn}】并停止重测（无需人转身）；\n"
+                    "【否】：保持原图示朝向，停止本次采集并调整站姿后重测；\n"
+                    "【取消】：忽略提示，继续当前采集。",
                     parent=self.dialog,
                 )
-                if retest:
+                if choice is True:
+                    def _after_switch(_r):
+                        self.db.update_trial(trial["id"], "pending", facing=other_facing)
+                        self.trials = self.db.get_session_trials(self.session_info["id"])
+                        self.update_trial_view()
+
+                    self._drain_recording(False, _after_switch)
+                    return
+                if choice is False:
                     def _after_abort(_r):
                         self.db.update_trial(trial["id"], "pending")
                         self.trials = self.db.get_session_trials(self.session_info["id"])

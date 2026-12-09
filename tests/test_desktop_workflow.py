@@ -144,6 +144,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         import tkinter as tk
         from unittest.mock import patch
         from detection_wizard_ui import DetectionWizardDialog
+        from mat_profile import FACING_WALL
 
         pid = self.db.add_patient("测试患者", "男", 68)
         sid = self.db.create_assessment_session(pid, "首次测试")
@@ -153,11 +154,31 @@ class DesktopWorkflowTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        root.after(150, lambda: [w.destroy() for w in root.winfo_children() if isinstance(w, tk.Toplevel)])
-        # 验证向导窗口能完整构建全部控件、展示并正常退出（防止非法字号或隐藏窗口提前 grab_set 导致卡死）
-        with patch("detection_wizard_ui.messagebox.showwarning"):
+        checked = {"diagrams": 0}
+        orig_create = DetectionWizardDialog.create_ui
+
+        def hooked_create(wiz):
+            orig_create(wiz)
+
+            def verify_and_close():
+                for idx in (0, 1, 3, 5, 6, 9):
+                    wiz.current_idx = idx
+                    wiz.update_trial_view()
+                    self.assertGreaterEqual(len(wiz.stance_canvas.find_all()), 10)
+                    wiz.facing_var.set(FACING_WALL)
+                    wiz._on_facing_changed()
+                    self.assertGreaterEqual(len(wiz.stance_canvas.find_all()), 10)
+                    checked["diagrams"] += 1
+                wiz.dialog.destroy()
+
+            root.after(60, verify_and_close)
+
+        # 验证向导窗口能完整构建全部控件、绘制全动作站姿图示与朝向切换并正常退出
+        with patch.object(DetectionWizardDialog, "create_ui", hooked_create), \
+             patch("detection_wizard_ui.messagebox.showwarning"):
             wiz = DetectionWizardDialog(root, pat, ses, database=self.db)
         self.assertEqual(wiz.total_trials, 11)
+        self.assertEqual(checked["diagrams"], 6)
 
 
 if __name__ == "__main__":
