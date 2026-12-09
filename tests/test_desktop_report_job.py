@@ -296,6 +296,79 @@ class AssessmentEngineAndPdfTests(unittest.TestCase):
         self.assertGreater(sls_res["hold_time_sec"], 5.2)
         self.assertEqual(sls_res["ended_by"], "对侧脚触地")
 
+    def test_data_cleaning_removes_walk_through_edge_passerby_and_caps_sls_15s(self):
+        from assessment_engine.analyzers import analyze_heel_raise
+
+        fps = 45.0
+        zero_f = np.zeros((32, 32), dtype=np.uint8)
+        both_f = synthesize_foot_frame(95, 100, 95, 100, FACING_AWAY_CHAIR)
+        left_only = synthesize_foot_frame(175, 190, 0, 0, FACING_AWAY_CHAIR)
+        right_only = synthesize_foot_frame(0, 0, 175, 190, FACING_AWAY_CHAIR)
+        base_f = float(both_f.sum())
+
+        # 1. 静立称重：开头 2s 空垫 + 2s 上垫走步 + 5s 正式静立（同时远端边角被旁人误踩） + 1.5s 空垫
+        both_with_bystander = both_f.copy()
+        both_with_bystander[28:31, 0:3] = 180  # 远端角落旁人踩边干扰（距受试者 >600mm）
+        q_frames = (
+            [zero_f] * int(fps * 2.0)
+            + [left_only] * int(fps * 0.5) + [right_only] * int(fps * 0.5)
+            + [left_only] * int(fps * 0.5) + [right_only] * int(fps * 0.5)
+            + [both_with_bystander] * int(fps * 5.0)
+            + [zero_f] * int(fps * 1.5)
+        )
+        rec_q = frames_to_recording(np.arange(len(q_frames)) / fps, q_frames, facing=FACING_AWAY_CHAIR)
+        qm = analyze_quiet_stand(rec_q)
+        self.assertTrue(qm["valid"])
+        self.assertAlmostEqual(qm["baseline_total_load"], base_f, delta=base_f * 0.08)
+        self.assertAlmostEqual(qm["left_ratio"], 50.0, delta=4.0)
+
+        # 2. 单腿站立：开头 1.5s 空垫 + 0.4s 上垫迈步干扰 + 1.0s 双足 + 6.5s 正式单腿 + 触地
+        sls_frames = (
+            [zero_f] * int(fps * 1.5)
+            + [left_only] * int(fps * 0.4)
+            + [both_f] * int(fps * 1.0)
+            + [left_only] * int(fps * 6.5)
+            + [both_f] * int(fps * 1.0)
+        )
+        rec_sls = frames_to_recording(np.arange(len(sls_frames)) / fps, sls_frames, facing=FACING_AWAY_CHAIR)
+        sls_m = analyze_single_leg(rec_sls, baseline_load=base_f, support_side="LEFT")
+        self.assertGreater(sls_m["hold_time_sec"], 5.8)
+        self.assertLess(sls_m["hold_time_sec"], 7.2)
+        self.assertEqual(sls_m["ended_by"], "对侧脚触地")
+
+        # 3. 单腿站立坚持超过 15s（20s）应按 15s 患者友好满分上限截断
+        sls_20 = [both_f] * int(fps * 0.6) + [left_only] * int(fps * 20.0)
+        rec_20 = frames_to_recording(np.arange(len(sls_20)) / fps, sls_20, facing=FACING_AWAY_CHAIR)
+        sls_cap = analyze_single_leg(rec_20, baseline_load=base_f, support_side="LEFT")
+        self.assertEqual(sls_cap["hold_time_sec"], 15.0)
+        self.assertIn("15s", sls_cap["ended_by"])
+
+        # 4. 提踵：前段混入单脚走上垫脚步干扰，不能被误计入提踵次数
+        t_hr, hr_frames = _gen_heel(reps=5, achieved=5, period=1.8, support=0.95, fps=fps)
+        walk_wall_l = synthesize_foot_frame(160, 170, 0, 0, FACING_WALL)
+        walk_wall_r = synthesize_foot_frame(0, 0, 160, 170, FACING_WALL)
+        dirty_hr = [zero_f] * 30 + [walk_wall_l] * 25 + [walk_wall_r] * 25 + list(hr_frames) + [zero_f] * 30
+        rec_hr = frames_to_recording(np.arange(len(dirty_hr)) / fps, dirty_hr, facing=FACING_WALL)
+        hr_m = analyze_heel_raise(rec_hr, baseline_load=base_f)
+        self.assertEqual(hr_m["achieved_reps"], 5)
+
+        # 5. 原地踏步：按下开始后有人从垫子中央走过(1.0s) -> 空垫 1.5s -> 受试者站立停顿 3.0s 后再正式踏步 12s
+        from assessment_engine.analyzers import analyze_stepping
+        _, clean_step_frames = _gen_step(dur=12.0, cadence=108.0, ds_frac=0.22, support=0.95, fps=fps)
+        dirty_step = (
+            [zero_f] * int(fps * 0.5)
+            + [left_only] * int(fps * 0.5) + [right_only] * int(fps * 0.5)  # 路人走过中央
+            + [zero_f] * int(fps * 1.5)  # 空垫间隔
+            + [both_f] * int(fps * 3.0)  # 受试者站稳等待 3s
+            + list(clean_step_frames)
+            + [zero_f] * int(fps * 1.0)
+        )
+        rec_step = frames_to_recording(np.arange(len(dirty_step)) / fps, dirty_step, facing=FACING_AWAY_CHAIR)
+        step_m = analyze_stepping(rec_step, baseline_load=base_f)
+        self.assertTrue(step_m["valid"])
+        self.assertAlmostEqual(step_m["cadence_spm"], 108.0, delta=6.0)
+        self.assertLess(step_m["double_support_pct"], 32.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -410,8 +410,9 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             <div class="footnote">
                 <p><strong>【参考指标与说明】</strong>
                 {% if sls_cop_note %}{{ sls_cop_note }} {% endif %}
-                本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之大幅负荷变化信号自动分析生成；
-                五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 界值参考 Vellas 1997。本结果供康复医师与临床团队辅助制定改良训练方案参考。</p>
+                本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之大幅负荷变化信号，
+                经自动边缘误踩过滤、空垫静默裁切与上/下垫路过脚步清洗后分析生成；
+                五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 防跌倒警戒线参考 Vellas 1997（单侧计时上限 15s）。本结果供康复医师与临床团队辅助制定改良训练方案参考。</p>
             </div>
 
             <!-- 签名区域 -->

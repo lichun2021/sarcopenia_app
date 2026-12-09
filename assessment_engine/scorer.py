@@ -52,8 +52,8 @@ def _symmetry_50_quality(left_ratio: float) -> float:
 
 
 def _sls_hold_quality(hold_sec: float, touchdown_count: int = 0) -> float:
-    """单腿站立保持时间得分率（0~1）：5s(Vellas界值)=0.55，15s=0.85，30s=1.0。"""
-    base = _piecewise(hold_sec, [(0.0, 0.0), (2.0, 0.25), (5.0, 0.55), (10.0, 0.72), (15.0, 0.85), (30.0, 1.0)])
+    """单腿站立保持时间得分率（0~1）：5s(Vellas界值)=0.55，10s=0.80，15s(老年友好满分上限)=1.0。"""
+    base = _piecewise(hold_sec, [(0.0, 0.0), (2.0, 0.25), (5.0, 0.55), (10.0, 0.80), (15.0, 1.0)])
     if touchdown_count > 1:
         base = max(0.0, base - 0.05 * (touchdown_count - 1))
     return base

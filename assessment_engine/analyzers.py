@@ -28,6 +28,7 @@ from assessment_protocol import (
 )
 from assessment_engine.preprocessor import (
     TrialRecording,
+    clean_trial_recording,
     compute_cop_metrics,
     compute_forefoot_heel_series,
     compute_left_right_series,
@@ -62,10 +63,32 @@ def _debounce_binary(signal: np.ndarray, min_run_frames: int) -> np.ndarray:
 
 
 def analyze_quiet_stand(rec: TrialRecording, assisted: bool = False) -> Dict[str, Any]:
-    """准备 0：静立称重（10 秒）— 提取体重基准 F_base 与双足分界先验。"""
+    """准备 0：静立称重（10 秒）— 先自动清洗上垫/走过干扰，再锁定最稳定静立窗口提取 F_base。"""
+    rec = clean_trial_recording(rec, action_code=ACTION_QUIET_STAND, allow_zero_gaps=False)
     total, left, right, split_col = compute_left_right_series(rec.frames_body, lr_pitch_mm=rec.lr_pitch_mm)
     n = total.size
-    if n >= 10:
+    if n >= 18:
+        # 在有效站立段内滑动搜索最平稳的连续窗口（约 4 秒或总长的 55%），自动避开开头走上垫与末尾走下垫的脚步波动
+        win = max(8, min(int(round(rec.fps * 4.0)), int(round(n * 0.55))))
+        best_score = float("inf")
+        best_s = slice(int(round(n * 0.15)), max(int(round(n * 0.15)) + 3, n - int(round(n * 0.15))))
+        step = max(1, win // 12)
+        global_med = float(np.median(total[total > 40.0])) if np.any(total > 40.0) else 0.0
+        for i in range(0, n - win + 1, step):
+            seg_t = total[i:i + win]
+            mean_t = float(np.mean(seg_t))
+            if mean_t < max(50.0, global_med * 0.65):
+                continue
+            seg_l = left[i:i + win]
+            seg_r = right[i:i + win]
+            # 综合总负荷波动 CV 与左右脚波动（走路脚步会导致左右剧烈交替波动）
+            lr_ratio_seg = seg_l / np.maximum(seg_l + seg_r, 1.0)
+            score = float(np.std(seg_t)) / mean_t + 1.5 * float(np.std(lr_ratio_seg))
+            if score < best_score:
+                best_score = score
+                best_s = slice(i, i + win)
+        s = best_s
+    elif n >= 10:
         margin = int(round(n * 0.15))
         s = slice(margin, max(margin + 3, n - margin))
     else:
@@ -114,9 +137,10 @@ def analyze_sit_to_stand(
 ) -> Dict[str, Any]:
     """
     动作 1：坐站起立（5 次）
-    核心信号：坐位 ~20% 体重 → 站直 ~100% 体重（手扶时略有下降）。
-    通过双滞回状态机识别每一次“完全站直”周期。
+    核心信号：坐位 0~20% 体重 → 站直 ~100% 体重（手扶时略有下降）。
+    先自动清洗边缘干扰与首尾长空等，再通过双滞回状态机+双足承重校验识别每一次“完全站直”周期（剔除单脚走过误触）。
     """
+    rec = clean_trial_recording(rec, action_code=ACTION_SIT_TO_STAND, allow_zero_gaps=True)
     total, left, right, split_col = compute_left_right_series(
         rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
     )
@@ -173,9 +197,13 @@ def analyze_sit_to_stand(
         elif state == "STANDING":
             plateau_mask[i] = True
             if r <= sit_return_thr:
-                # 完成一次站直并回坐
+                # 完成一次站直并回坐：额外校验站直平台期非单脚瞬间踩过（双足均承重 >= 12%）
                 cycle_dur = float(t[i] - t[rise_start_idx])
-                if cycle_dur >= min_cycle_sec:
+                seg_l = float(np.sum(left[stand_enter_idx:i + 1]))
+                seg_r = float(np.sum(right[stand_enter_idx:i + 1]))
+                seg_lr = seg_l + seg_r
+                bilateral_ok = (seg_lr > 1e-6) and (min(seg_l, seg_r) / seg_lr >= 0.12)
+                if cycle_dur >= min_cycle_sec and bilateral_ok:
                     peak_idx = stand_enter_idx + int(np.argmax(ratio[stand_enter_idx:i + 1]))
                     cycles.append({
                         "start_t": float(t[rise_start_idx]),
@@ -188,14 +216,18 @@ def analyze_sit_to_stand(
 
     # 若结束时受试者停留在最后一次完全站直状态（第 5 次站直即完成），也计入最后一次
     if state == "STANDING" and (t[-1] - t[rise_start_idx]) >= 0.4:
-        peak_idx = stand_enter_idx + int(np.argmax(ratio[stand_enter_idx:]))
-        cycles.append({
-            "start_t": float(t[rise_start_idx]),
-            "stand_t": float(t[peak_idx]),
-            "end_t": float(t[-1]),
-            "duration_sec": round(float(t[-1] - t[rise_start_idx]), 2),
-            "peak_ratio": round(float(ratio[peak_idx]), 3),
-        })
+        seg_l = float(np.sum(left[stand_enter_idx:]))
+        seg_r = float(np.sum(right[stand_enter_idx:]))
+        seg_lr = seg_l + seg_r
+        if seg_lr > 1e-6 and (min(seg_l, seg_r) / seg_lr >= 0.12):
+            peak_idx = stand_enter_idx + int(np.argmax(ratio[stand_enter_idx:]))
+            cycles.append({
+                "start_t": float(t[rise_start_idx]),
+                "stand_t": float(t[peak_idx]),
+                "end_t": float(t[-1]),
+                "duration_sec": round(float(t[-1] - t[rise_start_idx]), 2),
+                "peak_ratio": round(float(ratio[peak_idx]), 3),
+            })
 
     detected_reps = len(cycles)
     used_cycles = cycles[:target_reps]
@@ -261,8 +293,9 @@ def analyze_heel_raise(
 ) -> Dict[str, Any]:
     """
     动作 2：提踵（10 次/组）
-    核心信号：提踵抬起时足跟区压力从 ~45% 体重降至接近零，前脚掌承接全部负荷。
+    核心信号：提踵抬起时双足足跟区压力降至接近零，双侧前脚掌同时承重（过滤走上/走下垫单脚脚步干扰）。
     """
+    rec = clean_trial_recording(rec, action_code=ACTION_HEEL_RAISE, allow_zero_gaps=False)
     total, left, right, split_col = compute_left_right_series(
         rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
     )
@@ -309,7 +342,12 @@ def analyze_heel_raise(
         else:
             if hs >= exit_thr or i == heel_share.size - 1:
                 dur = float(t[i] - t[start_idx])
-                if dur >= 0.40:
+                # 剔除走上/走下垫时的单脚脚步干扰：真实双足提踵顶峰期左右前掌应同时受力（较轻侧 >= 15%）
+                ep_lf = float(np.sum(fh["left_fore"][start_idx:i + 1]))
+                ep_rf = float(np.sum(fh["right_fore"][start_idx:i + 1]))
+                ep_lrf = ep_lf + ep_rf
+                bilateral_fore = (ep_lrf > 1e-6) and (min(ep_lf, ep_rf) / ep_lrf >= 0.15)
+                if dur >= 0.40 and bilateral_fore:
                     seg = heel_share[start_idx:i + 1]
                     min_hs = float(np.min(seg))
                     min_idx = start_idx + int(np.argmin(seg))
@@ -390,13 +428,14 @@ def analyze_single_leg(
     rec: TrialRecording,
     baseline_load: float,
     support_side: str,
-    max_duration: float = 30.0,
+    max_duration: float = 15.0,
     hint_split_col: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    动作 3：单腿站立（左/右各最多 30 秒）
-    核心信号：抬起侧压力骤降至接近零，支撑侧升至全部体重；抬起脚一触地压力立即出现。
+    动作 3：单腿站立（左/右各最多 15 秒，对老年肌少症患者更友好；落脚即自动停表）
+    先清洗首尾空垫与走过垫面的边缘干扰，再识别主有效单腿保持段（自动跳过开头 <0.6s 的上垫迈步）。
     """
+    rec = clean_trial_recording(rec, action_code=ACTION_SINGLE_LEG, allow_zero_gaps=False)
     total, left, right, split_col = compute_left_right_series(
         rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
     )
@@ -486,18 +525,20 @@ def analyze_single_leg(
             "summary_text": "未检测到对侧脚明显离地（保持时间 0.0s）",
         }
 
-    # 以首段有效离地为主评估段（符合“抬起的脚落地即结束”定义）；若出现多次重新抬起则统计触地次数
-    s_idx, e_idx, raw_dur = segments[0]
+    # 清洗上垫走步干扰：若前段存在短暂上垫迈步（<0.8s）而随后有更长的正式单腿保持段，取最长有效保持段作为主评估段
+    best_seg = max(segments, key=lambda seg: seg[2])
+    s_idx, e_idx, raw_dur = best_seg
     hold_time = min(max_duration, raw_dur)
-    # 结束原因：若在录制末尾仍处于单腿离地且已满 30s，为达时上限；若中途对侧脚出现压力回升，为触地结束
+    # 结束原因：若保持满 15s 上限为达标上限；若该段结束后对侧脚出现压力回升则为触地结束
     touched_after = (e_idx < n - 2) and bool(np.any(lifted_ratio[e_idx + 1:] > 0.09))
-    if hold_time >= max_duration - 0.15 and not touched_after:
-        ended_by = "达到时间上限"
+    if hold_time >= max_duration - 0.15:
+        ended_by = "达到 15s 满分上限"
         touchdown_count = 0
     elif touched_after:
         ended_by = "对侧脚触地"
-        # 每段离地后发生触地均计入触地次数
-        touchdown_count = max(1, sum(1 for _, ei, _ in segments if ei < n - 2 and np.any(lifted_ratio[ei + 1:] > 0.09)))
+        # 仅统计有效保持段之后发生的触地次数（排除前导走上垫的迈步）
+        valid_segs = [seg for seg in segments if seg[2] >= 0.8 or seg is best_seg]
+        touchdown_count = max(1, sum(1 for _, ei, _ in valid_segs if ei < n - 2 and np.any(lifted_ratio[ei + 1:] > 0.09)))
     else:
         ended_by = "手动结束"
         touchdown_count = 0
@@ -535,8 +576,9 @@ def analyze_stepping(
 ) -> Dict[str, Any]:
     """
     动作 4：原地踏步（30 秒/遍）
-    核心信号：左右脚交替整只脚离地/落地；30 秒约 40-60 步。
+    核心信号：左右脚交替整只脚离地/落地；先清洗首尾空垫与边缘干扰，并剔除首尾 1.5s 起停过渡段。
     """
+    rec = clean_trial_recording(rec, action_code=ACTION_STEPPING, allow_zero_gaps=False)
     total, left, right, split_col = compute_left_right_series(
         rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
     )
@@ -606,12 +648,18 @@ def analyze_stepping(
         cadence_spm = 0.0
         rhythm_cv = 0.0
 
-    # 单脚支撑与双脚同时着地相位统计
-    dt = np.diff(ts)
+    # 单脚支撑与双脚同时着地相位统计（若有连续有效踏步，则限定在首末落地之间的实际踏步区间内统计，避免开拍前/结束前站立停顿虚高双支撑占比）
+    if step_count >= 4 and float(all_strikes[-1] - all_strikes[0]) >= 3.0:
+        active_step_mask = (ts >= all_strikes[0]) & (ts <= all_strikes[-1])
+        ts_phase = ts[active_step_mask]
+        cl_phase = cl[active_step_mask]
+        cr_phase = cr[active_step_mask]
+    else:
+        ts_phase, cl_phase, cr_phase = ts, cl, cr
+
+    dt = np.diff(ts_phase)
     if dt.size > 0:
-        l_only = cl[:-1] & (~cr[:-1])
-        r_only = cr[:-1] & (~cl[:-1])
-        both_on = cl[:-1] & cr[:-1]
+        both_on = cl_phase[:-1] & cr_phase[:-1]
         total_t = float(np.sum(dt))
         double_support_pct = round((float(np.sum(dt[both_on])) / total_t * 100.0) if total_t > 1e-6 else 0.0, 1)
     else:

@@ -147,17 +147,17 @@ ACTION_DEFINITIONS: Dict[str, ActionDefinition] = {
         evaluation_focus="静态平衡能力与跌倒风险",
         default_facing=FACING_AWAY_CHAIR,
         target_reps=0,
-        target_duration_sec=30,
+        target_duration_sec=15,
         auto_finish_on_time=True,
         min_finish_sec=1,
         rest_between_trials_sec=0,
         is_mandatory=False,
         instructions=(
             "1. 侧对墙或桌子站在传感垫中央，按提示抬起非支撑脚离开垫面（约一拳高，不贴支撑腿）。\n"
-            "2. 尽量保持，单次最长 30 秒；抬起脚落地自动结束计时（也可手动点击完成）。\n"
+            "2. 尽量保持，单次最长 15 秒即达标自动结束；坚持不到 15 秒时，抬起脚一落地即自动停表，无需硬撑。\n"
             "3. 左/右脚各测 1 次；不能完成单侧或整项可直接跳过。"
         ),
-        safety_tip="安全提示：工作人员须站在受试者非扶手一侧近身保护！",
+        safety_tip="安全提示：工作人员须站在受试者非扶手一侧近身保护！15 秒上限对老年患者更友好，落脚即停。",
         facing_tip="站立朝向：侧对长边墙壁/桌子，面向传感垫短边。",
     ),
     ACTION_STEPPING: ActionDefinition(
@@ -276,18 +276,18 @@ NORMAL_REFERENCES: Dict[str, NormalReference] = {
     ),
     "sls_best_left": NormalReference(
         key="sls_best_left", action_code=ACTION_SINGLE_LEG, label="左腿较佳保持时间", unit="s",
-        direction="higher", display_text="≥ 5.0（优≥15.0）", ref_line=15.0, low=5.0,
-        clinical_basis="Vellas 1997 参考界值（<5s 提示跌倒风险较高）",
+        direction="higher", display_text="≥ 5.0（满15.0）", ref_line=15.0, low=5.0,
+        clinical_basis="Vellas 1997 参考界值（<5s 跌倒风险高，15s 为老年友好满分上限）",
     ),
     "sls_best_right": NormalReference(
         key="sls_best_right", action_code=ACTION_SINGLE_LEG, label="右腿较佳保持时间", unit="s",
-        direction="higher", display_text="≥ 5.0（优≥15.0）", ref_line=15.0, low=5.0,
-        clinical_basis="Vellas 1997 参考界值（<5s 提示跌倒风险较高）",
+        direction="higher", display_text="≥ 5.0（满15.0）", ref_line=15.0, low=5.0,
+        clinical_basis="Vellas 1997 参考界值（<5s 跌倒风险高，15s 为老年友好满分上限）",
     ),
     "sls_best_mean": NormalReference(
         key="sls_best_mean", action_code=ACTION_SINGLE_LEG, label="单腿平均保持时间", unit="s",
-        direction="higher", display_text="≥ 5.0（优≥15.0）", ref_line=15.0, low=5.0,
-        clinical_basis="Vellas 1997 静态平衡参考",
+        direction="higher", display_text="≥ 5.0（满15.0）", ref_line=15.0, low=5.0,
+        clinical_basis="Vellas 1997 静态平衡参考（15s 达标满分）",
     ),
     "sls_symmetry_ratio": NormalReference(
         key="sls_symmetry_ratio", action_code=ACTION_SINGLE_LEG, label="单腿左右对称比", unit="%",

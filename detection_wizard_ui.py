@@ -4,11 +4,11 @@
 V2.0 五阶段多试次检测向导（保持现有医院风格）。
 
 核心能力：
-  - 统一执行 准备0(静立称重) + 4 动作(坐站起立/提踵/单腿站立/原地踏步) 共 11 个有序试次
-  - 支持第 1 遍完即跳至下一动作、未做满次数按比例折算、跳过动作/单侧(记 0 分)、单试次重测
+  - 统一执行 准备0(静立称重) + 4 动作(坐站起立/提踵/单腿站立左·右/原地踏步) 共 6 个有序试次
+  - 支持未做满次数按比例折算、跳过动作/单侧(记 0 分)、单试次重测
   - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示引导受试者调整朝向后重测
-  - 单腿站立实时监测离地起表与对侧触地自动停表（上限 30s）
-  - 遍/组间内置休息倒计时（60s / 30s，支持跳过休息）
+  - 单腿站立实时监测离地起表与对侧触地自动停表（患者友好上限 15s，坚持不到 15s 落脚即停）
+  - 试次间可选短暂休息，支持直接进入下一项
   - 红色“不适/疲劳立即停止”急停按钮，安全保留全部已完成数据
   - 每个试次保存后立即在本地执行轻量算法质检并展示即时结果
 """
@@ -95,6 +95,7 @@ class TrialRecorder:
         self.started_monotonic = time.monotonic()
         self.frames: queue.Queue = queue.Queue(maxsize=512)
         self.stopping = threading.Event()
+        self.paused = threading.Event()
         self.done = threading.Event()
         self.rows = 0
         self.dropped_bad_frames = 0
@@ -121,7 +122,7 @@ class TrialRecorder:
         self.interface.set_frame_listener(self.accept)
 
     def accept(self, frame):
-        if self.error or self.stopping.is_set() or frame["captured_monotonic"] < self.started_monotonic:
+        if self.error or self.stopping.is_set() or self.paused.is_set() or frame["captured_monotonic"] < self.started_monotonic:
             return
         if frame["connection_generation"] != self.generation:
             self.error = "采集中设备重新连接，请重新执行本试次"
@@ -196,7 +197,7 @@ class TrialRecorder:
                 if self.sls_lifted_since is None:
                     if is_one_foot:
                         self._sls_off_streak += 1
-                        if self._sls_off_streak >= 6:  # 约 0.13s 确认抬脚离地
+                        if self._sls_off_streak >= 8:  # 约 0.18s 确认抬脚离地
                             self.sls_lifted_since = elapsed
                             self._sls_touch_streak = 0
                     else:
@@ -206,7 +207,14 @@ class TrialRecorder:
                     if (not is_one_foot) and (span_mm > single_max_mm + 25.0 or tot < base * 0.20):
                         self._sls_touch_streak += 1
                         if self._sls_touch_streak >= 4:  # 约 0.09s 确认对侧脚触地
-                            self.sls_auto_touchdown = True
+                            if self.sls_hold_sec >= 0.8:
+                                self.sls_auto_touchdown = True
+                            else:
+                                # 短于 0.8s 视为上垫迈步过渡，自动重置等待正式单腿抬脚
+                                self.sls_lifted_since = None
+                                self.sls_hold_sec = 0.0
+                                self._sls_off_streak = 0
+                                self._sls_touch_streak = 0
                     else:
                         self._sls_touch_streak = 0
 
@@ -902,15 +910,22 @@ class DetectionWizardDialog:
 
         trial = self._current_trial()
         ad = ACTION_DEFINITIONS[trial["action_code"]]
-        elapsed = time.monotonic() - rec.started_monotonic
+        elapsed = max(0.0, time.monotonic() - rec.started_monotonic)
         elapsed_i = int(elapsed)
-        remaining = max(0, ad.target_duration_sec - elapsed_i)
-
-        self.elapsed_label.config(text=f"{elapsed_i // 60:02d}:{elapsed_i % 60:02d}")
-        self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
-        self.time_progress["value"] = min(ad.target_duration_sec, elapsed)
 
         snap = rec.get_live_snapshot()
+        if trial["action_code"] == ACTION_SINGLE_LEG:
+            hold_sec = float(snap["sls_hold_sec"]) if snap["sls_lifted"] else 0.0
+            remaining = max(0, int(ad.target_duration_sec - hold_sec))
+            self.elapsed_label.config(text=f"{int(hold_sec) // 60:02d}:{int(hold_sec) % 60:02d}")
+            self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
+            self.time_progress["value"] = min(ad.target_duration_sec, hold_sec)
+        else:
+            remaining = max(0, ad.target_duration_sec - elapsed_i)
+            self.elapsed_label.config(text=f"{elapsed_i // 60:02d}:{elapsed_i % 60:02d}")
+            self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
+            self.time_progress["value"] = min(ad.target_duration_sec, elapsed)
+
         base_load = float(self.session_info.get("baseline_total_load") or 0.0)
         if base_load > 50:
             pct_bw = snap["total_load"] / base_load * 100.0
@@ -938,6 +953,8 @@ class DetectionWizardDialog:
             )
             if chk.is_mismatch:
                 self._cancel_callback()
+                rec.paused.set()
+                pause_start = time.monotonic()
                 other_facing = FACING_WALL if rec.trial_meta["facing"] == FACING_AWAY_CHAIR else FACING_AWAY_CHAIR
                 other_cn = "面向长边(墙/屏)" if other_facing == FACING_WALL else "面向短边(背靠椅)"
                 choice = messagebox.askyesnocancel(
@@ -964,16 +981,28 @@ class DetectionWizardDialog:
 
                     self._drain_recording(False, _after_abort)
                     return
+                # 忽略提示继续采集：扣除弹窗停留时长并恢复收帧，防止产生超大文件或直接超时
+                rec.started_monotonic += (time.monotonic() - pause_start)
+                rec.paused.clear()
 
         # ---- 单腿站立实时提示与触地自动停表 ----
         if trial["action_code"] == ACTION_SINGLE_LEG:
             if snap["sls_lifted"]:
-                self.status_label.config(text=f"🟢 单腿保持中：{snap['sls_hold_sec']:.1f} 秒（上限 30.0s）", fg="#28a745")
+                self.status_label.config(
+                    text=f"🟢 单腿保持中：{snap['sls_hold_sec']:.1f} 秒（满 {ad.target_duration_sec}s 即达标，落脚自动停表）",
+                    fg="#28a745",
+                )
                 if snap["sls_auto_touchdown"] or snap["sls_hold_sec"] >= ad.target_duration_sec:
                     self.finish_current_trial(automatic=True)
                     return
             else:
-                self.status_label.config(text="🔴 请抬起非支撑脚离开垫面（离地自动开始计时）...", fg="#d32f2f")
+                self.status_label.config(text="🔴 请抬起非支撑脚离开垫面（离地起表，坚持不到 15s 落脚即自动停表）...", fg="#d32f2f")
+            # 单腿站立预留最多 15s 站稳准备缓冲，避免准备几秒就把 15s 保持时间提前截断
+            if elapsed >= ad.target_duration_sec + 15:
+                self.finish_current_trial(automatic=True)
+            else:
+                self._schedule(200, self._timer_tick)
+            return
 
         if remaining == 0 and ad.auto_finish_on_time:
             self.finish_current_trial(automatic=True)

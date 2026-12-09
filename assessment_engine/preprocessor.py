@@ -130,6 +130,143 @@ def frames_to_recording(
     )
 
 
+def clean_trial_recording(
+    rec: TrialRecording,
+    action_code: str = "",
+    allow_zero_gaps: bool = False,
+) -> TrialRecording:
+    """
+    面向真实临床场地的数据自动清洗（防误踩、防路过干扰、防按键前后空垫等待）：
+      1. 空间主站立区聚焦：基于全段有效帧的平均压力分布定位受试者主站立区（±340mm 前后 × ±380mm 左右），
+         自动屏蔽 1650×900mm 大垫远端路人走过、保护人员踩边角或椅脚误压产生的孤立干扰斑块；
+      2. 单点瞬时毛刺抑制：清除孤立单像素噪点；
+      3. 前导/尾随空垫静默裁切：裁掉按下“开始”后尚未上垫、以及做完走下垫后未点“完成”的空白段
+         （坐站起立保留首尾最多 1.0s 坐位零压缓冲，确保不切掉第 1 次起立与最后 1 次回坐）。
+    """
+    frames = rec.frames_body.copy()
+    times = rec.times.copy()
+    n, h, w = frames.shape
+    if n < 3:
+        return rec
+
+    frame_totals = frames.sum(axis=(1, 2))
+    active_idx = np.nonzero(frame_totals > 40.0)[0]
+    if active_idx.size < 2:
+        return rec
+
+    # 1. 空间主站立区聚焦（基于物理毫米距离的连通组筛选：选总质量最大的受试者双足主簇，
+    #    不受远端路人走过或保护人员长时间踩边角拉偏质心的影响）
+    mean_img = frames[active_idx].mean(axis=0)
+    peak_m = float(mean_img.max())
+    masked_cells = 0
+    if peak_m > 1.0:
+        strong_pts = np.argwhere(mean_img >= max(peak_m * 0.12, 1.5))
+        if strong_pts.shape[0] > 0:
+            fwd_p = max(rec.fwd_pitch_mm, 10.0)
+            lr_p = max(rec.lr_pitch_mm, 10.0)
+            # 按物理距离 <= 450mm 将邻近压力点归为同一“站立主体组”（同一人的左右脚间距约 200-400mm 必同组，远端路人独立成组）
+            n_pts = strong_pts.shape[0]
+            visited = np.zeros(n_pts, dtype=bool)
+            best_group_mass = -1.0
+            best_group_pts = None
+            for idx in range(n_pts):
+                if visited[idx]:
+                    continue
+                queue_idx = [idx]
+                visited[idx] = True
+                group = []
+                while queue_idx:
+                    cur = queue_idx.pop()
+                    group.append(cur)
+                    r0, c0 = strong_pts[cur]
+                    for j in range(n_pts):
+                        if not visited[j]:
+                            dr_mm = abs(int(strong_pts[j, 0]) - int(r0)) * fwd_p
+                            dc_mm = abs(int(strong_pts[j, 1]) - int(c0)) * lr_p
+                            if dr_mm <= 380.0 and dc_mm <= 460.0:
+                                visited[j] = True
+                                queue_idx.append(j)
+                g_pts = strong_pts[group]
+                g_mass = float(mean_img[g_pts[:, 0], g_pts[:, 1]].sum())
+                if g_mass > best_group_mass:
+                    best_group_mass = g_mass
+                    best_group_pts = g_pts
+
+            if best_group_pts is not None and best_group_mass > 0:
+                g_weights = mean_img[best_group_pts[:, 0], best_group_pts[:, 1]]
+                r_center = float(np.dot(best_group_pts[:, 0], g_weights) / best_group_mass)
+                c_center = float(np.dot(best_group_pts[:, 1], g_weights) / best_group_mass)
+                rr, cc = np.mgrid[0:h, 0:w]
+                fwd_dist_mm = np.abs(rr - r_center) * fwd_p
+                lr_dist_mm = np.abs(cc - c_center) * lr_p
+                roi_mask = (fwd_dist_mm <= 360.0) & (lr_dist_mm <= 400.0)
+                outside = ~roi_mask
+                masked_cells = int(np.count_nonzero(mean_img[outside] > 0.5))
+                if masked_cells > 0:
+                    frames[:, outside] = 0.0
+
+    # 2. 前导 / 尾随空垫静默段裁切 + 独立走过干扰段剔除（重新计算清洗后的每帧总负荷）
+    cleaned_totals = frames.sum(axis=(1, 2))
+    valid_idx = np.nonzero(cleaned_totals > 40.0)[0]
+    if valid_idx.size < 2:
+        return rec
+
+    start_i = int(valid_idx[0])
+    end_i = int(valid_idx[-1])
+    dropped_walkthrough_segments = 0
+
+    if allow_zero_gaps:
+        # 坐站起立坐下时可能读到 0：保留首尾最多 1.0s 的坐位前导/尾随段，裁掉多余的十几秒空等
+        pad = int(round(rec.fps * 1.0))
+        start_i = max(0, start_i - pad)
+        end_i = min(n - 1, end_i + pad)
+    else:
+        # 连续在垫类动作（静立/提踵/单腿/踏步）：若按下开始后有人从垫上走过（踩踏后离垫 >= 0.75s），
+        # 随后受试者才上垫完成主测试，则按空垫间隔拆段并保留总负荷占比最大的主测试片段
+        max_gap_sec = 0.75
+        segments: List[Tuple[int, int, float]] = []
+        seg_s = int(valid_idx[0])
+        prev_i = seg_s
+        for idx_val in valid_idx[1:]:
+            cur_i = int(idx_val)
+            if float(times[cur_i] - times[prev_i]) > max_gap_sec:
+                segments.append((seg_s, prev_i, float(np.sum(cleaned_totals[seg_s:prev_i + 1]))))
+                seg_s = cur_i
+            prev_i = cur_i
+        segments.append((seg_s, prev_i, float(np.sum(cleaned_totals[seg_s:prev_i + 1]))))
+        if len(segments) > 1:
+            best_seg = max(segments, key=lambda item: item[2])
+            start_i, end_i = best_seg[0], best_seg[1]
+            dropped_walkthrough_segments = len(segments) - 1
+
+    trimmed_head_sec = round(float(times[start_i] - times[0]), 2)
+    trimmed_tail_sec = round(float(times[-1] - times[end_i]), 2)
+
+    sub_frames = frames[start_i:end_i + 1]
+    sub_times = times[start_i:end_i + 1] - times[start_i]
+    sub_dur = float(sub_times[-1] - sub_times[0]) if sub_times.size >= 2 else 0.0
+
+    meta = dict(rec.metadata)
+    meta["cleaning"] = {
+        "action_code": action_code,
+        "original_frames": n,
+        "kept_frames": int(sub_frames.shape[0]),
+        "trimmed_head_sec": trimmed_head_sec,
+        "trimmed_tail_sec": trimmed_tail_sec,
+        "masked_edge_cells": masked_cells,
+        "dropped_walkthrough_segments": dropped_walkthrough_segments,
+    }
+    return TrialRecording(
+        times=sub_times,
+        frames_body=sub_frames,
+        fwd_pitch_mm=rec.fwd_pitch_mm,
+        lr_pitch_mm=rec.lr_pitch_mm,
+        fps=rec.fps,
+        duration_sec=sub_dur,
+        metadata=meta,
+    )
+
+
 def load_trial_csv(
     csv_path: str | Path,
     facing: Optional[str] = None,
