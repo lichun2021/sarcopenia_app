@@ -21,6 +21,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Dict, List, Optional
 
 from analysis_job import run_local_session_analysis
+from app_version import APP_VERSION
 from assessment_database import AssessmentDatabase, assessment_db as db
 from assessment_protocol import ACTION_DEFINITIONS, ACTION_ORDER
 from data_processor import DataProcessor
@@ -34,6 +35,8 @@ from device_config import (
 from mat_profile import DEFAULT_MAT_PROFILE, get_mat_profile
 from patient_manager_ui import PatientManagerDialog, open_local_file
 from serial_interface import auto_discover_mat_port
+from update_dialog_ui import UpdateDialog
+from updater import check_for_updates, cleanup_old_update_artifacts, load_update_config
 from visualization import HeatmapVisualizer
 from window_manager import WindowLevel, WindowManager, setup_fullscreen
 
@@ -232,10 +235,13 @@ class PressureSensorUI:
         self._auto_discovering = False
         self._in_device_config_dialog = False
         self._last_failed_ports: Dict[str, float] = {}
+        self._pending_update_result = None
 
+        cleanup_old_update_artifacts()
         self.setup_ui()
         self.root.after(80, self._stage1_show_window)
         self.root.after_idle(self._lazy_init_visualizer)
+        self.root.after(3000, self._background_check_update)
 
     def _setup_styles(self):
         """严格沿用原有医院蓝白 TTK 样式定义。"""
@@ -283,6 +289,8 @@ class PressureSensorUI:
 
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="帮助", menu=help_menu)
+        help_menu.add_command(label="🔄 检查软件更新", command=self.show_update_dialog)
+        help_menu.add_separator()
         help_menu.add_command(label="📋 V2.0 精简评估流程说明", command=self.show_protocol_help)
         help_menu.add_command(label="ℹ️ 关于系统", command=self.show_about_dialog)
 
@@ -343,6 +351,13 @@ class PressureSensorUI:
             font=("Microsoft YaHei UI", 9 if sw <= 1366 else 10, "bold"),
         )
         self.status_label.pack(side="right")
+
+        # 发现远程更高版本时自动浮现的升级提醒按钮（默认隐藏不占空间）
+        self.update_badge_btn = tk.Button(
+            right_ctrl, text="", command=self.show_update_dialog,
+            bg="#e8f5e9", fg="#1b5e20", activebackground="#c8e6c9", activeforeground="#1b5e20",
+            font=("Microsoft YaHei UI", 9, "bold"), relief="solid", bd=1, padx=8, pady=2, cursor="hand2",
+        )
 
         # 中部左右分栏（响应式宽比：小屏自动压缩右栏宽度，确保左侧 1650×900 热力图始终宽大清晰）
         content_frame = ttk.Frame(main_frame, style="Hospital.TFrame")
@@ -962,12 +977,63 @@ class PressureSensorUI:
                      "• 第 1 次评估仅对照普通人标准；复评默认对照【普通人标准 + 上一次评估】，并支持手动切换为【首次测试 T0】或任意历史次。")
         messagebox.showinfo("V2.0 评估流程说明", "\n".join(lines), parent=self.root)
 
+    def show_update_dialog(self):
+        UpdateDialog(
+            self.root,
+            initial_result=self._pending_update_result,
+            on_ready_to_exit=self.on_closing,
+            is_busy_check=lambda: bool(self.detection_in_progress or self._analysis_cancel is not None),
+        )
+
+    def _background_check_update(self):
+        """启动后在后台静默检查远程 JSON 版本（离线或未配置地址时静默跳过，绝不阻塞主界面）。"""
+        cfg = load_update_config()
+        if not cfg.auto_check_on_startup or not cfg.manifest_url:
+            return
+        state: Dict[str, Any] = {"done": False, "result": None}
+        lock = threading.Lock()
+
+        def worker():
+            try:
+                res = check_for_updates(
+                    manifest_url=cfg.manifest_url,
+                    current_version=APP_VERSION,
+                    allow_http=cfg.allow_http,
+                    timeout_sec=cfg.timeout_sec,
+                )
+                with lock:
+                    state["result"] = res
+            except Exception:
+                pass
+            finally:
+                with lock:
+                    state["done"] = True
+
+        def poll():
+            if not self.root.winfo_exists():
+                return
+            with lock:
+                done = state["done"]
+                res = state["result"]
+            if not done:
+                self.root.after(200, poll)
+                return
+            if res is not None and res.has_update and res.manifest is not None:
+                self._pending_update_result = res
+                self.update_badge_btn.config(text=f"🔔 新版本 v{res.manifest.version}")
+                self.update_badge_btn.pack(side="right", padx=(0, 10))
+                self.add_log(f"发现新版本 v{res.manifest.version}（当前 v{APP_VERSION}），点击顶部提醒或【帮助 → 检查软件更新】即可升级。")
+
+        threading.Thread(target=worker, name="startup-update-check", daemon=True).start()
+        self.root.after(200, poll)
+
     def show_about_dialog(self):
         messagebox.showinfo(
             "关于智能肌少症检测系统",
-            "智能肌少症检测系统（V2.0 下肢功能康复评估方向）\n\n"
+            f"智能肌少症检测系统（v{APP_VERSION} · V2.0 下肢功能康复评估方向）\n\n"
             "• 适配硬件：JQGY-YL-295 1024 步道传感垫（1650×900mm，32×32，45Hz）\n"
             "• 核心特性：0+4 精简大信号动作 · 7 维度 100 分 · 双标准对比 · 医学人形分部位着色 PDF 报告\n"
+            "• 在线升级：菜单【帮助 → 检查软件更新】支持远程 JSON 版本比对与自动替换升级\n"
             "• 平台：肌智神护 AI 平台",
             parent=self.root,
         )

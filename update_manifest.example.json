@@ -1,0 +1,10 @@
+{
+  "version": "2.1.0",
+  "download_url": "https://your-server.example.com/releases/SarcopeniaApp-2.1.0.exe",
+  "package_type": "exe",
+  "sha256": "请替换为新版本文件真实 SHA-256 十六进制值（可通过 certutil -hashfile SarcopeniaApp.exe SHA256 获取）",
+  "size_bytes": 52428800,
+  "release_date": "2026-12-10",
+  "mandatory": false,
+  "release_notes": "1. 优化热力图与向导多分辨率自适应显示\n2. 升级双标准综合 A4 医疗 PDF 报告\n3. 修复单腿站立与串口断帧稳定性问题"
+}
