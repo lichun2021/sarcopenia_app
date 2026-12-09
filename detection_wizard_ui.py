@@ -9,7 +9,7 @@ V2.0 五阶段多试次检测向导（保持现有医院风格）。
   - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示引导受试者调整朝向后重测
   - 单腿站立实时监测离地起表与对侧触地自动停表（患者友好上限 15s，坚持不到 15s 落脚即停）
   - 试次间可选短暂休息，支持直接进入下一项
-  - 红色“不适/疲劳立即停止”急停按钮，安全保留全部已完成数据
+  - 右侧常驻实时 1650×900 足底压力热力图（测前校准站位、测中实时可见），与下方站姿图示 1:1 方向同步
   - 每个试次保存后立即在本地执行轻量算法质检并展示即时结果
 """
 
@@ -60,6 +60,7 @@ from mat_profile import (
     orient_to_body_frame,
 )
 from stance_diagram import render_stance_diagram_image
+from visualization import LiveHeatmapCanvas
 
 
 class TrialRecorder:
@@ -345,6 +346,9 @@ class DetectionWizardDialog:
         try:
             self.create_ui()
             self.update_trial_view()
+            vis = getattr(self.main_ui, "visualizer", None)
+            if vis is not None and getattr(vis, "_last_raw_matrix", None) is not None and self._ready_interface() is not None:
+                self.update_live_heatmap(vis._last_raw_matrix, getattr(vis, "_last_stats", None))
         except Exception:
             try:
                 self.dialog.destroy()
@@ -370,9 +374,9 @@ class DetectionWizardDialog:
         sh = self.dialog.winfo_screenheight()
         req_w = self.dialog.winfo_reqwidth()
         req_h = self.dialog.winfo_reqheight()
-        w = min(max(940, req_w + 16), max(840, sw - 40))
-        h = min(max(760, req_h + 16), max(660, sh - 60))
-        self.dialog.minsize(min(880, w), min(680, h))
+        w = min(max(1140, req_w + 16), max(960, sw - 40))
+        h = min(max(690, req_h + 16), max(620, sh - 60))
+        self.dialog.minsize(min(1040, w), min(640, h))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
         self.dialog.geometry(f"{w}x{h}+{x}+{y}")
@@ -381,46 +385,33 @@ class DetectionWizardDialog:
         main_frame = ttk.Frame(self.dialog, padding="14 10 14 10", style="Hospital.TFrame")
         main_frame.pack(fill="both", expand=True)
 
-        # 底部两行按钮区优先固定在窗口底端，确保任何缩放/分辨率下急停与开始采集按钮绝不被裁切
+        # 底部单行精简按钮区优先固定在窗口底端，确保任何分辨率下所有主按钮绝不被裁切
         bottom_area = ttk.Frame(main_frame, style="Hospital.TFrame")
-        bottom_area.pack(side="bottom", fill="x", pady=(6, 0))
+        bottom_area.pack(side="bottom", fill="x", pady=(8, 0))
 
-        btn_row1 = ttk.Frame(bottom_area, style="Hospital.TFrame")
-        btn_row1.pack(fill="x", pady=(0, 6))
-
-        self.prev_btn = ttk.Button(btn_row1, text="◀️ 上一项", command=self.prev_trial)
+        self.prev_btn = ttk.Button(bottom_area, text="◀️ 上一项", command=self.prev_trial)
         self.prev_btn.pack(side="left", padx=(0, 6))
 
-        self.next_btn = ttk.Button(btn_row1, text="下一项 ▶️", command=self.next_trial)
+        self.next_btn = ttk.Button(bottom_area, text="下一项 ▶️", command=self.next_trial)
         self.next_btn.pack(side="left", padx=(0, 6))
 
-        self.skip_btn = ttk.Button(btn_row1, text="⏭️ 跳过此项(0分)", command=self.skip_current_trial)
+        self.skip_btn = ttk.Button(bottom_area, text="⏭️ 跳过此项(0分)", command=self.skip_current_trial)
         self.skip_btn.pack(side="left", padx=(0, 6))
 
-        self.retry_btn = ttk.Button(btn_row1, text="🔄 重测此项", command=self.retry_current_trial)
+        self.retry_btn = ttk.Button(bottom_area, text="🔄 重测此项", command=self.retry_current_trial)
         self.retry_btn.pack(side="left", padx=(0, 6))
 
-        self.start_btn = ttk.Button(btn_row1, text="🚀 开始采集", command=self.start_current_trial,
+        self.complete_session_btn = ttk.Button(
+            bottom_area, text="📄 结束评估并生成 PDF 报告", command=self.finish_assessment_now,
+        )
+        self.complete_session_btn.pack(side="right", padx=(8, 0))
+
+        self.start_btn = ttk.Button(bottom_area, text="🚀 开始采集", command=self.start_current_trial,
                                     style="Success.TButton")
         self.start_btn.pack(side="right", padx=(8, 0))
 
-        self.finish_btn = ttk.Button(btn_row1, text="✅ 完成本试次", command=self.finish_current_trial, state="disabled")
+        self.finish_btn = ttk.Button(bottom_area, text="✅ 完成本试次", command=self.finish_current_trial, state="disabled")
         self.finish_btn.pack(side="right")
-
-        btn_row2 = ttk.Frame(bottom_area, style="Hospital.TFrame")
-        btn_row2.pack(fill="x")
-
-        self.abort_btn = tk.Button(
-            btn_row2, text="🛑 不适/疲劳立即停止", command=self.emergency_abort,
-            bg="#dc3545", fg="#ffffff", activebackground="#c82333", activeforeground="#ffffff",
-            font=("Microsoft YaHei UI", 9, "bold"), relief="flat", padx=12, pady=5, cursor="hand2",
-        )
-        self.abort_btn.pack(side="left")
-
-        self.complete_session_btn = ttk.Button(
-            btn_row2, text="📄 结束评估并生成 PDF 报告", command=self.finish_assessment_now,
-        )
-        self.complete_session_btn.pack(side="right")
 
         # 顶部患者与总体进度
         header = ttk.Frame(main_frame, style="Hospital.TFrame")
@@ -443,7 +434,7 @@ class DetectionWizardDialog:
 
         # 5 阶段可视化指示条
         stage_bar = ttk.Frame(main_frame, style="Hospital.TFrame")
-        stage_bar.pack(fill="x", pady=(0, 6))
+        stage_bar.pack(fill="x", pady=(0, 5))
         self.stage_badges: Dict[str, tk.Label] = {}
         for code in ACTION_ORDER:
             ad = ACTION_DEFINITIONS[code]
@@ -464,12 +455,22 @@ class DetectionWizardDialog:
         self.step_progress = ttk.Progressbar(main_frame, mode="determinate", maximum=max(1, self.total_trials))
         self.step_progress.pack(fill="x", pady=(0, 8))
 
-        # 动作信息主卡片
-        content = ttk.LabelFrame(main_frame, text="当前评估试次", padding="10", style="Hospital.TLabelframe")
-        content.pack(fill="x", pady=(0, 6))
+        # 主体双栏驾驶舱：左栏=当前试次指令与采集反馈；右栏=实时足底压力热力图 + 同步站姿参考
+        body_grid = ttk.Frame(main_frame, style="Hospital.TFrame")
+        body_grid.pack(fill="both", expand=True)
+        body_grid.columnconfigure(0, weight=1, minsize=460)
+        body_grid.columnconfigure(1, weight=0)
+        body_grid.rowconfigure(0, weight=1)
+
+        # ==================== 左栏：当前试次指令、计时与质检 ====================
+        left_col = ttk.Frame(body_grid, style="Hospital.TFrame")
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+        content = ttk.LabelFrame(left_col, text="当前评估试次", padding="10", style="Hospital.TLabelframe")
+        content.pack(fill="both", expand=True, pady=(0, 6))
 
         title_row = ttk.Frame(content, style="Hospital.TFrame")
-        title_row.pack(fill="x", pady=(0, 6))
+        title_row.pack(fill="x", pady=(0, 5))
         self.step_title = ttk.Label(title_row, text="", font=("Microsoft YaHei UI", 14, "bold"),
                                     background="#ffffff", foreground="#1976d2")
         self.step_title.pack(side="left")
@@ -477,91 +478,57 @@ class DetectionWizardDialog:
                                            bg="#e3f2fd", fg="#1976d2", padx=8, pady=2)
         self.trial_status_badge.pack(side="right")
 
-        # 设备、时长与可选支撑方式标注行
+        # 设备与时长信息行
         meta_row = ttk.Frame(content, style="Hospital.TFrame")
-        meta_row.pack(fill="x", pady=(0, 6))
-        self.device_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10), background="#ffffff")
-        self.device_label.pack(side="left", padx=(0, 16))
-        self.duration_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 10, "bold"),
+        meta_row.pack(fill="x", pady=(0, 4))
+        self.device_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 9), background="#ffffff")
+        self.device_label.pack(side="left", padx=(0, 12))
+        self.duration_label = ttk.Label(meta_row, text="", font=("Microsoft YaHei UI", 9, "bold"),
                                         background="#ffffff", foreground="#28a745")
-        self.duration_label.pack(side="left", padx=(0, 16))
+        self.duration_label.pack(side="left")
 
-        # 支撑方式轻量标注（或静立称重轻扶勾选）
-        self.option_container = ttk.Frame(meta_row, style="Hospital.TFrame")
-        self.option_container.pack(side="right")
+        # 支撑方式轻量标注独立一行，防止文字过宽拥挤
+        self.option_container = ttk.Frame(content, style="Hospital.TFrame")
+        self.option_container.pack(fill="x", pady=(0, 6))
         self.support_var = tk.StringVar(value=SUPPORT_NONE)
         self.assisted_var = tk.BooleanVar(value=bool(self.session_info.get("baseline_assisted", False)))
 
-        # 操作说明 + 可视化站姿图示 + 安全提示（采用两列 Grid：右侧固定保留图示宽度绝不被挤压裁切）
-        desc_frame = ttk.LabelFrame(content, text="操作说明、站姿图示与安全要点", padding="8", style="Hospital.TLabelframe")
-        desc_frame.pack(fill="x", pady=(0, 6))
-
-        desc_body = ttk.Frame(desc_frame, style="Hospital.TFrame")
-        desc_body.pack(fill="x")
-        desc_body.columnconfigure(0, weight=1)
-        desc_body.columnconfigure(1, weight=0)
-
-        # 左侧：步骤说明与安全提醒（显式设小 width=42，避免默认 80 字符撑爆挤掉右侧图示）
-        desc_left = ttk.Frame(desc_body, style="Hospital.TFrame")
-        desc_left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        # 操作说明与安全要点
+        desc_frame = ttk.LabelFrame(content, text="操作说明与安全要点", padding="8", style="Hospital.TLabelframe")
+        desc_frame.pack(fill="both", expand=True, pady=(0, 6))
 
         self.description_text = tk.Text(
-            desc_left, width=42, height=5, font=("Microsoft YaHei UI", 9),
+            desc_frame, width=42, height=6, font=("Microsoft YaHei UI", 9),
             wrap=tk.WORD, relief="flat", bg="#f8f9fa", fg="#2c3e50", state="disabled",
         )
         self.description_text.pack(fill="both", expand=True)
         self.safety_label = tk.Label(
-            desc_left, text="", font=("Microsoft YaHei UI", 9, "bold"),
-            bg="#fff8e1", fg="#b45309", anchor="w", justify="left", wraplength=500, padx=8, pady=4,
+            desc_frame, text="", font=("Microsoft YaHei UI", 9, "bold"),
+            bg="#fff8e1", fg="#b45309", anchor="w", justify="left", wraplength=470, padx=8, pady=5,
         )
-        self.safety_label.pack(fill="x", pady=(5, 0))
-
-        # 右侧：1650×900 传感垫俯视站姿图示 + 朝向切换（固定列，永不被裁切）
-        desc_right = ttk.Frame(desc_body, style="Hospital.TFrame")
-        desc_right.grid(row=0, column=1, sticky="ne")
-
-        self.stance_canvas = tk.Canvas(
-            desc_right, width=290, height=144, bg="#ffffff",
-            highlightthickness=1, highlightbackground="#cfd8dc",
-        )
-        self.stance_canvas.pack()
-        self._stance_photo = None
-
-        self.facing_var = tk.StringVar(value=FACING_AWAY_CHAIR)
-        facing_row = ttk.Frame(desc_right, style="Hospital.TFrame")
-        facing_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(facing_row, text="站向:", font=("Microsoft YaHei UI", 9, "bold"),
-                  background="#ffffff", foreground="#37474f").pack(side="left", padx=(0, 4))
-        ttk.Radiobutton(
-            facing_row, text="面向短边", variable=self.facing_var,
-            value=FACING_AWAY_CHAIR, command=self._on_facing_changed,
-        ).pack(side="left", padx=(0, 6))
-        ttk.Radiobutton(
-            facing_row, text="面向长边(墙/屏)", variable=self.facing_var,
-            value=FACING_WALL, command=self._on_facing_changed,
-        ).pack(side="left")
+        self.safety_label.pack(fill="x", pady=(6, 0))
 
         # 计时与实时监测区域
         status_frame = ttk.LabelFrame(content, text="采集状态与实时反馈", padding="8", style="Hospital.TLabelframe")
         status_frame.pack(fill="x", pady=(0, 2))
 
         self.status_label = tk.Label(
-            status_frame, text="⏸️ 等待开始", font=("Microsoft YaHei UI", 12, "bold"),
+            status_frame, text="⏸️ 等待开始", font=("Microsoft YaHei UI", 11, "bold"),
             bg="#ffffff", fg="#1976d2",
         )
         self.status_label.pack(pady=(0, 4))
 
         time_row = ttk.Frame(status_frame, style="Hospital.TFrame")
         time_row.pack(fill="x")
-        ttk.Label(time_row, text="已用时间:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
-        self.elapsed_label = tk.Label(time_row, text="00:00", font=("Consolas", 12, "bold"), bg="#ffffff", fg="#e65100")
-        self.elapsed_label.pack(side="left", padx=(6, 20))
+        ttk.Label(time_row, text="已用:", font=("Microsoft YaHei UI", 9), background="#ffffff").pack(side="left")
+        self.elapsed_label = tk.Label(time_row, text="00:00", font=("Consolas", 11, "bold"), bg="#ffffff", fg="#e65100")
+        self.elapsed_label.pack(side="left", padx=(4, 14))
 
-        ttk.Label(time_row, text="上限/剩余:", font=("Microsoft YaHei UI", 10), background="#ffffff").pack(side="left")
-        self.remaining_label = tk.Label(time_row, text="00:10", font=("Consolas", 12, "bold"), bg="#ffffff", fg="#28a745")
-        self.remaining_label.pack(side="left", padx=(6, 20))
+        ttk.Label(time_row, text="上限/剩余:", font=("Microsoft YaHei UI", 9), background="#ffffff").pack(side="left")
+        self.remaining_label = tk.Label(time_row, text="00:10", font=("Consolas", 11, "bold"), bg="#ffffff", fg="#28a745")
+        self.remaining_label.pack(side="left", padx=(4, 10))
 
-        self.live_load_label = tk.Label(time_row, text="实时负荷：--  |  左/右：--", font=("Microsoft YaHei UI", 10),
+        self.live_load_label = tk.Label(time_row, text="实时负荷：--  |  左/右：--", font=("Microsoft YaHei UI", 9),
                                         bg="#ffffff", fg="#37474f")
         self.live_load_label.pack(side="right")
 
@@ -570,19 +537,113 @@ class DetectionWizardDialog:
 
         # 休息倒计时条（默认隐藏）
         self.rest_frame = tk.Frame(status_frame, bg="#e8f5e9", bd=1, relief="solid", padx=8, pady=4)
-        self.rest_label = tk.Label(self.rest_frame, text="", font=("Microsoft YaHei UI", 10, "bold"),
+        self.rest_label = tk.Label(self.rest_frame, text="", font=("Microsoft YaHei UI", 9, "bold"),
                                    bg="#e8f5e9", fg="#1b5e20")
         self.rest_label.pack(side="left")
-        ttk.Button(self.rest_frame, text="⏭️ 跳过休息，直接开始", command=self.skip_rest_timer).pack(side="right")
+        ttk.Button(self.rest_frame, text="⏭️ 跳过休息", command=self.skip_rest_timer).pack(side="right")
 
         # 试次即时质检结果区
-        data_frame = ttk.LabelFrame(main_frame, text="本试次质检结果", padding="8", style="Hospital.TLabelframe")
-        data_frame.pack(fill="x", pady=(0, 4))
+        data_frame = ttk.LabelFrame(left_col, text="本试次质检结果", padding="8", style="Hospital.TLabelframe")
+        data_frame.pack(fill="x")
         self.data_info_label = tk.Label(
             data_frame, text="📊 等待开始采集（完成后自动执行本地信号质检）",
-            font=("Microsoft YaHei UI", 10), bg="#ffffff", fg="#37474f", anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 9), bg="#ffffff", fg="#37474f",
+            anchor="w", justify="left", wraplength=480,
         )
         self.data_info_label.pack(fill="x")
+
+        # ==================== 右栏：实时足底压力热力图 + 同步站姿图示 ====================
+        right_col = ttk.Frame(body_grid, style="Hospital.TFrame")
+        right_col.grid(row=0, column=1, sticky="nsew")
+
+        # 右上：实时压力热力图（测前校准站位 & 测中实时观察压力分布）
+        hm_frame = ttk.LabelFrame(
+            right_col, text="实时足底压力热力图（1650×900 mm）", padding="8 6 8 6", style="Hospital.TLabelframe"
+        )
+        hm_frame.pack(fill="x", pady=(0, 6))
+
+        hm_top = ttk.Frame(hm_frame, style="Hospital.TFrame")
+        hm_top.pack(fill="x", pady=(0, 4))
+        self.hm_stats_label = tk.Label(
+            hm_top, text="峰值: 0  |  总负荷: 0  |  左/右: 0% / 0%  |  触点: 0",
+            font=("Microsoft YaHei UI", 9, "bold"), bg="#ffffff", fg="#1976d2", anchor="w",
+        )
+        self.hm_stats_label.pack(side="left")
+
+        init_connected = self._ready_interface() is not None
+        init_smooth = bool(getattr(getattr(self.main_ui, "visualizer", None), "enable_smoothing", True))
+        self.hm_conn_badge = tk.Label(
+            hm_top,
+            text="● 实时在线" if init_connected else "○ 未连接",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            bg="#ffffff",
+            fg="#28a745" if init_connected else "#90a4ae",
+        )
+        self.hm_conn_badge.pack(side="right")
+
+        self.live_heatmap = LiveHeatmapCanvas(
+            hm_frame,
+            profile=self._get_mat_profile(),
+            rotation_deg=self._get_mat_rotation(),
+            enable_smoothing=init_smooth,
+            connected=init_connected,
+            mat_width_px=440,
+            mat_height_px=240,
+        )
+        self.live_heatmap.canvas.pack()
+
+        hm_ctrl = ttk.Frame(hm_frame, style="Hospital.TFrame")
+        hm_ctrl.pack(fill="x", pady=(4, 0))
+        self.hm_smooth_btn = ttk.Button(
+            hm_ctrl,
+            text="✨ 高清平滑" if init_smooth else "▦ 原始网格",
+            command=self._toggle_wizard_smoothing,
+        )
+        self.hm_smooth_btn.pack(side="left", padx=(0, 6))
+
+        self.hm_flip_btn = ttk.Button(hm_ctrl, text="🔄 翻转180°", command=self._flip_wizard_180)
+        self.hm_flip_btn.pack(side="left", padx=(0, 6))
+
+        ttk.Label(
+            hm_ctrl, text="● 蓝点 = 实时重心(COP)",
+            font=("Microsoft YaHei UI", 8), background="#ffffff", foreground="#607d8b",
+        ).pack(side="right")
+
+        # 右下：1650×900 传感垫俯视站姿图示 + 站向切换（与上方热力图 1:1 方向一致）
+        stance_frame = ttk.LabelFrame(
+            right_col, text="推荐站姿图示与朝向切换（与上方热力图同向）", padding="8 6 8 6", style="Hospital.TLabelframe"
+        )
+        stance_frame.pack(fill="both", expand=True)
+
+        stance_row = ttk.Frame(stance_frame, style="Hospital.TFrame")
+        stance_row.pack(fill="both", expand=True)
+
+        self.stance_canvas = tk.Canvas(
+            stance_row, width=290, height=144, bg="#ffffff",
+            highlightthickness=1, highlightbackground="#cfd8dc",
+        )
+        self.stance_canvas.pack(side="left")
+        self._stance_photo = None
+
+        self.facing_var = tk.StringVar(value=FACING_AWAY_CHAIR)
+        facing_col = ttk.Frame(stance_row, style="Hospital.TFrame")
+        facing_col.pack(side="left", fill="both", expand=True, padx=(12, 0))
+
+        ttk.Label(facing_col, text="受试者站立朝向：", font=("Microsoft YaHei UI", 9, "bold"),
+                  background="#ffffff", foreground="#37474f").pack(anchor="w", pady=(4, 6))
+        ttk.Radiobutton(
+            facing_col, text="面向短边（背对靠椅）", variable=self.facing_var,
+            value=FACING_AWAY_CHAIR, command=self._on_facing_changed,
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Radiobutton(
+            facing_col, text="面向长边（墙 / 屏幕）", variable=self.facing_var,
+            value=FACING_WALL, command=self._on_facing_changed,
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            facing_col,
+            text="提示：站上垫子后可直接对照上方\n实时热力图与左侧站姿图校准位置。",
+            font=("Microsoft YaHei UI", 8), background="#ffffff", foreground="#607d8b", justify="left",
+        ).pack(anchor="w")
 
     def _current_trial(self) -> Dict[str, Any]:
         return self.trials[self.current_idx]
@@ -595,11 +656,11 @@ class DetectionWizardDialog:
                 self.option_container,
                 text="不能独立站立（双手轻扶标注）",
                 variable=self.assisted_var,
-            ).pack(side="right")
+            ).pack(side="left")
         else:
             self.support_var.set(trial.get("support_mode") or SUPPORT_NONE)
-            ttk.Label(self.option_container, text="实际支撑:", font=("Microsoft YaHei UI", 9),
-                      background="#ffffff").pack(side="left", padx=(0, 4))
+            ttk.Label(self.option_container, text="实际支撑:", font=("Microsoft YaHei UI", 9, "bold"),
+                      background="#ffffff", foreground="#37474f").pack(side="left", padx=(0, 6))
             for code in (SUPPORT_NONE, SUPPORT_ONE_HAND, SUPPORT_TWO_HANDS):
                 ttk.Radiobutton(
                     self.option_container,
@@ -607,7 +668,7 @@ class DetectionWizardDialog:
                     variable=self.support_var,
                     value=code,
                     command=self._on_support_mode_changed,
-                ).pack(side="left", padx=3)
+                ).pack(side="left", padx=(0, 8))
 
     def _on_support_mode_changed(self):
         trial = self._current_trial()
@@ -725,8 +786,61 @@ class DetectionWizardDialog:
             state="normal" if (configured and not is_done) else "disabled",
         )
         self.finish_btn.config(state="disabled")
+        if hasattr(self, "hm_flip_btn"):
+            self.hm_flip_btn.config(state="normal" if configured else "disabled")
         # 只要静立称重完成且至少完成了 1 个动作试次，即可随时结束评估出 PDF 报告
         self.complete_session_btn.config(state="normal" if (quiet_done and any_action_done) else "disabled")
+
+    def _get_mat_profile(self) -> MatHardwareProfile:
+        if self.main_ui and getattr(self.main_ui, "profile", None):
+            return self.main_ui.profile
+        return get_mat_profile(self.session_info.get("mat_spec_id"))
+
+    def update_live_heatmap(self, matrix_2d: Optional[np.ndarray], stats: Optional[Dict[str, Any]] = None):
+        """接收主界面实时传感帧并刷新向导内嵌热力图（纯 NumPy+Pillow，约 1.5ms/帧，不阻塞采集）。"""
+        if not self.dialog or not self.dialog.winfo_exists() or not hasattr(self, "live_heatmap"):
+            return
+        connected = self._ready_interface() is not None
+        self.live_heatmap.set_connection_state(connected)
+        if connected:
+            self.hm_conn_badge.config(text="● 实时在线", fg="#28a745")
+        else:
+            self.hm_conn_badge.config(text="○ 未连接", fg="#90a4ae")
+            self.hm_stats_label.config(text="峰值: 0  |  总负荷: 0  |  左/右: 0% / 0%  |  触点: 0")
+            return
+        if matrix_2d is not None:
+            self.live_heatmap.update_data(matrix_2d, stats)
+        if stats:
+            self.hm_stats_label.config(
+                text=(
+                    f"峰值: {stats.get('max_value', 0)}  |  总负荷: {stats.get('sum_value', 0)}  |  "
+                    f"左/右: {stats.get('left_ratio', 0.0):.0f}% / {stats.get('right_ratio', 0.0):.0f}%  |  "
+                    f"触点: {stats.get('nonzero_count', 0)}"
+                )
+            )
+
+    def _toggle_wizard_smoothing(self):
+        if not hasattr(self, "live_heatmap"):
+            return
+        new_state = not self.live_heatmap.enable_smoothing
+        self.live_heatmap.set_smoothing_enabled(new_state)
+        self.hm_smooth_btn.config(text="✨ 高清平滑" if new_state else "▦ 原始网格")
+        # 同步到主界面热力图，保持两处视图一致
+        if self.main_ui and getattr(self.main_ui, "visualizer", None):
+            if self.main_ui.visualizer.enable_smoothing != new_state:
+                self.main_ui.toggle_heatmap_smoothing()
+
+    def _flip_wizard_180(self):
+        if self.is_running or self._finishing:
+            return
+        if self.main_ui and hasattr(self.main_ui, "flip_mat_180"):
+            self.main_ui.flip_mat_180()
+            rot = self._get_mat_rotation()
+        else:
+            rot = 0 if (self._get_mat_rotation() % 360) == 180 else 180
+        if hasattr(self, "live_heatmap"):
+            self.live_heatmap.set_rotation(rot)
+        self.update_trial_view()
 
     def _is_mat_configured(self) -> bool:
         return bool(self.main_ui and self.main_ui.device_manager.get_current_device_info())
@@ -891,6 +1005,8 @@ class DetectionWizardDialog:
         self.finish_btn.config(state="normal")
         self.skip_btn.config(state="disabled")
         self.retry_btn.config(state="disabled")
+        if hasattr(self, "hm_flip_btn"):
+            self.hm_flip_btn.config(state="disabled")
         self.data_info_label.config(text="📡 正在以 45 Hz 记录 JQGY-YL-295 压力矩阵帧...")
         self._timer_tick()
 
@@ -1210,32 +1326,6 @@ class DetectionWizardDialog:
 
         self._leave_trial(_do_retry)
 
-    def emergency_abort(self):
-        """红色急停按钮：患者头晕/疲劳/不适时立即终止，安全保留所有已完成数据。"""
-        def _do_abort():
-            reason = simpledialog.askstring(
-                "紧急停止记录",
-                "已安全停止采集，已完成试次数据已全部保留。\n请填写停止原因（如：头晕 / 疲劳 / 疼痛 / 失衡风险）：",
-                initialvalue="受试者感到疲劳或不适",
-                parent=self.dialog,
-            )
-            if reason is None:
-                reason = "受试者不适提前停止"
-            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
-            any_act = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
-            if quiet_ok and any_act:
-                # 标记未做的试次为 skipped，允许直接出报告（未测部位 0 分标灰）
-                for t in self.trials:
-                    if t["status"] in ("pending", "in_progress"):
-                        self.db.update_trial(t["id"], "skipped", notes=f"提前停止：{reason}")
-                self.db.update_session_status(self.session_info["id"], "aborted", abort_reason=reason)
-                self.completed_session = True
-            else:
-                self.db.update_session_status(self.session_info["id"], "interrupted", abort_reason=reason)
-            self.dialog.destroy()
-
-        self._leave_trial(_do_abort)
-
     def finish_assessment_now(self):
         """完成评估：将剩余未做的可选/跳过试次标记为 skipped，并关闭向导进入 PDF 报告生成。"""
         def _finish():
@@ -1264,6 +1354,8 @@ class DetectionWizardDialog:
         if event.widget is self.dialog:
             self._cancel_callback()
             self._cancel_rest_timer()
+            if self.main_ui and getattr(self.main_ui, "_active_detection_wizard", None) is self:
+                self.main_ui._active_detection_wizard = None
             if self.recorder:
                 if not self.recorder.stopping.is_set():
                     self.recorder.stop(False)

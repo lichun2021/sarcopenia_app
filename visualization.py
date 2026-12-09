@@ -13,12 +13,80 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import matplotlib.colors as colors
+from PIL import Image, ImageTk
 from scipy import ndimage
 
 from mat_profile import DEFAULT_MAT_PROFILE, MatHardwareProfile
 
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei', 'DejaVu Sans', 'Arial Unicode MS']
 plt.rcParams['axes.unicode_minus'] = False
+
+
+def get_medical_color_stops(connected: bool = True):
+    """方案 A 医用足底压力热力色阶定义：在线冰蓝底(#EEF6FF) → 浅蓝 → 青绿 → 明黄 → 橙红 → 深红。"""
+    base_zero = '#EEF6FF' if connected else '#F4F6F8'
+    return [
+        (0.000, base_zero),  # 0 压力极淡状态底色，区分画布纯白并指示在线状态
+        (0.022, '#CFEAFF'),  # 轻微接触平滑过渡
+        (0.090, '#4FC3F7'),  # 浅天蓝（低压力）
+        (0.200, '#00BCD4'),  # 医用青色
+        (0.340, '#2ECC71'),  # 翠绿色（中低压力）
+        (0.500, '#D4E157'),  # 黄绿过渡
+        (0.620, '#FFEB3B'),  # 明黄（中高压力）
+        (0.750, '#FF9800'),  # 橙色（高压力）
+        (0.880, '#F44336'),  # 鲜红（核心承重峰）
+        (1.000, '#9B0000'),  # 深红（满量程极值）
+    ]
+
+
+def build_medical_colormap_lut(connected: bool = True) -> np.ndarray:
+    """构建 (256, 3) uint8 医用足底压力 RGB 查找表，供嵌入式高速热力图毫秒级查表渲染。"""
+    cmap = colors.LinearSegmentedColormap.from_list(
+        'medical_plantar_pressure_lut', get_medical_color_stops(connected), N=256
+    )
+    rgba = cmap(np.linspace(0.0, 1.0, 256))
+    return np.clip(np.rint(rgba[:, :3] * 255.0), 0, 255).astype(np.uint8)
+
+
+def smooth_plantar_matrix(
+    data_matrix,
+    profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
+    rotation_deg: int = 0,
+    enable_smoothing: bool = True,
+    display_pixel_mm: float = 6.25,
+    smooth_sigma: float = 2.1,
+) -> np.ndarray:
+    """
+    将 32×32 非正方形网格按 900:1650 真实物理比例升采样至等距正方形高密显示缓冲区
+    （约 144×264，6.25 mm/像素），做严格保正的各向同性高斯平滑（零振铃伪影）并保持峰值洁净。
+    仅用于显示渲染，绝不修改任何底层采集或算法数据。
+    """
+    arr = np.asarray(data_matrix, dtype=np.float32)
+    if not enable_smoothing or arr.size == 0:
+        return arr
+    try:
+        peak = float(arr.max())
+        if peak <= 2.0:
+            return np.zeros_like(arr)
+
+        cleaned = np.where(arr > 2.0, arr, 0.0)
+        height_mm, width_mm = profile.physical_size_mm(rotation_deg)
+        rows, cols = cleaned.shape
+        zoom_r = max(1.0, (height_mm / display_pixel_mm) / max(rows, 1))
+        zoom_c = max(1.0, (width_mm / display_pixel_mm) / max(cols, 1))
+
+        upsampled = ndimage.zoom(cleaned, (zoom_r, zoom_c), order=1, mode='nearest')
+        if smooth_sigma > 0:
+            upsampled = ndimage.gaussian_filter(upsampled, sigma=smooth_sigma, mode='nearest')
+            sm_peak = float(upsampled.max())
+            if sm_peak > 1e-3:
+                upsampled *= (peak / sm_peak)
+
+        upsampled[upsampled < 2.5] = 0.0
+        np.clip(upsampled, 0.0, float(profile.adc_max), out=upsampled)
+        return upsampled
+    except Exception:
+        return arr
 
 
 class HeatmapVisualizer:
@@ -60,20 +128,9 @@ class HeatmapVisualizer:
 
     def setup_colormap(self):
         """方案 A 医用足底压力热力色阶：在线冰蓝底(#EEF6FF) → 浅蓝 → 青绿 → 明黄 → 橙红 → 深红。"""
-        base_zero = '#EEF6FF' if self.is_connected else '#F4F6F8'
-        color_stops = [
-            (0.000, base_zero),  # 0 压力极淡状态底色，区分画布纯白并指示在线状态
-            (0.022, '#CFEAFF'),  # 轻微接触平滑过渡
-            (0.090, '#4FC3F7'),  # 浅天蓝（低压力）
-            (0.200, '#00BCD4'),  # 医用青色
-            (0.340, '#2ECC71'),  # 翠绿色（中低压力）
-            (0.500, '#D4E157'),  # 黄绿过渡
-            (0.620, '#FFEB3B'),  # 明黄（中高压力）
-            (0.750, '#FF9800'),  # 橙色（高压力）
-            (0.880, '#F44336'),  # 鲜红（核心承重峰）
-            (1.000, '#9B0000'),  # 深红（满量程极值）
-        ]
-        self.custom_cmap = colors.LinearSegmentedColormap.from_list('medical_plantar_pressure', color_stops, N=256)
+        self.custom_cmap = colors.LinearSegmentedColormap.from_list(
+            'medical_plantar_pressure', get_medical_color_stops(self.is_connected), N=256
+        )
         self.norm = colors.Normalize(vmin=0, vmax=self.profile.adc_max)
 
     def _apply_status_chrome(self):
@@ -141,41 +198,15 @@ class HeatmapVisualizer:
                 self.canvas.draw_idle()
 
     def smooth_data(self, data_matrix):
-        """
-        将 32×32 非正方形网格按 900:1650 真实物理比例升采样至等距正方形高密显示缓冲区
-        （约 144×264，6.25 mm/像素），做轻量物理各向同性平滑并保持峰值与底噪洁净。
-        仅用于热力图显示，不影响任何采集存盘或算法指标计算。
-        """
-        arr = np.asarray(data_matrix, dtype=np.float32)
-        if not self.enable_smoothing or arr.size == 0:
-            return arr
-        try:
-            peak = float(arr.max())
-            if peak <= 2.0:
-                return np.zeros_like(arr)
-
-            # 滤除极微弱底噪，保证未踩区域保持纯净冰蓝底色
-            cleaned = np.where(arr > 2.0, arr, 0.0)
-            height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
-            rows, cols = cleaned.shape
-            zoom_r = max(1.0, (height_mm / self.display_pixel_mm) / max(rows, 1))
-            zoom_c = max(1.0, (width_mm / self.display_pixel_mm) / max(cols, 1))
-
-            # 严格保正物理等比例升采样（order=1 零振铃/无虚假鬼影点）+ 等距高斯平滑抹平长方形格线
-            upsampled = ndimage.zoom(cleaned, (zoom_r, zoom_c), order=1, mode='nearest')
-            if self.smooth_sigma > 0:
-                upsampled = ndimage.gaussian_filter(upsampled, sigma=self.smooth_sigma, mode='nearest')
-                # 保峰补偿：保持峰值颜色与真实 ADC 峰值对齐，避免平滑压低色彩饱和度
-                sm_peak = float(upsampled.max())
-                if sm_peak > 1e-3:
-                    upsampled *= (peak / sm_peak)
-
-            # 清除极低拖尾，使脚印外轮廓利落干净
-            upsampled[upsampled < 2.5] = 0.0
-            np.clip(upsampled, 0.0, float(self.profile.adc_max), out=upsampled)
-            return upsampled
-        except Exception:
-            return arr
+        """复用公共物理等比例高清平滑函数，仅用于显示渲染。"""
+        return smooth_plantar_matrix(
+            data_matrix,
+            profile=self.profile,
+            rotation_deg=self.rotation_deg,
+            enable_smoothing=self.enable_smoothing,
+            display_pixel_mm=self.display_pixel_mm,
+            smooth_sigma=self.smooth_sigma,
+        )
 
     def _extent_and_figsize(self):
         height_mm, width_mm = self.profile.physical_size_mm(self.rotation_deg)
@@ -397,3 +428,246 @@ class HeatmapVisualizer:
         except Exception as exc:
             print(f"保存快照失败: {exc}")
             return False
+
+
+class LiveHeatmapCanvas:
+    """
+    面向检测向导的高速嵌入式实时足底压力热力图（纯 NumPy + Pillow + Tk Canvas，~1.5 ms/帧）。
+
+    严格按 JQGY-YL-295 真实 1650×900 mm（11:6）横向矩形比例绘制，与站姿俯视图 1:1 方向一致：
+      - 顶部：靠墙/桌子/屏幕长边（1650mm）标注条
+      - 左侧（0°）/ 右侧（180°翻转）：靠椅端提示块
+      - 中央：实时医用足底热力图 + 淡蓝中心十字准线 + 实时压力中心(COP)光点
+      - 右侧：精简方案 A 颜色标尺（0 → 255）
+    """
+
+    def __init__(
+        self,
+        parent,
+        profile: MatHardwareProfile = DEFAULT_MAT_PROFILE,
+        rotation_deg: int = 0,
+        enable_smoothing: bool = True,
+        connected: bool = False,
+        mat_width_px: int = 440,
+        mat_height_px: int = 240,
+    ):
+        import tkinter as tk
+
+        self.profile = profile
+        self.rotation_deg = 180 if (int(rotation_deg) % 360) == 180 else 0
+        self.enable_smoothing = bool(enable_smoothing)
+        self.is_connected = bool(connected)
+        self.mat_w = int(mat_width_px)
+        self.mat_h = int(mat_height_px)
+        self.display_pixel_mm = 6.25
+        self.smooth_sigma = 2.1
+
+        self.pad_l = 32
+        self.pad_t = 24
+        self.pad_r = 46
+        self.pad_b = 10
+        self.canvas_w = self.pad_l + self.mat_w + self.pad_r
+        self.canvas_h = self.pad_t + self.mat_h + self.pad_b
+
+        self._lut_connected = build_medical_colormap_lut(connected=True)
+        self._lut_disconnected = build_medical_colormap_lut(connected=False)
+        self._last_raw_matrix = None
+        self._last_stats = None
+        self._last_render_ts = 0.0
+        self.min_render_interval = 0.048  # 约 20 FPS 上限，丝滑且几乎零 CPU 占用
+
+        self.canvas = tk.Canvas(
+            parent,
+            width=self.canvas_w,
+            height=self.canvas_h,
+            bg="#ffffff",
+            highlightthickness=0,
+        )
+        self._photo = None
+        self._cbar_photo = None
+        self._build_static_chrome()
+        self.render_blank()
+
+    def _active_lut(self) -> np.ndarray:
+        return self._lut_connected if self.is_connected else self._lut_disconnected
+
+    def _build_static_chrome(self):
+        x0, y0 = self.pad_l, self.pad_t
+        x1, y1 = x0 + self.mat_w, y0 + self.mat_h
+        xm, ym = (x0 + x1) // 2, (y0 + y1) // 2
+
+        # 顶部靠墙/屏长边条（与站姿俯视图 100% 视觉对齐）
+        self.canvas.create_rectangle(x0, 3, x1, y0 - 4, fill="#455a64", outline="")
+        self._wall_text_id = self.canvas.create_text(
+            xm, (3 + y0 - 4) // 2,
+            text=self._wall_banner_text(),
+            fill="#ffffff",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+
+        # 左侧靠椅端标记（0° 在左；180° 翻转时提示远端在左）
+        self._chair_rect_id = self.canvas.create_rectangle(
+            4, y0 + 28, x0 - 5, y1 - 28,
+            fill="#fff3e0", outline="#ef6c00", width=1.2,
+        )
+        self._chair_text_id = self.canvas.create_text(
+            (4 + x0 - 5) // 2, ym,
+            text=self._chair_side_text(),
+            fill="#e65100",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            justify="center",
+        )
+
+        # 实时热力图图像图层
+        self._img_item_id = self.canvas.create_image(x0, y0, anchor="nw")
+
+        # 极淡中心十字站位准线
+        self.canvas.create_line(xm, y0, xm, y1, fill="#90caf9", dash=(4, 4), width=1)
+        self.canvas.create_line(x0, ym, x1, ym, fill="#90caf9", dash=(4, 4), width=1)
+
+        # 实时压力中心 (COP) 指示光点（默认隐藏，受力 > 60 时实时跟随）
+        self._cop_outer_id = self.canvas.create_oval(
+            -20, -20, -10, -10, outline="#ffffff", width=2, fill="", state="hidden",
+        )
+        self._cop_inner_id = self.canvas.create_oval(
+            -20, -20, -10, -10, outline="#0d47a1", width=1.5, fill="#1976d2", state="hidden",
+        )
+
+        # 传感垫外边框（连接时蓝色，未连接时浅灰）
+        self._border_id = self.canvas.create_rectangle(
+            x0, y0, x1, y1,
+            outline="#1976d2" if self.is_connected else "#b0bec5",
+            width=2.0 if self.is_connected else 1.2,
+        )
+
+        # 未连接提示水印（连接后自动隐藏）
+        self._watermark_bg_id = self.canvas.create_rectangle(
+            xm - 120, ym - 16, xm + 120, ym + 16,
+            fill="#ffffff", outline="#cfd8dc", width=1,
+            state="hidden" if self.is_connected else "normal",
+        )
+        self._watermark_text_id = self.canvas.create_text(
+            xm, ym,
+            text="传感垫未连接（插上 USB 自动识别）",
+            fill="#78909c",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            state="hidden" if self.is_connected else "normal",
+        )
+
+        # 右侧精简垂直色标（0 -> 255）
+        cb_x0 = x1 + 8
+        cb_w = 11
+        grad = np.linspace(255, 0, self.mat_h).astype(np.uint8)
+        cbar_rgb = np.repeat(self._lut_connected[grad][:, np.newaxis, :], cb_w, axis=1)
+        self._cbar_photo = ImageTk.PhotoImage(Image.fromarray(cbar_rgb, mode="RGB"), master=self.canvas)
+        self.canvas.create_image(cb_x0, y0, anchor="nw", image=self._cbar_photo)
+        self.canvas.create_rectangle(cb_x0, y0, cb_x0 + cb_w, y1, outline="#b0bec5", width=1)
+        for val, frac in ((255, 0.0), (150, 1.0 - 150.0 / 255.0), (50, 1.0 - 50.0 / 255.0), (0, 1.0)):
+            ty = int(round(y0 + frac * (self.mat_h - 1)))
+            anchor_v = "nw" if val == 255 else ("sw" if val == 0 else "w")
+            self.canvas.create_text(
+                cb_x0 + cb_w + 4, ty, text=str(val), anchor=anchor_v,
+                fill="#546e7a", font=("Consolas", 8),
+            )
+
+    def _wall_banner_text(self) -> str:
+        if (self.rotation_deg % 360) == 180:
+            return "▲ 靠墙 / 桌 / 屏长边 (1650mm · 已翻转180°)"
+        return "▲ 靠墙 / 桌 / 屏长边 (1650mm · 实时热力图)"
+
+    def _chair_side_text(self) -> str:
+        return "远\n端" if (self.rotation_deg % 360) == 180 else "靠\n椅"
+
+    def _render_matrix_to_canvas(self, matrix_2d: np.ndarray):
+        arr = smooth_plantar_matrix(
+            matrix_2d,
+            profile=self.profile,
+            rotation_deg=self.rotation_deg,
+            enable_smoothing=self.enable_smoothing,
+            display_pixel_mm=self.display_pixel_mm,
+            smooth_sigma=self.smooth_sigma,
+        )
+        adc_max = float(max(self.profile.adc_max, 1))
+        idx = np.clip(np.rint(arr * (255.0 / adc_max)), 0, 255).astype(np.uint8)
+        rgb = self._active_lut()[idx]
+        resample = Image.Resampling.BILINEAR if self.enable_smoothing else Image.Resampling.NEAREST
+        pil_img = Image.fromarray(rgb, mode="RGB").resize((self.mat_w, self.mat_h), resample=resample)
+        self._photo = ImageTk.PhotoImage(pil_img, master=self.canvas)
+        self.canvas.itemconfigure(self._img_item_id, image=self._photo)
+
+        # 更新实时压力中心 (COP) 光点
+        raw = np.asarray(matrix_2d, dtype=np.float32)
+        tot = float(raw.sum())
+        if self.is_connected and tot > 60.0 and raw.ndim == 2 and raw.size > 0:
+            rows, cols = raw.shape
+            r_center = float(np.dot(np.arange(rows, dtype=np.float32), raw.sum(axis=1)) / tot)
+            c_center = float(np.dot(np.arange(cols, dtype=np.float32), raw.sum(axis=0)) / tot)
+            px = self.pad_l + (c_center + 0.5) / cols * self.mat_w
+            py = self.pad_t + (r_center + 0.5) / rows * self.mat_h
+            self.canvas.coords(self._cop_outer_id, px - 5.5, py - 5.5, px + 5.5, py + 5.5)
+            self.canvas.coords(self._cop_inner_id, px - 3.5, py - 3.5, px + 3.5, py + 3.5)
+            self.canvas.itemconfigure(self._cop_outer_id, state="normal")
+            self.canvas.itemconfigure(self._cop_inner_id, state="normal")
+        else:
+            self.canvas.itemconfigure(self._cop_outer_id, state="hidden")
+            self.canvas.itemconfigure(self._cop_inner_id, state="hidden")
+
+    def render_blank(self):
+        blank = np.zeros((self.profile.array_rows, self.profile.array_cols), dtype=np.float32)
+        self._render_matrix_to_canvas(blank)
+
+    def set_connection_state(self, connected: bool):
+        connected = bool(connected)
+        if connected == self.is_connected:
+            return
+        self.is_connected = connected
+        self.canvas.itemconfigure(
+            self._border_id,
+            outline="#1976d2" if connected else "#b0bec5",
+            width=2.0 if connected else 1.2,
+        )
+        wm_state = "hidden" if connected else "normal"
+        self.canvas.itemconfigure(self._watermark_bg_id, state=wm_state)
+        self.canvas.itemconfigure(self._watermark_text_id, state=wm_state)
+        if not connected:
+            self._last_raw_matrix = None
+            self.render_blank()
+        elif self._last_raw_matrix is not None:
+            self._render_matrix_to_canvas(self._last_raw_matrix)
+        else:
+            self.render_blank()
+
+    def set_smoothing_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self.enable_smoothing:
+            return
+        self.enable_smoothing = enabled
+        if self._last_raw_matrix is not None:
+            self._render_matrix_to_canvas(self._last_raw_matrix)
+        else:
+            self.render_blank()
+
+    def set_rotation(self, rotation_deg: int):
+        rot = 180 if (int(rotation_deg) % 360) == 180 else 0
+        if rot == self.rotation_deg:
+            return
+        self.rotation_deg = rot
+        self.canvas.itemconfigure(self._wall_text_id, text=self._wall_banner_text())
+        self.canvas.itemconfigure(self._chair_text_id, text=self._chair_side_text())
+        if self._last_raw_matrix is not None:
+            self._render_matrix_to_canvas(self._last_raw_matrix)
+        else:
+            self.render_blank()
+
+    def update_data(self, matrix_2d, statistics=None, force: bool = False):
+        if matrix_2d is None or np.asarray(matrix_2d).size == 0:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_render_ts) < self.min_render_interval:
+            return
+        self._last_render_ts = now
+        self._last_raw_matrix = matrix_2d
+        self._last_stats = statistics
+        if not self.is_connected:
+            self.set_connection_state(True)
+        self._render_matrix_to_canvas(matrix_2d)

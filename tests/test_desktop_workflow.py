@@ -150,6 +150,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertFalse(csv_path.exists())
 
     def test_detection_wizard_dialog_opens_cleanly_without_tkinter_error(self):
+        import time
         import tkinter as tk
         from unittest.mock import patch
         from detection_wizard_ui import DetectionWizardDialog
@@ -163,34 +164,66 @@ class DesktopWorkflowTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
-        checked = {"diagrams": 0}
+        checked = {"diagrams": 0, "error": None}
         orig_create = DetectionWizardDialog.create_ui
 
         def hooked_create(wiz):
             orig_create(wiz)
 
             def verify_and_close():
-                wiz.dialog.update()
-                dw = wiz.dialog.winfo_width()
-                dh = wiz.dialog.winfo_height()
-                rx0, ry0 = wiz.dialog.winfo_rootx(), wiz.dialog.winfo_rooty()
-                # 严格断言：右侧站姿图示、红色急停按钮、结束出报告按钮绝不可被窗口边缘裁切
-                for w in (wiz.stance_canvas, wiz.abort_btn, wiz.complete_session_btn, wiz.start_btn):
-                    right_edge = (w.winfo_rootx() - rx0) + w.winfo_width()
-                    bottom_edge = (w.winfo_rooty() - ry0) + w.winfo_height()
-                    self.assertLessEqual(right_edge, dw, f"控件 {w} 右侧被裁切: {right_edge} > {dw}")
-                    self.assertLessEqual(bottom_edge, dh, f"控件 {w} 底部被裁切: {bottom_edge} > {dh}")
-                for idx in range(6):
-                    wiz.current_idx = idx
-                    wiz.update_trial_view()
-                    self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
-                    self.assertIsNotNone(wiz._stance_photo)
-                    self.assertEqual((wiz._stance_photo.width(), wiz._stance_photo.height()), (290, 144))
-                    wiz.facing_var.set(FACING_WALL)
-                    wiz._on_facing_changed()
-                    self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
-                    checked["diagrams"] += 1
-                wiz.dialog.destroy()
+                try:
+                    wiz.dialog.update()
+                    dw = wiz.dialog.winfo_width()
+                    dh = wiz.dialog.winfo_height()
+                    rx0, ry0 = wiz.dialog.winfo_rootx(), wiz.dialog.winfo_rooty()
+                    # 已按要求移除红色“不适/疲劳立即停止”急停按钮
+                    self.assertFalse(hasattr(wiz, "abort_btn"))
+                    # 严格断言：内嵌实时热力图、站姿图示、热力图控制与底部全部主按钮绝不可被窗口边缘裁切
+                    for w in (
+                        wiz.live_heatmap.canvas,
+                        wiz.hm_smooth_btn,
+                        wiz.hm_flip_btn,
+                        wiz.stance_canvas,
+                        wiz.prev_btn,
+                        wiz.complete_session_btn,
+                        wiz.start_btn,
+                    ):
+                        right_edge = (w.winfo_rootx() - rx0) + w.winfo_width()
+                        bottom_edge = (w.winfo_rooty() - ry0) + w.winfo_height()
+                        self.assertLessEqual(right_edge, dw, f"控件 {w} 右侧被裁切: {right_edge} > {dw}")
+                        self.assertLessEqual(bottom_edge, dh, f"控件 {w} 底部被裁切: {bottom_edge} > {dh}")
+
+                    # 验证内嵌实时热力图可高速渲染足底压力帧、显示 COP 光点并切换平滑/网格模式
+                    foot_frame = synthesize_foot_frame(140, 180, 130, 175)
+                    t0 = time.perf_counter()
+                    wiz.live_heatmap.update_data(
+                        foot_frame,
+                        {"max_value": 180, "sum_value": int(foot_frame.sum()), "left_ratio": 51.0, "right_ratio": 49.0, "nonzero_count": 32},
+                        force=True,
+                    )
+                    render_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertLess(render_ms, 80.0, f"内嵌热力图单帧渲染过慢: {render_ms:.1f}ms")
+                    self.assertTrue(wiz.live_heatmap.is_connected)
+                    self.assertEqual(wiz.live_heatmap.canvas.itemcget(wiz.live_heatmap._cop_inner_id, "state"), "normal")
+                    wiz._toggle_wizard_smoothing()
+                    self.assertFalse(wiz.live_heatmap.enable_smoothing)
+                    wiz._toggle_wizard_smoothing()
+                    self.assertTrue(wiz.live_heatmap.enable_smoothing)
+
+                    for idx in range(6):
+                        wiz.current_idx = idx
+                        wiz.update_trial_view()
+                        self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
+                        self.assertIsNotNone(wiz._stance_photo)
+                        self.assertEqual((wiz._stance_photo.width(), wiz._stance_photo.height()), (290, 144))
+                        wiz.facing_var.set(FACING_WALL)
+                        wiz._on_facing_changed()
+                        self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
+                        checked["diagrams"] += 1
+                except BaseException as exc:
+                    checked["error"] = exc
+                finally:
+                    wiz.dialog.destroy()
 
             root.after(60, verify_and_close)
 
@@ -198,6 +231,8 @@ class DesktopWorkflowTests(unittest.TestCase):
         with patch.object(DetectionWizardDialog, "create_ui", hooked_create), \
              patch("detection_wizard_ui.messagebox.showwarning"):
             wiz = DetectionWizardDialog(root, pat, ses, database=self.db)
+        if checked["error"] is not None:
+            raise checked["error"]
         self.assertEqual(wiz.total_trials, 6)
         self.assertEqual(checked["diagrams"], 6)
 

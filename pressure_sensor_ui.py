@@ -252,6 +252,10 @@ class PressureSensorUI:
         style.configure("Success.TButton", background="#28a745", foreground="white", borderwidth=2,
                         focuscolor="none", font=("Microsoft YaHei UI", 10, "bold"))
         style.map("Success.TButton", background=[("active", "#218838"), ("pressed", "#1e7e34")])
+        style.configure("TRadiobutton", background="#ffffff", foreground="#2c3e50", font=("Microsoft YaHei UI", 9))
+        style.map("TRadiobutton", background=[("active", "#f1f8ff")])
+        style.configure("TCheckbutton", background="#ffffff", foreground="#2c3e50", font=("Microsoft YaHei UI", 9))
+        style.map("TCheckbutton", background=[("active", "#f1f8ff")])
 
     def create_menubar(self):
         menubar = tk.Menu(self.root)
@@ -649,22 +653,31 @@ class PressureSensorUI:
         self._ui_loop_after_id = None
         if not self.root.winfo_exists():
             return
+        wiz = self._active_detection_wizard
+        wiz_alive = bool(wiz is not None and getattr(wiz, "dialog", None) and wiz.dialog.winfo_exists())
         if self.is_running and self.serial_interface and self.serial_interface.is_connected():
             frames = self.serial_interface.get_multiple_data(max_count=16)
-            # 弹窗（患者管理/新建患者/设备配置/检测向导等）打开期间暂停主图重绘，避免占用 Tk 单线程导致弹窗卡顿
-            modal_active = self.root.grab_current() is not None
-            if frames and not modal_active:
-                latest = frames[-1]
-                processed = self.data_processor.process_frame_data(latest, enable_jq_transform=True)
-                if "error" not in processed:
-                    mat = processed["matrix_2d"]
-                    stats = processed["statistics"]
-                    if self.visualizer:
-                        self.visualizer.update_data(mat, stats)
-                    self.stats_labels["max_value"].config(text=str(stats["max_value"]))
-                    self.stats_labels["sum_value"].config(text=str(stats["sum_value"]))
-                    self.stats_labels["lr_ratio"].config(text=f"{stats['left_ratio']:.0f}% / {stats['right_ratio']:.0f}%")
-                    self.stats_labels["nonzero_count"].config(text=str(stats["nonzero_count"]))
+            grab_cur = self.root.grab_current()
+            if frames:
+                if wiz_alive and grab_cur in (None, wiz.dialog):
+                    # 检测向导处于前台时，将最新帧直接推送给向导内嵌的高速实时热力图（~1.5ms/帧）
+                    latest = frames[-1]
+                    processed = self.data_processor.process_frame_data(latest, enable_jq_transform=True)
+                    if "error" not in processed:
+                        wiz.update_live_heatmap(processed["matrix_2d"], processed["statistics"])
+                elif grab_cur is None:
+                    # 仅在无模态弹窗时重绘主界面 Matplotlib 热力图，避免抢占弹窗响应
+                    latest = frames[-1]
+                    processed = self.data_processor.process_frame_data(latest, enable_jq_transform=True)
+                    if "error" not in processed:
+                        mat = processed["matrix_2d"]
+                        stats = processed["statistics"]
+                        if self.visualizer:
+                            self.visualizer.update_data(mat, stats)
+                        self.stats_labels["max_value"].config(text=str(stats["max_value"]))
+                        self.stats_labels["sum_value"].config(text=str(stats["sum_value"]))
+                        self.stats_labels["lr_ratio"].config(text=f"{stats['left_ratio']:.0f}% / {stats['right_ratio']:.0f}%")
+                        self.stats_labels["nonzero_count"].config(text=str(stats["nonzero_count"]))
 
             now = time.time()
             dt = now - self.last_time
@@ -675,6 +688,8 @@ class PressureSensorUI:
                 self.last_time = now
                 self.frame_count_label.config(text=f"📦 接收帧数: {cnt}")
                 self.data_rate_label.config(text=f"📈 数据速率: {self.data_rate:.1f} 帧/秒")
+        elif wiz_alive:
+            wiz.update_live_heatmap(None, None)
 
         self._ui_loop_after_id = self.root.after(55, self._preview_tick)
 
