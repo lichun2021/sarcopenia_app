@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from assessment_database import AssessmentDatabase
 from assessment_engine.comparator import build_dual_standard_report_data
 from assessment_engine.pdf_report import export_session_pdf_report
+from assessment_engine.report_visuals import build_session_report_visuals
 from assessment_engine.scorer import evaluate_session_trials
 
 
@@ -114,6 +115,10 @@ def run_local_session_analysis(
                 if s["id"] == session_id or (s["visit_number"] <= session["visit_number"] and s["id"] < session_id)
             ]
 
+    check_cancelled()
+    notify("正在生成足底压力热力图、COP 轨迹与动作波形...", 72)
+    visuals = build_session_report_visuals(trials, eval_result["action_metrics"], session=session)
+
     report_data = build_dual_standard_report_data(
         patient=patient,
         current_session=session,
@@ -121,6 +126,8 @@ def run_local_session_analysis(
         compared_session=compared_session,
         compared_label=resolved_label,
         history_sessions=all_history,
+        trials=trials,
+        visuals=visuals,
     )
 
     check_cancelled()

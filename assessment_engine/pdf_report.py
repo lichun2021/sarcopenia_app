@@ -38,11 +38,11 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>肌少症智能分析报告</title>
+    <title>肌少症智能分析报告（综合）</title>
     <style>
         @page {
             size: A4 portrait;
-            margin: 12mm 14mm;
+            margin: 10mm 12mm;
         }
         * {
             margin: 0;
@@ -51,8 +51,8 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
         }
         body {
             font-family: 'SimSun', '宋体', 'Microsoft YaHei', serif;
-            font-size: 11pt;
-            line-height: 1.5;
+            font-size: 10pt;
+            line-height: 1.45;
             color: #000000;
             background: #ffffff;
         }
@@ -60,277 +60,523 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             max-width: 210mm;
             margin: 0 auto;
             background: #ffffff;
-            padding: 6mm 4mm;
+            padding: 2mm 2mm;
         }
 
-        /* 报告头部（保持现有风格） */
+        /* 报告头部（完整保留原 V1 医院标准两行就诊栏 + V2 双标准增强栏） */
         .report-header {
             text-align: center;
-            margin-bottom: 18px;
+            margin-bottom: 12px;
             border-bottom: 2px solid #000000;
-            padding-bottom: 14px;
+            padding-bottom: 10px;
         }
         .report-number {
             text-align: right;
-            font-size: 9.5pt;
+            font-size: 9pt;
             color: #333333;
-            margin-bottom: 6px;
-        }
-        .hospital-name {
-            font-size: 18pt;
-            font-weight: bold;
             margin-bottom: 4px;
         }
-        .report-title {
-            font-size: 15.5pt;
+        .hospital-name {
+            font-size: 17pt;
             font-weight: bold;
-            margin-bottom: 14px;
+            margin-bottom: 2px;
+            letter-spacing: 1px;
         }
-
-        /* 患者信息头部（保持原有下划线两行式，永不截断） */
+        .report-title {
+            font-size: 14.5pt;
+            font-weight: bold;
+            margin-bottom: 10px;
+        }
         .patient-info-header {
-            margin-top: 10px;
+            margin-top: 6px;
             text-align: left;
         }
         .info-row {
             display: flex;
             justify-content: space-between;
-            margin-bottom: 6px;
+            margin-bottom: 4px;
             border-bottom: 1px solid #dddddd;
-            padding-bottom: 4px;
-            gap: 14px;
+            padding-bottom: 3px;
+            gap: 10px;
+            font-size: 9.5pt;
+        }
+        .info-row:last-child {
+            border-bottom: none;
+            margin-bottom: 0;
         }
         .info-item {
             display: flex;
-            gap: 4px;
             align-items: baseline;
-            font-size: 9.8pt;
+            gap: 4px;
             white-space: nowrap;
         }
         .info-item.grow {
-            flex: 1;
+            flex: 1 1 auto;
+            white-space: normal;
         }
         .info-item .label {
             font-weight: bold;
+            color: #111111;
             white-space: nowrap;
+            flex-shrink: 0;
         }
         .info-item .value {
-            border-bottom: 1px solid #999999;
-            padding: 0 4px 1px 4px;
+            border-bottom: 1px solid #888888;
+            padding: 0 5px 1px;
+            min-width: 36px;
             white-space: nowrap;
         }
 
-        /* 医学人形分部位着色图区块 */
-        .body-map-section {
-            margin: 12px 0 14px 0;
-            break-inside: avoid;
-        }
+        /* 统一章节标题（保留原 V1 蓝线与层级感） */
         .section-header {
-            font-size: 13pt;
+            font-size: 12pt;
             font-weight: bold;
-            margin: 14px 0 8px 0;
-            color: #222222;
+            margin: 12px 0 6px;
+            padding-bottom: 3px;
             border-bottom: 2px solid #1976d2;
-            padding-bottom: 4px;
+            color: #111111;
+            break-after: avoid;
+            page-break-after: avoid;
+        }
+        .subsection-title {
+            font-size: 10.5pt;
+            font-weight: bold;
+            margin: 8px 0 4px;
+            color: #1a237e;
             break-after: avoid;
             page-break-after: avoid;
         }
 
-        /* 参数对比表格（严格保持原有黑框表格样式） */
+        /* 标准医院表格（保留原 V1 .parameters-table / .analysis-table 黑框样式） */
         .parameters-table {
             width: 100%;
             border-collapse: collapse;
-            margin: 12px 0 18px 0;
-            border: 2px solid #000000;
-            font-size: 9.8pt;
+            margin: 5px 0 10px;
+            border: 1.8px solid #000000;
+            font-size: 9.2pt;
+        }
+        .parameters-table thead {
+            display: table-header-group;
+        }
+        .parameters-table tr {
+            break-inside: avoid;
+            page-break-inside: avoid;
         }
         .parameters-table th,
         .parameters-table td {
-            border: 1px solid #000000;
-            padding: 6px 6px;
+            border: 1px solid #222222;
+            padding: 4.5px 5px;
             text-align: center;
             vertical-align: middle;
         }
         .parameters-table th {
-            background-color: #f5f5f5;
+            background-color: #f3f5f8;
             font-weight: bold;
+            color: #111111;
         }
         .parameter-name {
-            background-color: #f9f9f9;
+            background-color: #f9fafb;
             font-weight: bold;
         }
-        .abnormal-value {
-            color: #dc3545;
-            font-weight: bold;
-        }
-        .normal-value {
-            color: #333333;
+        .td-left {
+            text-align: left !important;
+            padding-left: 7px !important;
         }
         .status-normal {
-            color: #28a745;
+            color: #1e7e34;
             font-weight: bold;
         }
         .status-warning {
-            color: #d48806;
+            color: #c87f0a;
+            font-weight: bold;
+        }
+        .abnormal-value {
+            color: #d93025;
             font-weight: bold;
         }
         .status-missing {
             color: #777777;
             font-style: italic;
         }
-
-        /* 评估结论样式（保持原有灰底圆角区块） */
-        .evaluation-section {
-            margin: 18px 0;
-            padding: 14px 16px;
-            background: #f8f9fa;
-            border-radius: 6px;
-            border: 1px solid #e2e6ea;
-            break-inside: avoid;
-        }
-        .evaluation-title {
-            font-size: 13pt;
-            font-weight: bold;
-            margin-bottom: 10px;
+        .normal-value {
             color: #222222;
         }
-        .evaluation-item {
-            margin-bottom: 6px;
-            line-height: 1.65;
-            font-size: 10.5pt;
-        }
 
-        /* 评估历史与趋势图表（保持原有样式） */
-        .history-section {
-            margin: 22px 0;
-        }
-        .history-title {
-            font-size: 14pt;
-            font-weight: bold;
+        /* 医学人形图容器 */
+        .body-map-section {
+            margin: 8px 0 10px;
             text-align: center;
-            margin-bottom: 12px;
-            color: #222222;
-            border-top: 2px solid #333333;
-            border-bottom: 2px solid #333333;
-            padding: 6px 0;
-            break-after: avoid;
-            page-break-after: avoid;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        .body-map-section svg {
+            width: 100%;
+            max-width: 184mm;
+            height: auto;
+        }
+
+        /* 视觉图表容器（热力图 / COP轨迹 / 波形图 / 趋势图） */
+        .visual-block {
+            margin: 6px 0 10px;
+            break-inside: avoid;
+            page-break-inside: avoid;
         }
         .chart-container {
-            margin: 14px 0;
+            margin: 6px 0 8px;
             text-align: center;
             break-inside: avoid;
+            page-break-inside: avoid;
         }
         .chart-title {
-            font-size: 11pt;
+            font-size: 10pt;
             font-weight: bold;
-            margin-bottom: 8px;
-            color: #333333;
+            margin-bottom: 4px;
+            color: #222222;
         }
         .chart-image {
             max-width: 100%;
             height: auto;
-            border: 1px solid #dddddd;
-            border-radius: 6px;
+            border: 1px solid #cfd8dc;
+            border-radius: 4px;
         }
 
-        /* 康复改良建议样式（保持原有蓝左竖线风格） */
+        /* 原 V1 足底压力分布特征卡片 */
+        .feature-box {
+            margin: 6px 0 10px;
+            padding: 8px 12px;
+            background: #f8f9fa;
+            border: 1px solid #cfd8dc;
+            border-left: 4px solid #1976d2;
+            border-radius: 3px;
+            font-size: 9.2pt;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        .feature-box-title {
+            font-weight: bold;
+            color: #1565c0;
+            margin-bottom: 4px;
+            font-size: 9.8pt;
+        }
+        .feature-list {
+            list-style: none;
+            padding-left: 0;
+        }
+        .feature-list li {
+            margin: 2.5px 0;
+            line-height: 1.45;
+        }
+
+        /* 评估结论区域（原 V1 浅灰卡片 + 异常发现要点清单；允许自然接续图表下方避免留大白页） */
+        .evaluation-section {
+            margin: 10px 0;
+            padding: 9px 12px;
+            background: #f8f9fa;
+            border: 1px solid #dce1e6;
+            border-radius: 5px;
+        }
+        .evaluation-title {
+            font-size: 11pt;
+            font-weight: bold;
+            margin-bottom: 5px;
+            color: #111111;
+            break-after: avoid;
+            page-break-after: avoid;
+        }
+        .evaluation-item {
+            margin-bottom: 3px;
+            line-height: 1.44;
+            font-size: 9.3pt;
+        }
+        .abnormal-box {
+            margin-top: 6px;
+            padding: 6px 10px;
+            background: #fff5f5;
+            border: 1px solid #f5c6cb;
+            border-radius: 4px;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        .abnormal-box-title {
+            font-weight: bold;
+            color: #b71c1c;
+            font-size: 9.5pt;
+            margin-bottom: 3px;
+        }
+        .abnormal-box ul {
+            margin-left: 16px;
+            font-size: 9pt;
+            color: #333333;
+        }
+        .abnormal-box li {
+            margin: 2px 0;
+        }
+
+        /* 原 V1 蓝框「专业医学建议」 */
+        .medical-advice-box {
+            margin: 10px 0;
+            padding: 9px 12px;
+            background: #f0f8ff;
+            border: 1px solid #4682b4;
+            border-radius: 4px;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        .medical-advice-box h4 {
+            color: #1565c0;
+            font-size: 10.5pt;
+            margin-bottom: 5px;
+        }
+        .medical-advice-list {
+            list-style: none;
+            padding-left: 0;
+            font-size: 9.3pt;
+        }
+        .medical-advice-list li {
+            margin: 3.5px 0;
+            padding-left: 14px;
+            position: relative;
+            line-height: 1.48;
+        }
+        .medical-advice-list li:before {
+            content: "•";
+            position: absolute;
+            left: 2px;
+            color: #1565c0;
+            font-weight: bold;
+        }
+
+        /* 康复训练建议区域（原 V1 双黑线标题 + ■ 蓝左竖线卡片） */
         .recommendations-section {
-            margin: 20px 0;
+            margin: 10px 0;
         }
         .recommendations-title {
-            font-size: 14pt;
+            font-size: 12.5pt;
             font-weight: bold;
             text-align: center;
-            margin-bottom: 12px;
+            margin-bottom: 8px;
             color: #222222;
             border-top: 2px solid #333333;
             border-bottom: 2px solid #333333;
-            padding: 6px 0;
+            padding: 4px 0;
             break-after: avoid;
             page-break-after: avoid;
         }
         .recommendation-item {
-            margin-bottom: 8px;
-            padding: 8px 12px;
+            margin-bottom: 6px;
+            padding: 6px 10px;
             border-left: 4px solid #2196F3;
             background: #f8f9fa;
             break-inside: avoid;
+            page-break-inside: avoid;
         }
         .recommendation-category {
             font-weight: bold;
             color: #222222;
-            margin-bottom: 3px;
-            font-size: 10.5pt;
+            margin-bottom: 2px;
+            font-size: 9.8pt;
         }
         .recommendation-content {
             color: #444444;
-            line-height: 1.55;
-            font-size: 9.8pt;
+            line-height: 1.48;
+            font-size: 9.2pt;
         }
 
-        /* 附录辅助说明与签名区块绑定不拆页，杜绝孤立签名落单页 */
+        /* 评估历史趋势区块 */
+        .history-section {
+            margin: 10px 0;
+        }
+        .history-title {
+            font-size: 12pt;
+            font-weight: bold;
+            text-align: center;
+            margin-bottom: 8px;
+            color: #222222;
+            border-top: 1.8px solid #333333;
+            border-bottom: 1.8px solid #333333;
+            padding: 4px 0;
+            break-after: avoid;
+            page-break-after: avoid;
+        }
+
+        /* 尾部脚注与三栏医师签名紧贴主体不落单 */
         .report-footer-block {
+            margin-top: 8px;
             break-inside: avoid;
             page-break-inside: avoid;
         }
         .footnote {
-            margin-top: 10px;
-            font-size: 8.8pt;
+            margin-top: 6px;
+            font-size: 8.3pt;
             color: #555555;
-            line-height: 1.45;
+            line-height: 1.4;
         }
-
-        /* 签名区域（保持原有三栏样式） */
         .signature-section {
-            margin-top: 18px;
+            margin-top: 14px;
             display: flex;
             justify-content: space-around;
             break-inside: avoid;
         }
         .signature-item {
             text-align: center;
-            font-size: 10.5pt;
+            font-size: 10pt;
         }
         .signature-line {
-            width: 120px;
+            width: 115px;
             height: 1px;
             border-bottom: 1px solid #333333;
-            margin: 18px auto 5px;
+            margin: 16px auto 4px;
         }
     </style>
 </head>
 <body>
     <div class="medical-report">
-        <!-- 报告头部 -->
+        <!-- 报告头部（保留原 V1 医院标准全部字段 + 融合 V2 双标准信息） -->
         <div class="report-header">
             <div class="report-number">报告编号：{{ report_no }} ｜ 协议版本：V2.0</div>
             <h1 class="hospital-name">肌智神护 AI 平台</h1>
-            <h2 class="report-title">肌少症智能分析报告</h2>
+            <h2 class="report-title">肌少症智能分析报告（综合）</h2>
 
             <div class="patient-info-header">
                 <div class="info-row">
                     <div class="info-item"><span class="label">姓名：</span><span class="value">{{ patient.name }}</span></div>
                     <div class="info-item"><span class="label">性别：</span><span class="value">{{ patient.gender }}</span></div>
                     <div class="info-item"><span class="label">年龄：</span><span class="value">{{ patient.age }} 岁</span></div>
-                    <div class="info-item"><span class="label">评估次序：</span><span class="value">第 {{ visit_number }} 次</span></div>
                     <div class="info-item"><span class="label">评估日期：</span><span class="value">{{ eval_date }}</span></div>
                 </div>
                 <div class="info-row">
+                    <div class="info-item"><span class="label">就诊号：</span><span class="value">{{ visit_code }}</span></div>
+                    <div class="info-item"><span class="label">科室：</span><span class="value">康复医学科</span></div>
+                    <div class="info-item"><span class="label">测试类型：</span><span class="value">综合评估（{{ completed_trial_count }}/{{ total_trial_count }} 项）</span></div>
+                    <div class="info-item"><span class="label">有效数据帧：</span><span class="value">{{ total_frames }} 帧</span></div>
+                </div>
+                <div class="info-row">
+                    <div class="info-item"><span class="label">评估次序：</span><span class="value">第 {{ visit_number }} 次</span></div>
                     <div class="info-item grow"><span class="label">对照标准：</span><span class="value">{{ compare_mode_desc }}</span></div>
                     <div class="info-item"><span class="label">静立基准：</span><span class="value">{{ baseline_load_desc }}</span></div>
-                    <div class="info-item"><span class="label">综合评分：</span><span class="value {{ total_norm_css }}">{{ "%.1f"|format(total_score) }} / 100 分</span></div>
+                    <div class="info-item"><span class="label">综合评分：</span><span class="value {{ total_norm_css }}">{{ "%.1f"|format(total_score) }} 分（{{ risk_level_cn }}）</span></div>
                 </div>
             </div>
         </div>
 
-        <!-- 医学人形分部位着色图 -->
+        <!-- 一、综合评估结果总览 + 解剖部位评分图 + 测试项目汇总表（原 V1 + V2 做加法） -->
+        <div class="section-header">一、综合评估总览与下肢功能解剖部位评分</div>
+        <table class="parameters-table">
+            <thead>
+                <tr>
+                    <th style="width:22%;">评估项目</th>
+                    <th style="width:26%;">本次结果</th>
+                    <th style="width:22%;">参考范围</th>
+                    <th style="width:30%;">临床状态 / 变化</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td class="parameter-name">综合功能评分</td>
+                    <td class="{{ total_norm_css }}">{{ "%.1f"|format(total_score) }} / 100 分</td>
+                    <td>[80.0 ~ 100.0]</td>
+                    <td class="{{ total_change_css if has_baseline else total_norm_css }}">{{ total_change_text if has_baseline else total_norm_status }}</td>
+                </tr>
+                <tr>
+                    <td class="parameter-name">肌少症功能风险等级</td>
+                    <td class="{{ risk_css }}">{{ risk_level_cn }}</td>
+                    <td>低风险（≥80分）</td>
+                    <td class="{{ risk_css }}">{{ risk_status }}（跌倒风险评分 {{ "%.2f"|format(fall_risk_score) }}）</td>
+                </tr>
+                <tr>
+                    <td class="parameter-name">本次完成测试项目</td>
+                    <td>{{ completed_trial_count }} / {{ total_trial_count }} 项</td>
+                    <td>完整 6 项协议</td>
+                    <td class="status-normal">采集有效帧 {{ total_frames }} 帧</td>
+                </tr>
+            </tbody>
+        </table>
+
         <div class="body-map-section">
             {{ body_svg|safe }}
         </div>
 
-        <!-- 双标准核心参数对照表 -->
-        <div class="section-header">一、下肢功能核心参数双标准对照表</div>
+        <div class="subsection-title">1.1 分项测试项目汇总</div>
+        <table class="parameters-table">
+            <thead>
+                <tr>
+                    <th style="width:22%;">测试项目</th>
+                    <th style="width:16%;">时长 / 帧数</th>
+                    <th style="width:38%;">核心实测结果</th>
+                    <th style="width:12%;">风险评级</th>
+                    <th style="width:12%;">状态</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for tr in trial_summary_rows %}
+                <tr>
+                    <td class="parameter-name">{{ tr.name }}</td>
+                    <td>{{ tr.duration_frames }}</td>
+                    <td class="td-left">{{ tr.result }}</td>
+                    <td class="{{ tr.css }}">{{ tr.risk }}</td>
+                    <td class="{{ tr.css }}">{{ tr.status_text }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+
+        <!-- 二、足底压力分布热力图与三区力学分析（原 V1 王牌可视化升级为真实清洗数据渲染） -->
+        {% if plantar_heatmap_b64 %}
+        <div class="section-header">二、足底压力分布热力图与三区力学分析</div>
+        <div class="visual-block">
+            <div class="chart-container">
+                <img class="chart-image" src="data:image/png;base64,{{ plantar_heatmap_b64 }}" alt="真实足底压力分布热力图">
+            </div>
+            {% if plantar_features %}
+            <div class="feature-box">
+                <div class="feature-box-title">足底压力分布实测特征：</div>
+                <ul class="feature-list">
+                    {% for feat in plantar_features %}
+                    <li><strong>{{ feat.zone }}：</strong>{{ feat.detail }}</li>
+                    {% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        <!-- 三、步态左右对比分析与下肢功能核心参数双标准对照表 -->
+        <div class="section-header">三、步态左右对比与下肢功能核心参数双标准对照</div>
+        {% if gait_lr_rows %}
+        <div class="subsection-title">3.1 步态相位与多动作左右脚承重对比表</div>
+        <table class="parameters-table">
+            <thead>
+                <tr>
+                    <th style="width:20%;">参数</th>
+                    <th style="width:10%;">左 / 右</th>
+                    <th style="width:22%;">实测数值</th>
+                    <th style="width:20%;">普通人参考范围</th>
+                    <th style="width:10%;">单位</th>
+                    <th style="width:18%;">评估状态</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for grp in gait_lr_rows %}
+                    {% for side_lbl, val_txt, val_css, eval_txt in grp.sides %}
+                    <tr>
+                        {% if loop.first %}
+                        <td class="parameter-name" rowspan="{{ grp.sides|length }}">{{ grp.param }}</td>
+                        {% endif %}
+                        <td>{{ side_lbl }}</td>
+                        <td class="{{ val_css }}">{{ val_txt }}</td>
+                        {% if loop.first %}
+                        <td rowspan="{{ grp.sides|length }}">{{ grp.ref }}</td>
+                        <td rowspan="{{ grp.sides|length }}">{{ grp.unit }}</td>
+                        {% endif %}
+                        <td class="{{ val_css }}">{{ eval_txt }}</td>
+                    </tr>
+                    {% endfor %}
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+
+        <div class="subsection-title">3.2 下肢功能核心参数双标准对照表</div>
         <table class="parameters-table">
             <thead>
                 <tr>
@@ -368,23 +614,52 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
             </tbody>
         </table>
 
-        <!-- 七维度得分对比图 -->
+        <!-- 四、平衡功能专项分析与 COP 压力中心轨迹 -->
+        <div class="section-header">四、平衡功能专项分析与 COP 压力中心轨迹</div>
+        <table class="parameters-table">
+            <thead>
+                <tr>
+                    <th style="width:26%;">平衡评估参数</th>
+                    <th style="width:28%;">本次实测数值</th>
+                    <th style="width:18%;">参考范围</th>
+                    <th style="width:10%;">单位</th>
+                    <th style="width:18%;">评估结论</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for br in balance_rows %}
+                <tr>
+                    <td class="parameter-name">{{ br.param }}</td>
+                    <td class="{{ br.css }}">{{ br.value }}</td>
+                    <td>{{ br.ref }}</td>
+                    <td>{{ br.unit }}</td>
+                    <td class="{{ br.css }}">{{ br.eval }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% if cop_trajectory_b64 %}
+        <div class="chart-container">
+            <img class="chart-image" src="data:image/png;base64,{{ cop_trajectory_b64 }}" alt="静立与单腿COP压力中心轨迹图">
+        </div>
+        {% endif %}
+
+        <!-- 五、动作动力学过程波形、七维度对比与历次评估趋势 -->
+        <div class="section-header">五、动作动力学过程波形与七维度功能评估</div>
+        {% if action_waveforms_b64 %}
+        <div class="chart-container">
+            <div class="chart-title">本次动态动作足底负荷时序波形（已自动清洗干扰段）</div>
+            <img class="chart-image" src="data:image/png;base64,{{ action_waveforms_b64 }}" alt="动作动力学过程波形图">
+        </div>
+        {% endif %}
+
         <div class="chart-container">
             <img class="chart-image" src="data:image/png;base64,{{ dim_chart_b64 }}" alt="七维度功能得分对比">
         </div>
 
-        <!-- 七维度评估结论 -->
-        <div class="evaluation-section">
-            <div class="evaluation-title">二、评估结论（双标准综合分析）：</div>
-            {% for line in conclusions %}
-            <div class="evaluation-item">{{ loop.index }}. {{ line }}</div>
-            {% endfor %}
-        </div>
-
-        <!-- 评估历史与双基准改善趋势图 -->
         {% if trend_charts %}
         <div class="history-section">
-            <div class="history-title">评估历史与康复改善趋势</div>
+            <div class="history-title">评估历史与双标准康复改善趋势</div>
             {% for chart in trend_charts %}
             <div class="chart-container">
                 <div class="chart-title">{{ chart.title }}</div>
@@ -394,28 +669,56 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
         </div>
         {% endif %}
 
-        <!-- 个体化康复改良建议 -->
+        <!-- 六、综合评估结论（双标准分析 + 原 V1 主要异常发现清单） -->
+        <div class="evaluation-section">
+            <div class="evaluation-title">六、综合评估结论（双标准分析）：</div>
+            {% for line in conclusions %}
+            <div class="evaluation-item">{{ loop.index }}. {{ line }}</div>
+            {% endfor %}
+            {% if abnormal_findings %}
+            <div class="abnormal-box">
+                <div class="abnormal-box-title">主要异常发现：</div>
+                <ul>
+                    {% for item in abnormal_findings %}
+                    <li>{{ item }}</li>
+                    {% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+        </div>
+
+        <!-- 七、专业医学建议 + 肌少症个体化康复训练处方 -->
+        {% if medical_advice %}
+        <div class="medical-advice-box">
+            <h4>专业医学评估与干预建议</h4>
+            <ul class="medical-advice-list">
+                {% for adv in medical_advice %}
+                <li>{{ adv }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+
         <div class="recommendations-section">
-            <div class="recommendations-title">肌少症下肢功能改良与康复建议</div>
+            <div class="recommendations-title">肌少症下肢功能改良与康复训练处方</div>
             {% for rec in recommendations %}
             <div class="recommendation-item">
-                <div class="recommendation-category">{{ loop.index }}. {{ rec.category }}</div>
+                <div class="recommendation-category">■ {{ loop.index }}. {{ rec.category }}：</div>
                 <div class="recommendation-content">{{ rec.content }}</div>
             </div>
             {% endfor %}
         </div>
 
-        <!-- 辅助参考与签名区块（绑定防拆页） -->
+        <!-- 辅助参考说明与三栏医师签名（绑定防拆页） -->
         <div class="report-footer-block">
             <div class="footnote">
                 <p><strong>【参考指标与说明】</strong>
                 {% if sls_cop_note %}{{ sls_cop_note }} {% endif %}
-                本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之大幅负荷变化信号，
+                本报告基于单张柔性纤维足底压力传感垫（JQGY-YL-295，1650×900mm，45Hz）采集之真实足底负荷与分布信号，
                 经自动边缘误踩过滤、空垫静默裁切与上/下垫路过脚步清洗后分析生成；
                 五次坐站 12s 界值参考 AWGS 2019，单腿站立 5s 防跌倒警戒线参考 Vellas 1997（单侧计时上限 15s）。本结果供康复医师与临床团队辅助制定改良训练方案参考。</p>
             </div>
 
-            <!-- 签名区域 -->
             <div class="signature-section">
                 <div class="signature-item">
                     <div class="signature-line"></div>
@@ -438,12 +741,13 @@ REPORT_HTML_TEMPLATE = Environment(autoescape=True, undefined=StrictUndefined).f
 
 
 def render_report_html(report_data: Dict[str, Any]) -> str:
-    """将双标准报告数据模型渲染为完整离线 HTML 字符串。"""
+    """将双标准综合报告数据模型渲染为完整离线 HTML 字符串。"""
     patient = report_data["patient"]
     session = report_data["session"]
     am = report_data["action_metrics"]
     quiet = am.get("quiet_stand") or {}
     sls = am.get("single_leg") or {}
+    visuals = report_data.get("visuals") or {}
 
     body_svg = render_human_body_svg(
         report_data["body_parts"],
@@ -479,7 +783,7 @@ def render_report_html(report_data: Dict[str, Any]) -> str:
         if sls.get("cop_right_path_mm") is not None:
             parts.append(f"右腿COP摆动路径 {sls['cop_right_path_mm']} mm / 面积 {sls['cop_right_area_mm2']} mm²")
         if parts:
-            sls_cop_note = "单腿支撑脚 COP 参考（不计入主评分）：" + "；".join(parts) + "。"
+            sls_cop_note = "单腿支撑脚 COP 参考：" + "；".join(parts) + "。"
 
     compare_mode = (
         f"普通人标准 + {report_data['compared_label']}"
@@ -488,22 +792,43 @@ def render_report_html(report_data: Dict[str, Any]) -> str:
     )
     eval_date = str(session.get("created_time") or datetime.now().isoformat())[:16].replace("T", " ")
     report_no = session.get("session_code") or f"RS-{uuid.uuid4().hex[:8]}"
+    visit_code = str(report_no).split("-")[-1] if "-" in str(report_no) else str(report_no)[-8:]
 
     return REPORT_HTML_TEMPLATE.render(
         report_no=report_no,
+        visit_code=visit_code,
         patient=patient,
         eval_date=eval_date,
         visit_number=session.get("visit_number", 1),
         compare_mode_desc=compare_mode,
         baseline_load_desc=bl_desc,
         total_score=report_data["total_score"],
+        total_norm_status=report_data.get("total_norm_status", ""),
         total_norm_css=report_data["total_norm_css"],
+        total_change_text=report_data.get("total_change_text", ""),
+        total_change_css=report_data.get("total_change_css", "normal-value"),
+        risk_level_cn=report_data.get("risk_level_cn", "中度风险"),
+        risk_css=report_data.get("risk_css", "status-warning"),
+        risk_status=report_data.get("risk_status", "需关注"),
+        fall_risk_score=report_data.get("fall_risk_score", 0.30),
+        completed_trial_count=report_data.get("completed_trial_count", 0),
+        total_trial_count=report_data.get("total_trial_count", 6),
+        total_frames=report_data.get("total_frames", 0),
         body_svg=body_svg,
+        trial_summary_rows=report_data.get("trial_summary_rows") or [],
+        plantar_heatmap_b64=visuals.get("plantar_heatmap_b64"),
+        plantar_features=visuals.get("plantar_features") or [],
+        gait_lr_rows=report_data.get("gait_lr_rows") or [],
         table_rows=report_data["table_rows"],
+        balance_rows=report_data.get("balance_rows") or [],
+        cop_trajectory_b64=visuals.get("cop_trajectory_b64"),
+        action_waveforms_b64=visuals.get("action_waveforms_b64"),
         has_baseline=report_data["has_baseline"],
         compared_label=report_data["compared_label"],
         dim_chart_b64=dim_chart_b64,
         conclusions=report_data["conclusions"],
+        abnormal_findings=report_data.get("abnormal_findings") or [],
+        medical_advice=report_data.get("medical_advice") or [],
         trend_charts=trend_charts,
         recommendations=report_data["recommendations"],
         sls_cop_note=sls_cop_note,

@@ -194,6 +194,14 @@ class AssessmentEngineAndPdfTests(unittest.TestCase):
         self.assertEqual(d3_t0["compared_session"]["id"], s1)
         self.assertGreater(d3_t0["score_delta"], d3_prev["score_delta"])
         self.assertTrue(Path(pdf3_t0).read_bytes().startswith(b"%PDF-"))
+        # 验证升级后的综合报告完整保留原有医疗报告板块并做加法（足底热力图/COP轨迹/动作波形/分项汇总/左右步态/平衡表/医学建议）
+        self.assertTrue((d3_t0.get("visuals") or {}).get("plantar_heatmap_b64"))
+        self.assertTrue((d3_t0.get("visuals") or {}).get("cop_trajectory_b64"))
+        self.assertTrue((d3_t0.get("visuals") or {}).get("action_waveforms_b64"))
+        self.assertGreaterEqual(len(d3_t0.get("trial_summary_rows") or []), 6)
+        self.assertGreaterEqual(len(d3_t0.get("gait_lr_rows") or []), 5)
+        self.assertGreaterEqual(len(d3_t0.get("balance_rows") or []), 4)
+        self.assertTrue(d3_t0.get("medical_advice"))
 
         # 手动指定仅普通人标准（不对比历史）
         d3_norm, _ = run_local_session_analysis(

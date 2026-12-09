@@ -143,6 +143,8 @@ def build_dual_standard_report_data(
     compared_session: Optional[Dict[str, Any]] = None,
     compared_label: Optional[str] = None,
     history_sessions: Optional[List[Dict[str, Any]]] = None,
+    trials: Optional[List[Dict[str, Any]]] = None,
+    visuals: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     生成报告所需的完整双标准数据模型：
@@ -343,6 +345,53 @@ def build_dual_standard_report_data(
     # 4. 确诊肌少症个体化改良建议
     recommendations = _build_rehab_recommendations(eval_result, cur_flat, has_baseline, base_total, total_score)
 
+    # 5. 原 V1 报告完整模块做加法：风险分级、跌倒风险评分、测试项目汇总表、左右脚对比步态表、平衡分析表、异常发现与医学建议
+    quiet = am.get("quiet_stand") or {}
+    if total_score >= 80.0:
+        risk_level_cn, risk_css, risk_status = "低风险", "status-normal", "正常"
+    elif total_score >= 60.0:
+        risk_level_cn, risk_css, risk_status = "中度风险", "status-warning", "需关注"
+    elif total_score >= 40.0:
+        risk_level_cn, risk_css, risk_status = "高风险", "abnormal-value", "需重点干预"
+    else:
+        risk_level_cn, risk_css, risk_status = "严重风险", "abnormal-value", "高危预警"
+
+    # 客观跌倒风险评分（0.00~1.00，综合总分、Vellas 单腿 <5s 界值、AWGS 坐站 >=12s 界值与动态双支撑）
+    fall_risk = max(0.0, min(1.0, (100.0 - total_score) / 100.0 * 0.65))
+    sls_mean = cur_flat.get("sls_best_mean")
+    if sls_mean is None or sls_mean < 5.0:
+        fall_risk += 0.20
+    elif sls_mean < 10.0:
+        fall_risk += 0.08
+    sts_t_val = cur_flat.get("sts_total_time")
+    if sts_t_val is None or sts_t_val >= 12.0:
+        fall_risk += 0.10
+    ds_val = cur_flat.get("step_double_support_pct")
+    if ds_val is not None and ds_val > 25.0:
+        fall_risk += 0.05
+    fall_risk_score = round(min(0.98, max(0.05, fall_risk)), 2)
+
+    trial_list = list(trials or [])
+    trial_summary_rows = _build_trial_summary_rows(trial_list, am, dims)
+    gait_lr_rows = _build_gait_lr_rows(quiet, sts, hr, step)
+    balance_rows = _build_balance_rows(quiet, sls, fall_risk_score)
+    abnormal_findings = _build_abnormal_findings(table_rows, balance_rows, am)
+    medical_advice = _build_medical_advice(risk_level_cn, fall_risk_score, total_score, has_baseline, base_total)
+
+    vis = dict(visuals or {})
+    total_frames = int(vis.get("total_frames") or sum(int(t.get("frame_count") or 0) for t in trial_list if t.get("status") == "completed"))
+    completed_trial_count = sum(1 for t in trial_list if t.get("status") == "completed") if trial_list else sum(
+        1 for ok in (
+            bool(quiet.get("baseline_total_load")),
+            bool(sts.get("performed")),
+            bool(hr.get("performed")),
+            bool(sls.get("left_performed")),
+            bool(sls.get("right_performed")),
+            bool(step.get("performed")),
+        ) if ok
+    )
+    total_trial_count = len(trial_list) if trial_list else 6
+
     return {
         "patient": patient,
         "session": current_session,
@@ -356,16 +405,291 @@ def build_dual_standard_report_data(
         "total_norm_css": total_norm_css,
         "total_change_text": total_change_text,
         "total_change_css": total_change_css,
+        "risk_level_cn": risk_level_cn,
+        "risk_css": risk_css,
+        "risk_status": risk_status,
+        "fall_risk_score": fall_risk_score,
+        "completed_trial_count": completed_trial_count,
+        "total_trial_count": total_trial_count,
+        "total_frames": total_frames,
         "dimensions": dims,
         "body_parts": enriched_parts,
         "action_metrics": am,
         "table_rows": table_rows,
+        "trial_summary_rows": trial_summary_rows,
+        "gait_lr_rows": gait_lr_rows,
+        "balance_rows": balance_rows,
+        "abnormal_findings": abnormal_findings,
+        "medical_advice": medical_advice,
+        "visuals": vis,
         "conclusions": conclusions,
         "recommendations": recommendations,
         "history_sessions": history_sessions or [],
         "current_flat": cur_flat,
         "baseline_flat": base_flat,
     }
+
+
+def _tier_to_risk_cn(ratio: float, performed: bool) -> Tuple[str, str, str]:
+    if not performed:
+        return "未测(0分)", "status-missing", "跳过/缺失"
+    if ratio >= 0.80:
+        return "低风险", "status-normal", "良好"
+    if ratio >= 0.60:
+        return "中度风险", "status-warning", "待改善"
+    return "高风险", "abnormal-value", "偏弱"
+
+
+def _build_trial_summary_rows(
+    trials: List[Dict[str, Any]],
+    am: Dict[str, Any],
+    dims: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """构建原 V1 风格的「分项测试项目汇总表」。"""
+    quiet = am.get("quiet_stand") or {}
+    sts = am.get("sit_to_stand") or {}
+    hr = am.get("heel_raise") or {}
+    sls = am.get("single_leg") or {}
+    step = am.get("stepping") or {}
+
+    if trials:
+        rows: List[Dict[str, Any]] = []
+        for t in trials:
+            code = t.get("action_code", "")
+            side = t.get("side", "BOTH")
+            status = t.get("status", "pending")
+            tm = t.get("trial_metrics") or {}
+            dur = float(t.get("duration_sec") or tm.get("duration_sec") or 0.0)
+            frames = int(t.get("frame_count") or tm.get("frame_count") or 0)
+            if status != "completed":
+                rows.append({
+                    "name": t.get("label") or code,
+                    "duration_frames": "--",
+                    "result": "未采集 / 已跳过（记 0 分）",
+                    "risk": "未测",
+                    "status_text": "已跳过",
+                    "css": "status-missing",
+                })
+                continue
+
+            if code == "QUIET_STAND":
+                bl = tm.get("baseline_total_load") or quiet.get("baseline_total_load") or 0
+                lr = tm.get("left_ratio") or quiet.get("left_ratio") or 50.0
+                res_txt = f"基准负荷 {bl:.0f}（左 {lr:.1f}% / 右 {100.0 - lr:.1f}%）"
+                risk, css, st = ("低风险", "status-normal", "标定完成") if abs(lr - 50.0) <= 6.0 else ("轻度偏斜", "status-warning", "标定完成")
+            elif code == "SIT_TO_STAND":
+                reps = tm.get("completed_reps", sts.get("completed_reps", 0))
+                sec = tm.get("total_time_sec", sts.get("total_time_sec", 0.0))
+                res_txt = f"完成 {reps}/5 次，总耗时 {sec:.1f}s"
+                ok_ratio = 0.85 if (reps >= 5 and sec < 12.0) else (0.65 if (reps >= 5 and sec < 16.0) else 0.40)
+                risk, css, st = _tier_to_risk_cn(ok_ratio, reps > 0)
+            elif code == "HEEL_RAISE":
+                ach = tm.get("achieved_reps", hr.get("achieved_reps", 0))
+                rate = tm.get("completion_rate_pct", hr.get("completion_rate_pct", 0.0))
+                res_txt = f"到位 {ach}/10 次（到位率 {rate:.0f}%）"
+                risk, css, st = _tier_to_risk_cn(rate / 100.0, ach > 0)
+            elif code == "SINGLE_LEG":
+                hold = tm.get("hold_time_sec", (sls.get("best_left_sec") if side == "LEFT" else sls.get("best_right_sec")) or 0.0)
+                ended = tm.get("ended_by", "")
+                res_txt = f"保持 {hold:.1f}s" + (f"（{ended}）" if ended else "")
+                ok_ratio = 0.90 if hold >= 10.0 else (0.65 if hold >= 5.0 else 0.30)
+                risk, css, st = _tier_to_risk_cn(ok_ratio, hold > 0.0)
+            else:
+                cnt = tm.get("step_count", step.get("step_count", 0))
+                cad = tm.get("cadence_spm", step.get("cadence_spm", 0.0))
+                ds = tm.get("double_support_pct", step.get("double_support_pct", 0.0))
+                res_txt = f"{cnt} 步，步频 {cad:.1f} 步/分，双支撑 {ds:.1f}%"
+                risk, css, st = _tier_to_risk_cn(dims["dynamic_balance"]["ratio"], cnt >= 2)
+
+            rows.append({
+                "name": t.get("label") or code,
+                "duration_frames": f"{dur:.1f}s / {frames}帧",
+                "result": res_txt,
+                "risk": risk,
+                "status_text": st,
+                "css": css,
+            })
+        return rows
+
+    # 兼容未传入 trials 列表时的汇总兜底
+    fallback = [
+        ("静立称重（基准）", bool(quiet.get("baseline_total_load")), f"基准负荷 {quiet.get('baseline_total_load', 0):.0f}", 0.90),
+        ("坐站起立（5次）", bool(sts.get("performed")), f"完成 {sts.get('completed_reps', 0)}/5 次，{sts.get('total_time_sec', 0):.1f}s" if sts.get("performed") else "未测", dims["lower_limb_strength"]["ratio"]),
+        ("提踵（10次）", bool(hr.get("performed")), f"到位率 {hr.get('completion_rate_pct', 0):.0f}%" if hr.get("performed") else "未测", (hr.get("completion_rate_pct", 0.0) / 100.0) if hr.get("performed") else 0.0),
+        ("单腿站立 · 左脚", bool(sls.get("left_performed")), f"保持 {sls.get('best_left_sec', 0):.1f}s" if sls.get("left_performed") else "未测", dims["static_balance"]["ratio"]),
+        ("单腿站立 · 右脚", bool(sls.get("right_performed")), f"保持 {sls.get('best_right_sec', 0):.1f}s" if sls.get("right_performed") else "未测", dims["static_balance"]["ratio"]),
+        ("原地踏步（30秒）", bool(step.get("performed")), f"步频 {step.get('cadence_spm', 0):.1f} 步/分，双支撑 {step.get('double_support_pct', 0):.1f}%" if step.get("performed") else "未测", dims["dynamic_balance"]["ratio"]),
+    ]
+    out = []
+    for name, ok, res_txt, ratio in fallback:
+        risk, css, st = _tier_to_risk_cn(ratio, ok)
+        out.append({"name": name, "duration_frames": "--", "result": res_txt, "risk": risk, "status_text": st, "css": css})
+    return out
+
+
+def _fmt_range_eval(val: Optional[float], low: float, high: float, unit_fmt: str = "{:.1f}") -> Tuple[str, str, str]:
+    """返回 (格式化数值含箭头, CSS 类, 评估中文)。"""
+    if val is None:
+        return "未测", "status-missing", "未测"
+    txt = unit_fmt.format(val)
+    if low <= val <= high:
+        return txt, "normal-value", "正常"
+    if val < low:
+        severe = val < low * 0.70
+        return f"{txt} {'↓↓' if severe else '↓'}", "abnormal-value", "明显偏低" if severe else "偏低"
+    severe = val > high * 1.30
+    return f"{txt} {'↑↑' if severe else '↑'}", "abnormal-value", "明显偏高" if severe else "偏高"
+
+
+def _build_gait_lr_rows(
+    quiet: Dict[str, Any],
+    sts: Dict[str, Any],
+    hr: Dict[str, Any],
+    step: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """构建原 V1 经典合并单元格左右脚对比步态与承重参数表。"""
+    groups: List[Dict[str, Any]] = []
+
+    if step.get("performed"):
+        lc, lc_css, lc_ev = _fmt_range_eval(step.get("left_cadence_spm", step.get("cadence_spm")), 95.0, 125.0)
+        rc, rc_css, rc_ev = _fmt_range_eval(step.get("right_cadence_spm", step.get("cadence_spm")), 95.0, 125.0)
+        groups.append({
+            "param": "踏步步频", "ref": "[95.0, 125.0]", "unit": "步/分",
+            "sides": [("左", lc, lc_css, lc_ev), ("右", rc, rc_css, rc_ev)],
+        })
+
+        lst, lst_css, lst_ev = _fmt_range_eval(step.get("left_stance_pct"), 55.0, 70.0)
+        rst, rst_css, rst_ev = _fmt_range_eval(step.get("right_stance_pct"), 55.0, 70.0)
+        groups.append({
+            "param": "站立支撑相", "ref": "[55.0, 70.0]", "unit": "%",
+            "sides": [("左", lst, lst_css, lst_ev), ("右", rst, rst_css, rst_ev)],
+        })
+
+        lsw, lsw_css, lsw_ev = _fmt_range_eval(step.get("left_swing_pct"), 30.0, 45.0)
+        rsw, rsw_css, rsw_ev = _fmt_range_eval(step.get("right_swing_pct"), 30.0, 45.0)
+        groups.append({
+            "param": "单足摆动相", "ref": "[30.0, 45.0]", "unit": "%",
+            "sides": [("左", lsw, lsw_css, lsw_ev), ("右", rsw, rsw_css, rsw_ev)],
+        })
+
+        lss, lss_css, lss_ev = _fmt_range_eval(step.get("left_single_support_sec"), 0.25, 0.65, "{:.2f}")
+        rss, rss_css, rss_ev = _fmt_range_eval(step.get("right_single_support_sec"), 0.25, 0.65, "{:.2f}")
+        groups.append({
+            "param": "单足支撑时长", "ref": "[0.25, 0.65]", "unit": "s",
+            "sides": [("左", lss, lss_css, lss_ev), ("右", rss, rss_css, rss_ev)],
+        })
+
+        ds, ds_css, ds_ev = _fmt_range_eval(step.get("double_support_pct"), 0.0, 25.0)
+        groups.append({
+            "param": "双足支撑相", "ref": "[≤ 25.0]", "unit": "%",
+            "sides": [("-", ds, ds_css, ds_ev)],
+        })
+
+    if quiet.get("baseline_total_load"):
+        ql, ql_css, ql_ev = _fmt_range_eval(quiet.get("left_ratio"), 45.0, 55.0)
+        qr, qr_css, qr_ev = _fmt_range_eval(quiet.get("right_ratio"), 45.0, 55.0)
+        groups.append({
+            "param": "静立承重比例", "ref": "[45.0, 55.0]", "unit": "%",
+            "sides": [("左", ql, ql_css, ql_ev), ("右", qr, qr_css, qr_ev)],
+        })
+
+    if sts.get("performed"):
+        sl, sl_css, sl_ev = _fmt_range_eval(sts.get("left_load_ratio"), 45.0, 55.0)
+        sr, sr_css, sr_ev = _fmt_range_eval(sts.get("right_load_ratio"), 45.0, 55.0)
+        groups.append({
+            "param": "坐站起立负重", "ref": "[45.0, 55.0]", "unit": "%",
+            "sides": [("左", sl, sl_css, sl_ev), ("右", sr, sr_css, sr_ev)],
+        })
+
+    if hr.get("performed"):
+        hl, hl_css, hl_ev = _fmt_range_eval(hr.get("forefoot_left_ratio"), 45.0, 55.0)
+        hr_v = round(100.0 - float(hr.get("forefoot_left_ratio", 50.0)), 1)
+        hr_s, hr_css, hr_ev = _fmt_range_eval(hr_v, 45.0, 55.0)
+        groups.append({
+            "param": "提踵前掌承重", "ref": "[45.0, 55.0]", "unit": "%",
+            "sides": [("左", hl, hl_css, hl_ev), ("右", hr_s, hr_css, hr_ev)],
+        })
+
+    return groups
+
+
+def _build_balance_rows(quiet: Dict[str, Any], sls: Dict[str, Any], fall_risk_score: float) -> List[Dict[str, Any]]:
+    """构建原 V1 风格的「平衡分析结果表」（COP 位移、摆动面积、单腿保持与跌倒风险评分）。"""
+    rows: List[Dict[str, Any]] = []
+    qp = quiet.get("cop_path_mm")
+    qa = quiet.get("cop_area_mm2")
+    if qp is not None:
+        p_css = "status-normal" if qp <= 120.0 else ("status-warning" if qp <= 220.0 else "abnormal-value")
+        p_ev = "正常" if qp <= 120.0 else ("↑ 轻度增大" if qp <= 220.0 else "↑ 晃动增大")
+        rows.append({"param": "双足静立 COP 摆动路径", "value": f"{qp:.1f}", "ref": "[< 120]", "unit": "mm", "eval": p_ev, "css": p_css})
+    if qa is not None:
+        a_css = "status-normal" if qa <= 300.0 else ("status-warning" if qa <= 600.0 else "abnormal-value")
+        a_ev = "正常" if qa <= 300.0 else ("↑ 轻度扩大" if qa <= 600.0 else "↑ 面积增大")
+        rows.append({"param": "双足静立 COP 摆动面积", "value": f"{qa:.1f}", "ref": "[< 300]", "unit": "mm²", "eval": a_ev, "css": a_css})
+
+    for side_cn, perf_key, sec_key, path_key, area_key in (
+        ("左脚单腿平衡", "left_performed", "best_left_sec", "cop_left_path_mm", "cop_left_area_mm2"),
+        ("右脚单腿平衡", "right_performed", "best_right_sec", "cop_right_path_mm", "cop_right_area_mm2"),
+    ):
+        if sls.get(perf_key):
+            sec = float(sls.get(sec_key) or 0.0)
+            cp = sls.get(path_key)
+            ca = sls.get(area_key)
+            val_txt = f"{sec:.1f}s" + (f"（COP {cp:.0f}mm / {ca:.0f}mm²）" if cp is not None and ca is not None and sec > 0 else "")
+            css = "status-normal" if sec >= 5.0 else "abnormal-value"
+            ev = "达标（≥5s）" if sec >= 5.0 else "↓ 跌倒风险升高"
+        else:
+            val_txt, css, ev = "未测(0分)", "status-missing", "未测"
+        rows.append({"param": side_cn, "value": val_txt, "ref": "[≥ 5.0s（满15s）]", "unit": "s", "eval": ev, "css": css})
+
+    fr_css = "status-normal" if fall_risk_score < 0.30 else ("status-warning" if fall_risk_score < 0.60 else "abnormal-value")
+    fr_ev = "低风险" if fall_risk_score < 0.30 else ("↑ 中度风险" if fall_risk_score < 0.60 else "↑ 高风险")
+    rows.append({"param": "综合跌倒风险评分", "value": f"{fall_risk_score:.2f}", "ref": "[< 0.30]", "unit": "-", "eval": fr_ev, "css": fr_css})
+    return rows
+
+
+def _build_abnormal_findings(
+    table_rows: List[Dict[str, Any]],
+    balance_rows: List[Dict[str, Any]],
+    am: Dict[str, Any],
+) -> List[str]:
+    """提取原 V1「主要异常发现」要点清单。"""
+    findings: List[str] = []
+    for r in table_rows:
+        if r["normal_css"] == "abnormal-value":
+            findings.append(
+                f"{r['action_name']}·{r['param_name']}：本次 {r['current_display']} {r['unit']}（{r['normal_status']}，普通人标准 {r['normal_display']}）。"
+            )
+    for b in balance_rows:
+        if b["css"] == "abnormal-value" and "单腿" not in b["param"]:
+            findings.append(f"{b['param']}：{b['value']} {b['unit']}（{b['eval']}，参考 {b['ref']}）。")
+    if not findings:
+        findings.append("本次全部实测参数均达到或接近普通人参考标准，未见明显运动功能异常。")
+    return findings[:8]
+
+
+def _build_medical_advice(
+    risk_level_cn: str,
+    fall_risk_score: float,
+    total_score: float,
+    has_baseline: bool,
+    base_total: Optional[float],
+) -> List[str]:
+    """生成原 V1 蓝框「专业医学评估与干预建议」。"""
+    items: List[str] = []
+    if total_score < 60.0:
+        items.append(f"综合评估提示肌少症下肢功能处于【{risk_level_cn}】（跌倒风险评分 {fall_risk_score:.2f}），建议由康复医学科医师与物理治疗师制定个体化渐进抗阻与防跌倒方案。")
+    elif total_score < 80.0:
+        items.append(f"综合评估提示下肢功能处于【{risk_level_cn}】（跌倒风险评分 {fall_risk_score:.2f}），存在轻中度肌力或平衡减退，建议坚持规律功能训练并定期复查。")
+    else:
+        items.append(f"综合评估处于【{risk_level_cn}】（跌倒风险评分 {fall_risk_score:.2f}），下肢肌力与动态平衡维持良好，建议保持规律运动习惯。")
+    items.append("营养协同干预：建议每日保证优质蛋白摄入（约 1.2–1.5 g/kg 体重，如乳清蛋白、鱼禽蛋奶及豆制品），并在医师指导下监测及补充维生素 D 与钙剂。")
+    items.append("居家防跌倒管理：保持室内光线充足、清除地面防滑障碍、浴室及床边安装稳固扶手，夜间起身遵循“慢坐—停顿—稳站”三步原则。")
+    if has_baseline and base_total is not None:
+        items.append(f"复评随访计划：本次综合评分较对比基准变化 {total_score - base_total:+.1f} 分，建议 4 周后在同一传感垫标准流程下复评以持续追踪康复曲线。")
+    else:
+        items.append("复评随访计划：本次首次评估已作为个人基线（T0）归档，建议干预 2–4 周后复评，系统将自动双标准对照量化改善幅度。")
+    return items
 
 
 def score_label_cn(tier: str) -> str:

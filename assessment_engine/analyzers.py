@@ -110,6 +110,9 @@ def analyze_quiet_stand(rec: TrialRecording, assisted: bool = False) -> Dict[str
     right_ratio = round(100.0 - left_ratio, 1) if lr_sum > 1e-6 else 50.0
 
     valid = baseline_load > 50.0
+    cop = compute_cop_metrics(rec.frames_body[s], rec.fwd_pitch_mm, rec.lr_pitch_mm, slice(None)) if valid else {
+        "cop_path_mm": 0.0, "cop_area_mm2": 0.0,
+    }
     return {
         "action_code": ACTION_QUIET_STAND,
         "valid": valid,
@@ -118,6 +121,8 @@ def analyze_quiet_stand(rec: TrialRecording, assisted: bool = False) -> Dict[str
         "left_ratio": left_ratio,
         "right_ratio": right_ratio,
         "stability_cv": stability_cv,
+        "cop_path_mm": cop["cop_path_mm"],
+        "cop_area_mm2": cop["cop_area_mm2"],
         "split_col": int(split_col),
         "duration_sec": round(rec.duration_sec, 2),
         "frame_count": rec.frame_count,
@@ -662,8 +667,28 @@ def analyze_stepping(
         both_on = cl_phase[:-1] & cr_phase[:-1]
         total_t = float(np.sum(dt))
         double_support_pct = round((float(np.sum(dt[both_on])) / total_t * 100.0) if total_t > 1e-6 else 0.0, 1)
+        left_stance_pct = round((float(np.sum(dt[cl_phase[:-1]])) / total_t * 100.0) if total_t > 1e-6 else 0.0, 1)
+        right_stance_pct = round((float(np.sum(dt[cr_phase[:-1]])) / total_t * 100.0) if total_t > 1e-6 else 0.0, 1)
+        left_swing_pct = round(max(0.0, 100.0 - left_stance_pct), 1)
+        right_swing_pct = round(max(0.0, 100.0 - right_stance_pct), 1)
     else:
         double_support_pct = 0.0
+        left_stance_pct = 0.0
+        right_stance_pct = 0.0
+        left_swing_pct = 0.0
+        right_swing_pct = 0.0
+
+    # 左右脚分别步频估算（步/分钟，以单侧落地间隔折算双足等效步频用于左右对比表）
+    def _side_cadence(strikes: np.ndarray) -> float:
+        if strikes.size >= 2:
+            diffs = np.diff(strikes)
+            diffs = diffs[(diffs >= 0.40) & (diffs <= 5.0)]
+            if diffs.size >= 1:
+                return round(120.0 / float(np.mean(diffs)), 1)
+        return cadence_spm
+
+    left_cadence_spm = _side_cadence(l_strikes)
+    right_cadence_spm = _side_cadence(r_strikes)
 
     def mean_episode_duration(mask: np.ndarray, time_vec: np.ndarray) -> float:
         durs: List[float] = []
@@ -713,6 +738,12 @@ def analyze_stepping(
         "valid": valid,
         "step_count": step_count,
         "cadence_spm": cadence_spm,
+        "left_cadence_spm": left_cadence_spm,
+        "right_cadence_spm": right_cadence_spm,
+        "left_stance_pct": left_stance_pct,
+        "right_stance_pct": right_stance_pct,
+        "left_swing_pct": left_swing_pct,
+        "right_swing_pct": right_swing_pct,
         "left_single_support_sec": left_ss_sec,
         "right_single_support_sec": right_ss_sec,
         "double_support_time_sec": double_ep_sec,
