@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from PIL import ImageTk
+
 from assessment_database import AssessmentDatabase, assessment_db as db
 from assessment_engine.analyzers import analyze_trial_recording
 from assessment_engine.preprocessor import load_trial_csv
@@ -57,6 +59,7 @@ from mat_profile import (
     get_mat_profile,
     orient_to_body_frame,
 )
+from stance_diagram import render_stance_diagram_image
 
 
 class TrialRecorder:
@@ -460,10 +463,11 @@ class DetectionWizardDialog:
         desc_right.pack(side="right", padx=(12, 0), anchor="n")
 
         self.stance_canvas = tk.Canvas(
-            desc_right, width=280, height=138, bg="#ffffff",
+            desc_right, width=290, height=148, bg="#ffffff",
             highlightthickness=1, highlightbackground="#cfd8dc",
         )
         self.stance_canvas.pack()
+        self._stance_photo = None
 
         self.facing_var = tk.StringVar(value=FACING_AWAY_CHAIR)
         facing_row = ttk.Frame(desc_right, style="Hospital.TFrame")
@@ -599,84 +603,19 @@ class DetectionWizardDialog:
         self._draw_stance_diagram()
 
     def _draw_stance_diagram(self):
-        """在向导右侧绘制 1650×900 传感垫俯视站姿图示（含墙/桌、靠椅、左右脚印与脚尖朝向箭头）。"""
+        """在向导右侧渲染抗锯齿解剖足印俯视站姿示意图（含 5 根脚趾、足弓、墙/桌、靠椅与脚尖朝向箭头）。"""
         c = getattr(self, "stance_canvas", None)
         if c is None:
             return
-        c.delete("all")
         trial = self._current_trial()
         action = trial["action_code"]
         side = trial.get("side", "BOTH")
         facing = self.facing_var.get() or trial.get("facing") or FACING_AWAY_CHAIR
 
-        # 顶部墙壁 / 桌子长边标识
-        wall_fill = "#1976d2" if facing == FACING_WALL else "#90a4ae"
-        c.create_rectangle(42, 4, 266, 20, fill=wall_fill, outline="")
-        c.create_text(154, 12, text="▲ 墙壁 / 桌子 / 屏幕（长边 1650 mm）",
-                      fill="#ffffff", font=("Microsoft YaHei UI", 8, "bold"))
-
-        # 左侧靠椅标识（坐站与面向短边时高亮）
-        chair_active = (facing == FACING_AWAY_CHAIR) or (action == ACTION_SIT_TO_STAND)
-        c.create_rectangle(
-            4, 42, 34, 108,
-            fill="#ffe0b2" if chair_active else "#f1f5f9",
-            outline="#f57c00" if chair_active else "#cbd5e1",
-            width=1.5,
-        )
-        c.create_text(
-            19, 75, text="靠\n椅",
-            fill="#e65100" if chair_active else "#94a3b8",
-            font=("Microsoft YaHei UI", 8, "bold"),
-        )
-
-        # 传感垫本体（按 1650×900 比例 224×96）
-        mx1, my1, mx2, my2 = 42, 26, 266, 122
-        cx, cy = (mx1 + mx2) // 2, (my1 + my2) // 2
-        c.create_rectangle(mx1, my1, mx2, my2, fill="#EEF6FF", outline="#1976d2", width=2)
-        c.create_line(cx, my1 + 2, cx, my2 - 2, fill="#90caf9", dash=(3, 3))
-        c.create_line(mx1 + 2, cy, mx2 - 2, cy, fill="#90caf9", dash=(3, 3))
-
-        def foot_style(which: str):
-            if action == ACTION_SINGLE_LEG:
-                is_support = (which == side)
-                if is_support:
-                    return "#28a745", "#1b5e20", "", "支撑"
-                return "#e2e8f0", "#94a3b8", (3, 2), "抬起"
-            if action == ACTION_HEEL_RAISE:
-                return "#ff9800", "#e65100", "", ("左" if which == "LEFT" else "右")
-            return "#1e88e5", "#0d47a1", "", ("左" if which == "LEFT" else "右")
-
-        if facing == FACING_AWAY_CHAIR:
-            # 面向右侧短边：脚尖朝右 →，左脚在水平虚线上方，右脚在下方
-            for which, fy in (("LEFT", cy - 20), ("RIGHT", cy + 20)):
-                fill, outline, dash, lbl = foot_style(which)
-                # 足跟圆 + 前掌椭圆，直观表现脚尖朝右
-                c.create_oval(cx - 26, fy - 8, cx - 6, fy + 8, fill=fill, outline=outline, width=1.4, dash=dash)
-                c.create_oval(cx - 10, fy - 10, cx + 22, fy + 10, fill=fill, outline=outline, width=1.4, dash=dash)
-                c.create_text(cx + 2, fy, text=lbl, fill="#ffffff" if fill != "#e2e8f0" else "#475569",
-                              font=("Microsoft YaHei UI", 8, "bold"))
-            # 朝向大箭头 →
-            c.create_line(cx + 30, cy, mx2 - 12, cy, arrow=tk.LAST, fill="#d32f2f", width=2.5)
-            c.create_text(cx + 66, cy - 12, text="脚尖朝右", fill="#d32f2f", font=("Microsoft YaHei UI", 8, "bold"))
-            bottom_tip = "面向短边（脚踩虚线上下两侧）"
-        else:
-            # 面向顶部墙壁/长边：脚尖朝上 ↑，左脚在竖直虚线左侧，右脚在右侧
-            for which, fx in (("LEFT", cx - 26), ("RIGHT", cx + 26)):
-                fill, outline, dash, lbl = foot_style(which)
-                c.create_oval(fx - 9, cy + 4, fx + 9, cy + 26, fill=fill, outline=outline, width=1.4, dash=dash)
-                c.create_oval(fx - 11, cy - 22, fx + 11, cy + 10, fill=fill, outline=outline, width=1.4, dash=dash)
-                c.create_text(fx, cy + 2, text=lbl, fill="#ffffff" if fill != "#e2e8f0" else "#475569",
-                              font=("Microsoft YaHei UI", 8, "bold"))
-            # 朝向大箭头 ↑
-            c.create_line(cx, cy + 6, cx, my1 + 6, arrow=tk.LAST, fill="#d32f2f", width=2.5)
-            c.create_text(cx + 66, cy - 10, text="脚尖朝墙/屏↑", fill="#d32f2f", font=("Microsoft YaHei UI", 8, "bold"))
-            bottom_tip = "面向长边（脚踩虚线左右两侧）"
-
-        if action == ACTION_HEEL_RAISE:
-            bottom_tip += " · 抬脚跟"
-        elif action == ACTION_SINGLE_LEG:
-            bottom_tip = f"{'左脚支撑/抬右脚' if side == 'LEFT' else '右脚支撑/抬左脚'}"
-        c.create_text(154, 131, text=bottom_tip, fill="#1976d2", font=("Microsoft YaHei UI", 8, "bold"))
+        pil_img = render_stance_diagram_image(action, side=side, facing=facing, width=290, height=148)
+        self._stance_photo = ImageTk.PhotoImage(pil_img, master=self.dialog)
+        c.delete("all")
+        c.create_image(0, 0, anchor="nw", image=self._stance_photo)
 
     def _refresh_stage_badges(self):
         cur_code = self._current_trial()["action_code"]

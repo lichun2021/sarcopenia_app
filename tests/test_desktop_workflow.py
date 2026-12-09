@@ -164,10 +164,12 @@ class DesktopWorkflowTests(unittest.TestCase):
                 for idx in (0, 1, 3, 5, 6, 9):
                     wiz.current_idx = idx
                     wiz.update_trial_view()
-                    self.assertGreaterEqual(len(wiz.stance_canvas.find_all()), 10)
+                    self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
+                    self.assertIsNotNone(wiz._stance_photo)
+                    self.assertEqual((wiz._stance_photo.width(), wiz._stance_photo.height()), (290, 148))
                     wiz.facing_var.set(FACING_WALL)
                     wiz._on_facing_changed()
-                    self.assertGreaterEqual(len(wiz.stance_canvas.find_all()), 10)
+                    self.assertEqual(len(wiz.stance_canvas.find_all()), 1)
                     checked["diagrams"] += 1
                 wiz.dialog.destroy()
 
