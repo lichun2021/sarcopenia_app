@@ -32,7 +32,14 @@ from unittest import mock
 
 import numpy as np
 
-from app_runtime import SingleInstanceGuard, cleanup_temp_cache_files, setup_runtime_logging
+from app_runtime import (
+    SingleInstanceGuard,
+    cleanup_temp_cache_files,
+    get_reports_storage_dir,
+    reset_reports_storage_dir,
+    save_reports_storage_dir,
+    setup_runtime_logging,
+)
 from assessment_database import AssessmentDatabase
 from assessment_engine.body_map_svg import render_human_body_svg
 from assessment_engine.pdf_report import (
@@ -197,12 +204,30 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("不作为独立临床诊断依据", html)
 
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch("assessment_engine.pdf_report._find_chromium_executable", return_value=None):
-                pdf_path, html_path = export_session_pdf_report(report_data, output_dir=tmp)
+            custom_dir = Path(tmp) / "custom_patient_pdfs"
+            cfg_file = Path(tmp) / "custom_cfg.ini"
+            cfg_file.write_text("[UPDATE]\nmanifest_url = https://example.com/latest.json\n", encoding="utf-8")
+
+            saved_dir = save_reports_storage_dir(custom_dir, config_path=cfg_file)
+            self.assertEqual(saved_dir, custom_dir.resolve())
+            self.assertEqual(get_reports_storage_dir(config_path=cfg_file), custom_dir.resolve())
+            # 确认未破坏 [UPDATE] 段配置
+            self.assertIn("https://example.com/latest.json", cfg_file.read_text(encoding="utf-8"))
+
+            with mock.patch("assessment_engine.pdf_report._find_chromium_executable", return_value=None), \
+                 mock.patch("assessment_engine.pdf_report.get_reports_storage_dir", return_value=saved_dir):
+                # 即使外部显式传 keep_html=True 也绝不保留任何 HTML 文件，仅输出 PDF 至自定义目录
+                pdf_path, html_path = export_session_pdf_report(report_data, keep_html=True)
+
             self.assertIsNone(html_path)
+            self.assertEqual(Path(pdf_path).parent, saved_dir)
             self.assertTrue(Path(pdf_path).is_file())
             self.assertTrue(Path(pdf_path).name.startswith("_CON-"))
-            self.assertEqual(list(Path(tmp).glob("*.html")), [])
+            self.assertEqual(list(saved_dir.glob("*.html")), [])
+            self.assertEqual(len(list(saved_dir.glob("*.pdf"))), 1)
+
+            default_dir = reset_reports_storage_dir(config_path=cfg_file)
+            self.assertEqual(get_reports_storage_dir(config_path=cfg_file), default_dir)
 
     def test_single_instance_mutex_and_db_audit_and_backup(self):
         mutex_name = f"Local\\SarcopeniaTestMutex_{os.getpid()}_{time.time_ns()}"

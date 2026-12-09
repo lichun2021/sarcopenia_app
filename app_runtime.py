@@ -10,13 +10,16 @@
 
 from __future__ import annotations
 
+import configparser
 import ctypes
 from datetime import datetime, timedelta
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryFile
 import threading
 import traceback
 from typing import Optional, Tuple
@@ -238,3 +241,86 @@ def cleanup_temp_cache_files(
             _try_remove(p)
 
     return removed, freed
+
+
+# ==================== PDF 报告存储目录管理（config.ini [PATHS]） ====================
+DEFAULT_REPORTS_REL_DIR = "reports"
+
+
+def get_reports_storage_dir(config_path: str | Path = "config.ini") -> Path:
+    """读取用户配置的患者 PDF 报告存储目录；未配置或为相对路径时相对当前运行数据目录解析。"""
+    raw_dir = ""
+    cfg_file = Path(config_path)
+    if cfg_file.is_file():
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(cfg_file, encoding="utf-8")
+            if parser.has_section("PATHS"):
+                raw_dir = parser["PATHS"].get("reports_dir", "").strip()
+        except Exception:
+            raw_dir = ""
+
+    if not raw_dir:
+        return (Path.cwd() / DEFAULT_REPORTS_REL_DIR).resolve()
+
+    candidate = Path(raw_dir).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    return candidate.resolve()
+
+
+def _write_reports_dir_config(value: str, config_path: str | Path = "config.ini") -> None:
+    cfg_file = Path(config_path)
+    parser = configparser.ConfigParser()
+    if cfg_file.is_file():
+        try:
+            parser.read(cfg_file, encoding="utf-8")
+        except Exception:
+            pass
+    if not parser.has_section("PATHS"):
+        parser.add_section("PATHS")
+    parser.set("PATHS", "reports_dir", value)
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    with cfg_file.open("w", encoding="utf-8") as f:
+        parser.write(f)
+
+
+def save_reports_storage_dir(folder: str | Path, config_path: str | Path = "config.ini") -> Path:
+    """校验目录可创建且可写入后，持久化为新的患者 PDF 报告存储目录。"""
+    text = str(folder or "").strip()
+    if not text:
+        raise ValueError("存储目录路径不能为空")
+    target = Path(text).expanduser()
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    target = target.resolve()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        with TemporaryFile(dir=target):
+            pass
+    except OSError as exc:
+        raise PermissionError(f"无法写入所选目录（请检查权限或更换其他位置）：\n{target}\n\n详情：{exc}") from exc
+
+    _write_reports_dir_config(str(target), config_path=config_path)
+    return target
+
+
+def reset_reports_storage_dir(config_path: str | Path = "config.ini") -> Path:
+    """恢复为默认报告存储目录（数据目录下的 reports 文件夹）。"""
+    _write_reports_dir_config(DEFAULT_REPORTS_REL_DIR, config_path=config_path)
+    default_dir = (Path.cwd() / DEFAULT_REPORTS_REL_DIR).resolve()
+    default_dir.mkdir(parents=True, exist_ok=True)
+    return default_dir
+
+
+def open_local_directory(folder: str | Path) -> Path:
+    """在系统文件管理器中打开指定目录（若不存在先自动创建）。"""
+    target = Path(folder).expanduser().resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(target))
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+    return target

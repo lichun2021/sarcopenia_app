@@ -28,6 +28,7 @@ import uuid
 
 from jinja2 import Environment, StrictUndefined
 
+from app_runtime import get_reports_storage_dir
 from assessment_engine.body_map_svg import render_human_body_svg
 from assessment_engine.trend_charts import (
     render_dimension_comparison_chart,
@@ -1039,11 +1040,12 @@ def export_session_pdf_report(
     cancel: Optional[threading.Event] = None,
 ) -> Tuple[str, Optional[str]]:
     """
-    渲染并导出正式 A4 PDF 报告（商业版默认不落盘保留明文 HTML 副本）。
-    返回：(pdf_path_str, html_path_str_or_none)。
+    渲染并导出正式 A4 PDF 报告（严格仅输出 PDF，中间 HTML 仅在系统临时目录渲染并自动销毁）。
+    当 output_dir 为空时，自动读取用户配置的报告存储目录（config.ini [PATHS] reports_dir）。
+    返回：(pdf_path_str, None)。
     """
     now = datetime.now()
-    base_dir = Path(output_dir) if output_dir else (Path.cwd() / "tmp" / now.strftime("%Y-%m-%d") / "reports")
+    base_dir = Path(output_dir).expanduser().resolve() if output_dir else get_reports_storage_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
 
     raw_name = str(report_data["patient"].get("name") or "患者")
@@ -1074,17 +1076,12 @@ def export_session_pdf_report(
             raise InterruptedError("已取消生成报告")
         return _fallback_reportlab_pdf(report_data, pdf_path)
 
-    saved_html: Optional[str] = None
-    if keep_html:
-        html_path = base_dir / f"{stem}.html"
-        pdf_ok = _render_from_html_file(html_path)
-        saved_html = str(html_path.resolve())
-    else:
-        with tempfile.TemporaryDirectory(prefix="sarc_pdf_html_") as html_tmp_dir:
-            temp_html = Path(html_tmp_dir) / f"{stem}.html"
-            pdf_ok = _render_from_html_file(temp_html)
+    # 始终仅在临时目录生成渲染用 HTML，打印完成后自动清除，绝不在报告目录残留 HTML 文件
+    with tempfile.TemporaryDirectory(prefix="sarc_pdf_html_") as html_tmp_dir:
+        temp_html = Path(html_tmp_dir) / f"{stem}.html"
+        pdf_ok = _render_from_html_file(temp_html)
 
     if not pdf_ok:
         raise RuntimeError("PDF 报告导出失败：未能通过 Edge/Chrome 或 ReportLab 生成有效 PDF")
 
-    return str(pdf_path.resolve()), saved_html
+    return str(pdf_path.resolve()), None

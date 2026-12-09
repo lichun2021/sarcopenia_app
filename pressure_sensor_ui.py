@@ -24,7 +24,11 @@ from analysis_job import run_local_session_analysis
 from app_runtime import (
     SingleInstanceGuard,
     cleanup_temp_cache_files,
+    get_reports_storage_dir,
     install_global_exception_hooks,
+    open_local_directory,
+    reset_reports_storage_dir,
+    save_reports_storage_dir,
     setup_runtime_logging,
 )
 from app_version import APP_VERSION
@@ -59,7 +63,7 @@ class ReportBaselineDialog:
         self.result: Optional[Dict[str, Any]] = None
 
         self.dialog = WindowManager.create_managed_window(
-            parent, WindowLevel.DIALOG, f"生成 PDF 评估报告 - {patient['name']}", (640, 420)
+            parent, WindowLevel.DIALOG, f"生成 PDF 评估报告 - {patient['name']}", (660, 500)
         )
         self.dialog.withdraw()
         self.dialog.transient(parent)
@@ -124,6 +128,17 @@ class ReportBaselineDialog:
         self.baseline_combo.pack(fill="x")
         self._baseline_options: List[tuple[Optional[int], str]] = []
 
+        # 3. PDF 报告存储目录（支持现场快速调整）
+        d_frame = ttk.LabelFrame(frame, text="3. PDF 报告存储目录（仅保存正式 PDF）", padding=10)
+        d_frame.pack(fill="x", pady=(0, 14))
+        self.output_dir_var = tk.StringVar(value=str(get_reports_storage_dir()))
+        dir_row = ttk.Frame(d_frame)
+        dir_row.pack(fill="x")
+        ttk.Entry(dir_row, textvariable=self.output_dir_var, state="readonly").pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        ttk.Button(dir_row, text="📁 更改目录...", command=self._choose_output_dir).pack(side="right")
+
         # 底部按钮
         btns = ttk.Frame(frame)
         btns.pack(fill="x")
@@ -131,6 +146,20 @@ class ReportBaselineDialog:
         ttk.Button(btns, text="📄 生成高清 PDF 报告", command=self._confirm, style="Success.TButton").pack(side="right")
 
         self._on_session_selected()
+
+    def _choose_output_dir(self):
+        chosen = filedialog.askdirectory(
+            parent=self.dialog,
+            title="选择患者 PDF 报告存储目录",
+            initialdir=self.output_dir_var.get() or None,
+        )
+        if not chosen:
+            return
+        try:
+            saved = save_reports_storage_dir(chosen)
+            self.output_dir_var.set(str(saved))
+        except Exception as exc:
+            messagebox.showerror("目录不可用", str(exc), parent=self.dialog)
 
     def _on_session_selected(self, _event=None):
         sel = self.session_listbox.curselection()
@@ -196,7 +225,103 @@ class ReportBaselineDialog:
             "compared_session_id": comp_id,
             "compared_label": comp_label if comp_id is not None else None,
             "use_default_comparison": False,
+            "output_dir": self.output_dir_var.get().strip() or None,
         }
+        self.dialog.destroy()
+
+
+class ReportStorageDialog:
+    """患者 PDF 报告存储目录设置弹窗（医院纯白蓝字风格）。"""
+
+    def __init__(self, parent, config_path: str = "config.ini"):
+        self.parent = parent
+        self.config_path = config_path
+        self.saved_dir: Optional[str] = None
+
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title("报告存储目录设置")
+        self.dialog.withdraw()
+        self.dialog.resizable(False, False)
+        self.dialog.transient(parent)
+        self.dialog.configure(bg="#ffffff")
+        try:
+            self.dialog.iconbitmap("icon.ico")
+        except Exception:
+            pass
+
+        self._build_ui()
+        self.dialog.update_idletasks()
+        w = max(540, self.dialog.winfo_reqwidth())
+        h = max(220, self.dialog.winfo_reqheight())
+        x = max(0, (self.dialog.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.dialog.winfo_screenheight() - h) // 2)
+        self.dialog.geometry(f"{w}x{h}+{x}+{y}")
+        self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.focus_force()
+        self.dialog.grab_set()
+        if self.dialog.winfo_exists():
+            self.dialog.wait_window()
+
+    def _build_ui(self):
+        root = tk.Frame(self.dialog, bg="#ffffff", padx=22, pady=18)
+        root.pack(fill="both", expand=True)
+
+        tk.Label(
+            root, text="患者 PDF 报告存储目录",
+            font=("Microsoft YaHei UI", 13, "bold"), bg="#ffffff", fg="#1976d2", anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            root, text="生成的患者评估报告仅保存正式 PDF 文件（不保留 HTML），将自动归档至下方目录：",
+            font=("Microsoft YaHei UI", 9), bg="#ffffff", fg="#546e7a", anchor="w",
+        ).pack(fill="x", pady=(4, 12))
+
+        self.dir_var = tk.StringVar(value=str(get_reports_storage_dir(self.config_path)))
+        row = tk.Frame(root, bg="#ffffff")
+        row.pack(fill="x", pady=(0, 16))
+        ttk.Entry(row, textvariable=self.dir_var, state="readonly", width=54).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        ttk.Button(row, text="浏览...", command=self._browse, style="Hospital.TButton").pack(side="right")
+
+        btns = tk.Frame(root, bg="#ffffff")
+        btns.pack(fill="x")
+        ttk.Button(btns, text="打开目录", command=self._open_dir, style="Hospital.TButton").pack(side="left")
+        ttk.Button(btns, text="恢复默认", command=self._reset_default, style="Hospital.TButton").pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(btns, text="取消", command=self.dialog.destroy, style="Hospital.TButton").pack(
+            side="right", padx=(8, 0)
+        )
+        ttk.Button(btns, text="保存设置", command=self._save, style="Success.TButton").pack(side="right")
+
+    def _browse(self):
+        chosen = filedialog.askdirectory(
+            parent=self.dialog,
+            title="选择患者 PDF 报告存储目录",
+            initialdir=self.dir_var.get() or None,
+        )
+        if chosen:
+            self.dir_var.set(chosen)
+
+    def _open_dir(self):
+        try:
+            open_local_directory(self.dir_var.get())
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"无法打开目录：\n{exc}", parent=self.dialog)
+
+    def _reset_default(self):
+        default_dir = reset_reports_storage_dir(self.config_path)
+        self.dir_var.set(str(default_dir))
+        self.saved_dir = str(default_dir)
+
+    def _save(self):
+        try:
+            saved = save_reports_storage_dir(self.dir_var.get(), self.config_path)
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self.dialog)
+            return
+        self.saved_dir = str(saved)
         self.dialog.destroy()
 
 
@@ -282,6 +407,9 @@ class PressureSensorUI:
         menubar.add_cascade(label="检测与报告", menu=detect_menu)
         detect_menu.add_command(label="🚀 开始/恢复 V2.0 检测", command=self.start_detection_process)
         detect_menu.add_command(label="📊 生成双标准 PDF 报告", command=self.generate_report_for_patient)
+        detect_menu.add_separator()
+        detect_menu.add_command(label="📁 报告存储目录设置...", command=self.show_report_storage_dialog)
+        detect_menu.add_command(label="📂 打开报告存储目录", command=self.open_reports_folder)
         detect_menu.add_separator()
         detect_menu.add_command(label="📅 今日评估记录", command=self.show_today_sessions)
 
@@ -814,6 +942,7 @@ class PressureSensorUI:
                 compared_session_id=dlg.result["compared_session_id"],
                 compared_label=dlg.result["compared_label"],
                 use_default_comparison=dlg.result["use_default_comparison"],
+                output_dir=dlg.result.get("output_dir"),
             )
 
     def generate_report_for_session_interactive(self, patient: Dict[str, Any], session_id: int):
@@ -830,6 +959,7 @@ class PressureSensorUI:
                 compared_session_id=dlg.result["compared_session_id"],
                 compared_label=dlg.result["compared_label"],
                 use_default_comparison=dlg.result["use_default_comparison"],
+                output_dir=dlg.result.get("output_dir"),
             )
 
     def _run_pdf_report_worker(
@@ -838,7 +968,9 @@ class PressureSensorUI:
         compared_session_id: Optional[int] = None,
         compared_label: Optional[str] = None,
         use_default_comparison: bool = True,
+        output_dir: Optional[str] = None,
     ):
+        resolved_out_dir = output_dir or str(get_reports_storage_dir())
         cancel = threading.Event()
         self._analysis_cancel = cancel
 
@@ -873,6 +1005,7 @@ class PressureSensorUI:
                     use_default_comparison=use_default_comparison,
                     cancel=cancel,
                     progress=on_progress,
+                    output_dir=resolved_out_dir,
                 )
                 with lock:
                     state["data"] = data
@@ -983,6 +1116,18 @@ class PressureSensorUI:
         lines.append("\n评分与双标准说明：\n• 满分 100 分（下肢力量25 + 静态平衡20 + 动态平衡20 + 步态节律10 + 左右对称10 + 支撑依赖10 + 耐力疲劳5）\n"
                      "• 第 1 次评估仅对照普通人标准；复评默认对照【普通人标准 + 上一次评估】，并支持手动切换为【首次测试 T0】或任意历史次。")
         messagebox.showinfo("V2.0 评估流程说明", "\n".join(lines), parent=self.root)
+
+    def show_report_storage_dialog(self):
+        dlg = ReportStorageDialog(self.root)
+        if dlg.saved_dir:
+            self.add_log(f"患者 PDF 报告存储目录已更新为：{dlg.saved_dir}")
+
+    def open_reports_folder(self):
+        try:
+            folder = open_local_directory(get_reports_storage_dir())
+            self.add_log(f"已打开 PDF 报告存储目录：{folder}")
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"无法打开报告存储目录：\n{exc}", parent=self.root)
 
     def show_update_dialog(self):
         AboutSystemDialog(
