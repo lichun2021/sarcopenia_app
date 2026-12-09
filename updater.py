@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import zipfile
 
-from app_version import APP_NAME, APP_VERSION
+from app_version import APP_NAME, APP_VERSION, DEFAULT_UPDATE_MANIFEST_URL
 
 MAX_MANIFEST_BYTES = 256 * 1024  # 256 KB 上限，防恶意超大清单 DoS
 CHUNK_SIZE = 64 * 1024           # 64 KB 流式下载块
@@ -119,7 +119,7 @@ def is_newer_version(remote_version: str, local_version: str = APP_VERSION) -> b
 
 # ==================== 2. 配置读写（config.ini [UPDATE]） ====================
 def load_update_config(config_path: str | Path = "config.ini") -> UpdateConfig:
-    cfg = UpdateConfig()
+    cfg = UpdateConfig(manifest_url=DEFAULT_UPDATE_MANIFEST_URL.strip())
     path = Path(config_path)
     if not path.is_file():
         return cfg
@@ -128,7 +128,8 @@ def load_update_config(config_path: str | Path = "config.ini") -> UpdateConfig:
         parser.read(path, encoding="utf-8")
         if parser.has_section("UPDATE"):
             sec = parser["UPDATE"]
-            cfg.manifest_url = sec.get("manifest_url", "").strip()
+            configured_url = sec.get("manifest_url", "").strip()
+            cfg.manifest_url = configured_url or DEFAULT_UPDATE_MANIFEST_URL.strip()
             cfg.auto_check_on_startup = sec.getboolean("auto_check_on_startup", fallback=True)
             cfg.allow_http = sec.getboolean("allow_http", fallback=False)
             cfg.timeout_sec = max(3.0, min(60.0, sec.getfloat("timeout_sec", fallback=DEFAULT_TIMEOUT_SEC)))
@@ -165,7 +166,7 @@ def validate_update_url(url: str, allow_http: bool = False) -> str:
     allowed = ("https", "http") if allow_http else ("https",)
     if scheme not in allowed:
         if scheme == "http" and not allow_http:
-            raise ValueError("出于安全要求，默认仅支持 HTTPS 更新地址（内网测试请勾选允许 HTTP）")
+            raise ValueError("出于安全要求，默认仅支持 HTTPS 更新地址")
         raise ValueError(f"不支持的更新链接协议：{scheme or '空'}")
     if not parsed.netloc:
         raise ValueError("更新地址缺少有效主机名")
