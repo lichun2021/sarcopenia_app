@@ -48,6 +48,10 @@ if (-not $iscc) {
     throw "未找到 Inno Setup 6 (ISCC.exe)。请先执行: winget install --id JRSoftware.InnoSetup -e --scope user"
 }
 
+if (-not (Test-Path "installer\drivers\ch340\CH341SER.INF")) {
+    throw "缺少内置 CH340 驱动包: installer\drivers\ch340\CH341SER.INF"
+}
+
 & $iscc "/DMyAppVersion=$appVersion" "installer\SarcopeniaApp.iss"
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup 编译失败"
