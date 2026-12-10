@@ -363,6 +363,35 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertFalse(is_kiosk_mode_enabled([]))
             self.assertTrue(is_kiosk_mode_enabled(["--kiosk"]))
 
+    def test_release_version_auto_bump_and_iss_bom_preservation(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parent.parent / ".agents" / "skills" / "build-release" / "scripts" / "bump_version.py"
+        spec = importlib.util.spec_from_file_location("bump_version_mod", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "installer").mkdir()
+            (root / "app_version.py").write_text('APP_NAME = "X"\nAPP_VERSION = "2.0.0"\n', encoding="utf-8")
+            (root / "installer" / "SarcopeniaApp.iss").write_text(
+                '#ifndef MyAppVersion\n  #define MyAppVersion "2.0.0"\n#endif\n; 中文\n',
+                encoding="utf-8-sig",
+            )
+
+            old_v, new_v = mod.bump_project_version(root, bump="patch")
+            self.assertEqual((old_v, new_v), ("2.0.0", "2.0.1"))
+            self.assertEqual(mod.read_app_version(root / "app_version.py"), "2.0.1")
+            iss_bytes = (root / "installer" / "SarcopeniaApp.iss").read_bytes()
+            self.assertTrue(iss_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertIn('#define MyAppVersion "2.0.1"', iss_bytes.decode("utf-8-sig"))
+
+            self.assertEqual(mod.bump_project_version(root, bump="minor"), ("2.0.1", "2.1.0"))
+            self.assertEqual(mod.bump_project_version(root, bump="major"), ("2.1.0", "3.0.0"))
+            self.assertEqual(mod.bump_project_version(root, bump="none"), ("3.0.0", "3.0.0"))
+            self.assertEqual(mod.bump_project_version(root, explicit="2.0.9"), ("3.0.0", "2.0.9"))
+
 
 if __name__ == "__main__":
     unittest.main()
