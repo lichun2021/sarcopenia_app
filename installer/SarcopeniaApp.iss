@@ -7,7 +7,7 @@
 ;   4. 内置单实例互斥锁检测 + 自动关闭/升级后重启，与内置在线更新器无缝衔接
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.1"
+  #define MyAppVersion "2.0.2"
 #endif
 
 #define MyAppName "智能肌少症检测系统"
@@ -39,9 +39,7 @@ LZMAUseSeparateProcess=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-AppMutex=Global\SarcopeniaApp_SingleInstance_V2,Local\SarcopeniaApp_SingleInstance_V2
-CloseApplications=force
-RestartApplications=yes
+CloseApplications=no
 RestartIfNeededByRun=no
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
@@ -70,7 +68,7 @@ ButtonBrowse=浏览(&R)...
 ButtonWizardBrowse=浏览(&R)...
 ButtonNewFolder=新建文件夹(&M)
 WelcomeLabel1=欢迎使用 [name] 安装向导
-WelcomeLabel2=本向导将在您的计算机上安装 [name/ver]。%n%n• 已内置传感垫 USB 串口驱动（微软 WHQL 认证），离线电脑安装后插上设备即可识别。%n• 安装后自动写入注册表启用【开机全屏自启】与【严格专机独占模式】（卸载时自动清除）。%n• 管理员维护快捷键：Ctrl+Shift+F12 退出系统，Ctrl+Shift+F11 临时切换窗口模式。
+WelcomeLabel2=本向导将在您的计算机上安装 [name/ver]。%n%n• 已内置传感垫 USB 串口驱动（微软 WHQL 认证），离线电脑安装后插上设备即可识别。%n• 安装过程中可自由勾选是否启用【专机全屏独占】与【开机自动启动】（普通电脑可取消勾选）。%n• 专机模式维护快捷键：Ctrl+Shift+F12 退出系统，Ctrl+Shift+F11 临时切换窗口模式。
 WizardSelectDir=选择安装位置
 SelectDirDesc=您希望将 [name] 安装到哪个文件夹？
 SelectDirLabel3=安装程序将把 [name] 安装至以下文件夹。
@@ -110,12 +108,17 @@ CreateDesktopIcon=创建桌面快捷方式(&D)
 HardwareDriver=硬件驱动：
 InstallCh340Driver=安装足底压力传感垫 USB 串口驱动（CH340 微软认证版，推荐首次安装勾选）
 InstallingDriver=正在安装足底压力传感垫 USB 串口驱动，请稍候...
-LaunchingApp=正在以严格专机全屏模式启动 %1...
+KioskGroup=专机与启动选项（普通办公或测试电脑可取消勾选）：
+EnableKioskMode=启用严格专机全屏模式（无边框全屏独占，按 Ctrl+Shift+F12 退出）
+EnableAutoStart=开机自动启动智能肌少症检测系统（医院专机 / 演示终端推荐）
+LaunchingApp=正在启动 %1...
 LaunchProgram=立即启动 %1
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "installdriver"; Description: "{cm:InstallCh340Driver}"; GroupDescription: "{cm:HardwareDriver}"
+Name: "kioskmode"; Description: "{cm:EnableKioskMode}"; GroupDescription: "{cm:KioskGroup}"
+Name: "autostart"; Description: "{cm:EnableAutoStart}"; GroupDescription: "{cm:KioskGroup}"
 
 [Files]
 ; 打包 PyInstaller onedir 产出的完整目录
@@ -126,26 +129,67 @@ Source: "installed_mode.marker"; DestDir: "{app}"; DestName: ".installed_mode"; 
 Source: "drivers\ch340\*"; DestDir: "{app}\drivers\ch340"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
-; 写入严格专机全屏模式配置（HKA 自动按安装权限写入 HKLM 或 HKCU，卸载自动清理）
-Root: HKA; Subkey: "Software\SarcopeniaApp"; ValueType: dword; ValueName: "KioskMode"; ValueData: "1"; Flags: uninsdeletekey
-; 直接写入 Windows 开机自启动注册表项（开机自动全屏独占拉起本系统，卸载自动清理）
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SarcopeniaApp"; ValueData: """{app}\{#MyAppExeName}"" --kiosk"; Flags: uninsdeletevalue
+; 按安装勾选写入专机全屏标志（未勾选时显式写 0，重装可即时关闭专机模式；卸载时自动清除）
+Root: HKA; Subkey: "Software\SarcopeniaApp"; ValueType: dword; ValueName: "KioskMode"; ValueData: "1"; Flags: uninsdeletekey; Tasks: kioskmode
+Root: HKA; Subkey: "Software\SarcopeniaApp"; ValueType: dword; ValueName: "KioskMode"; ValueData: "0"; Flags: uninsdeletekey; Tasks: not kioskmode
+; 按安装勾选写入 Windows 开机自启动注册表项（卸载时自动清除）
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SarcopeniaApp"; ValueData: """{app}\{#MyAppExeName}"" --kiosk"; Flags: uninsdeletevalue; Tasks: autostart and kioskmode
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SarcopeniaApp"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart and not kioskmode
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--kiosk"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--kiosk"; Tasks: kioskmode
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: not kioskmode
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--kiosk"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--kiosk"; Tasks: desktopicon and kioskmode
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon and not kioskmode
 
 [Run]
 ; 管理员模式直接静默注册驱动至 Windows DriverStore（离线裸机未插线也会预注册，后续插上自动识别）
 Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\drivers\ch340\CH341SER.INF"" /install"; StatusMsg: "{cm:InstallingDriver}"; Tasks: installdriver; Check: IsAdmin; Flags: runhidden waituntilterminated
 ; 非管理员交互安装时通过 UAC 提权注册驱动（用户取消提权也不影响主软件安装）
 Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\drivers\ch340\CH341SER.INF"" /install"; Verb: "runas"; StatusMsg: "{cm:InstallingDriver}"; Tasks: installdriver; Check: ShouldElevateDriverInstall; Flags: shellexec runhidden waituntilterminated skipifsilent
-; 安装完成后自动触发严格专机全屏模式启动
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--kiosk"; StatusMsg: "{cm:LaunchingApp,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait skipifsilent
+; 勾选专机模式时：安装完成自动触发全屏启动；未勾选时：完成页提供常规启动勾选项
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--kiosk"; StatusMsg: "{cm:LaunchingApp,{#StringChange(MyAppName, '&', '&&')}}"; Tasks: kioskmode; Flags: nowait skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Tasks: not kioskmode; Flags: nowait postinstall skipifsilent
 
 [Code]
 function ShouldElevateDriverInstall: Boolean;
 begin
   Result := (not IsAdmin) and (not WizardSilent);
+end;
+
+procedure TerminateRunningApp;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    // 升级覆盖前自动结束可能仍在全屏锁定的旧进程，避免文件占用
+    TerminateRunningApp;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    // 若重装时取消勾选“开机自动启动”，主动清理历史遗留的 Run 注册表项
+    if not WizardIsTaskSelected('autostart') then
+      RegDeleteValue(HKEY_AUTO, 'Software\Microsoft\Windows\CurrentVersion\Run', 'SarcopeniaApp');
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // 卸载前自动结束运行中的主程序（即使处于严格专机模式也能一键彻底卸载）
+    TerminateRunningApp;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    RegDeleteValue(HKEY_AUTO, 'Software\Microsoft\Windows\CurrentVersion\Run', 'SarcopeniaApp');
+    RegDeleteKeyIncludingSubkeys(HKEY_AUTO, 'Software\SarcopeniaApp');
+  end;
 end;
