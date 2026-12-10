@@ -23,9 +23,11 @@ from typing import Any, Dict, List, Optional
 from analysis_job import run_local_session_analysis
 from app_runtime import (
     SingleInstanceGuard,
+    bring_existing_window_to_front,
     cleanup_temp_cache_files,
     get_reports_storage_dir,
     install_global_exception_hooks,
+    is_kiosk_mode_enabled,
     open_local_directory,
     reset_reports_storage_dir,
     save_reports_storage_dir,
@@ -592,9 +594,12 @@ class ProtocolGuideDialog:
 class PressureSensorUI:
     """智能肌少症检测系统 V2.0 主界面控制器（保持现有医院蓝白视觉体系）。"""
 
-    def __init__(self, root: tk.Tk, database: AssessmentDatabase = db):
+    def __init__(self, root: tk.Tk, database: AssessmentDatabase = db, kiosk_mode: Optional[bool] = None):
         self.root = root
         self.db = database
+        self.kiosk_mode = is_kiosk_mode_enabled() if kiosk_mode is None else bool(kiosk_mode)
+        self._allow_kiosk_exit = False
+        self._kiosk_fullscreen_active = False
         self.root.withdraw()
         self.root.title("智能肌少症检测系统")
         self.root.configure(bg="#ffffff")
@@ -831,9 +836,65 @@ class PressureSensorUI:
 
     def _stage1_show_window(self):
         self.root.deiconify()
-        setup_fullscreen(self.root, "智能肌少症检测系统")
+        if self.kiosk_mode:
+            self._apply_strict_kiosk_mode()
+        else:
+            setup_fullscreen(self.root, "智能肌少症检测系统")
         self.add_log("智能肌少症检测系统 V2.0 已启动（足底压力评估 + 7 维度 100 分 + 双标准 PDF 报告）")
+        if self.kiosk_mode:
+            self.add_log("严格专机全屏模式已启用（管理员退出：Ctrl+Shift+F12 · 切换窗口：Ctrl+Shift+F11）")
         self.root.after(200, self._load_initial_device_config)
+
+    def _apply_strict_kiosk_mode(self):
+        """启用严格专机全屏独占模式：无边框覆盖任务栏、屏蔽常规关闭与 Alt+F4，仅管理员快捷键可退出。"""
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self.root.title("智能肌少症检测系统")
+        self.root.geometry(f"{sw}x{sh}+0+0")
+        self.root.attributes("-fullscreen", True)
+        self._kiosk_fullscreen_active = True
+        WindowManager._real_available_width = sw
+        WindowManager._real_available_height = sh
+
+        # 拦截 Alt+F4，防止患者或访客误操作关闭返回桌面
+        self.root.bind("<Alt-F4>", self._block_kiosk_alt_f4)
+        # 管理员专用维护快捷键
+        self.root.bind_all("<Control-Shift-F12>", self._admin_request_exit)
+        self.root.bind_all("<Control-Shift-Alt-q>", self._admin_request_exit)
+        self.root.bind_all("<Control-Shift-Alt-Q>", self._admin_request_exit)
+        self.root.bind_all("<Control-Shift-F11>", self._admin_toggle_fullscreen)
+
+    def _block_kiosk_alt_f4(self, _event=None):
+        if self.kiosk_mode and not self._allow_kiosk_exit:
+            return "break"
+        return None
+
+    def _admin_toggle_fullscreen(self, _event=None):
+        if not self.kiosk_mode:
+            return
+        self._kiosk_fullscreen_active = not self._kiosk_fullscreen_active
+        self.root.attributes("-fullscreen", self._kiosk_fullscreen_active)
+        if not self._kiosk_fullscreen_active:
+            try:
+                self.root.state("zoomed")
+            except Exception:
+                pass
+            self.add_log("管理员已临时切换为窗口维护模式（再按 Ctrl+Shift+F11 恢复全屏独占）")
+        else:
+            self.add_log("已恢复严格专机全屏独占模式")
+        return "break"
+
+    def _admin_request_exit(self, _event=None):
+        if not self.root.winfo_exists():
+            return "break"
+        if messagebox.askyesno(
+            "管理员退出确认",
+            "确定退出专机全屏模式并关闭智能肌少症检测系统吗？",
+            parent=self.root,
+        ):
+            self._allow_kiosk_exit = True
+            self.on_closing(force=True)
+        return "break"
 
     def _load_initial_device_config(self):
         configs = read_device_config(database=self.db)
@@ -1372,7 +1433,7 @@ class PressureSensorUI:
         AboutSystemDialog(
             self.root,
             initial_result=self._pending_update_result,
-            on_ready_to_exit=self.on_closing,
+            on_ready_to_exit=lambda: self.on_closing(force=True),
             is_busy_check=lambda: bool(self.detection_in_progress or self._analysis_cancel is not None),
         )
 
@@ -1470,7 +1531,10 @@ class PressureSensorUI:
         except Exception:
             pass
 
-    def on_closing(self):
+    def on_closing(self, force: bool = False):
+        if self.kiosk_mode and not self._allow_kiosk_exit and not force:
+            # 严格专机模式下屏蔽常规关闭按钮与 Alt+F4，仅允许管理员快捷键或升级器退出
+            return
         for aid in (self._ui_loop_after_id, self._hotplug_after_id):
             if aid is not None:
                 try:
@@ -1489,6 +1553,8 @@ def main():
     log_path = setup_runtime_logging()
     guard = SingleInstanceGuard()
     if not guard.acquire():
+        if bring_existing_window_to_front("智能肌少症检测系统"):
+            return
         tmp_root = tk.Tk()
         tmp_root.withdraw()
         messagebox.showwarning(

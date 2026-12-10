@@ -324,3 +324,65 @@ def open_local_directory(folder: str | Path) -> Path:
     else:
         subprocess.Popen(["xdg-open", str(target)])
     return target
+
+
+# ==================== 严格专机全屏模式 & 注册表读取 ====================
+REGISTRY_APP_SUBKEY = r"Software\SarcopeniaApp"
+REGISTRY_RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+REGISTRY_RUN_VALUE = "SarcopeniaApp"
+REGISTRY_KIOSK_VALUE = "KioskMode"
+
+
+def read_kiosk_mode_from_registry() -> bool:
+    """从 Windows 注册表读取是否启用严格专机全屏模式（优先 HKCU，再查 HKLM）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+    except ImportError:
+        return False
+
+    for root_key in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root_key, REGISTRY_APP_SUBKEY, 0, winreg.KEY_READ) as key:
+                val, _vtype = winreg.QueryValueEx(key, REGISTRY_KIOSK_VALUE)
+                return bool(int(val))
+        except OSError:
+            continue
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
+def is_kiosk_mode_enabled(argv=None) -> bool:
+    """
+    判定当前进程是否应运行在严格专机全屏模式：
+      1. 命令行显式传入 --windowed / --no-kiosk：强制关闭专机模式（便于现场维护）
+      2. 命令行显式传入 --kiosk：强制开启专机模式
+      3. 否则读取注册表 Software\\SarcopeniaApp\\KioskMode (DWORD=1)
+    """
+    args = [str(a).strip().lower() for a in (sys.argv[1:] if argv is None else argv)]
+    if "--windowed" in args or "--no-kiosk" in args:
+        return False
+    if "--kiosk" in args:
+        return True
+    return read_kiosk_mode_from_registry()
+
+
+def bring_existing_window_to_front(window_title: str = "智能肌少症检测系统") -> bool:
+    """若已有单实例主窗口在运行，尝试将其直接拉回前台聚焦。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        user32.FindWindowW.restype = ctypes.c_void_p
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            return False
+        SW_SHOW = 5
+        user32.ShowWindow(ctypes.c_void_p(hwnd), SW_SHOW)
+        user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        return True
+    except Exception:
+        return False

@@ -23,7 +23,7 @@ a = Analysis(
         'threading', 'time', 'os', 'json', 'sqlite3', 'datetime', 'configparser',
         'subprocess', 'pathlib', 'uuid', 'math', 'base64', 'io', 'csv', 're',
         'logging', 'logging.handlers', 'typing', 'queue', 'sys', 'shutil',
-        'tempfile', 'webbrowser', 'hashlib', 'zipfile', 'ctypes',
+        'tempfile', 'webbrowser', 'hashlib', 'zipfile', 'ctypes', 'winreg',
         'urllib.request', 'urllib.parse', 'contextlib', 'dataclasses',
 
         # Third-party core packages (lean V2.0 — zero scipy, zero FastAPI/Uvicorn)

@@ -36,6 +36,7 @@ from app_runtime import (
     SingleInstanceGuard,
     cleanup_temp_cache_files,
     get_reports_storage_dir,
+    is_kiosk_mode_enabled,
     reset_reports_storage_dir,
     save_reports_storage_dir,
     setup_runtime_logging,
@@ -351,6 +352,16 @@ class SecurityHardeningTests(unittest.TestCase):
         )
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+
+    def test_kiosk_mode_flags_and_registry_precedence(self):
+        with mock.patch("app_runtime.read_kiosk_mode_from_registry", return_value=True):
+            self.assertTrue(is_kiosk_mode_enabled([]))
+            self.assertTrue(is_kiosk_mode_enabled(["--kiosk"]))
+            self.assertFalse(is_kiosk_mode_enabled(["--windowed"]))
+            self.assertFalse(is_kiosk_mode_enabled(["--no-kiosk"]))
+        with mock.patch("app_runtime.read_kiosk_mode_from_registry", return_value=False):
+            self.assertFalse(is_kiosk_mode_enabled([]))
+            self.assertTrue(is_kiosk_mode_enabled(["--kiosk"]))
 
 
 if __name__ == "__main__":
