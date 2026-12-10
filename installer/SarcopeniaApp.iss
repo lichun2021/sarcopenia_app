@@ -7,7 +7,7 @@
 ;   4. 内置单实例互斥锁检测 + 自动关闭/升级后重启，与内置在线更新器无缝衔接
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.2"
+  #define MyAppVersion "2.0.3"
 #endif
 
 #define MyAppName "智能肌少症检测系统"
@@ -68,7 +68,7 @@ ButtonBrowse=浏览(&R)...
 ButtonWizardBrowse=浏览(&R)...
 ButtonNewFolder=新建文件夹(&M)
 WelcomeLabel1=欢迎使用 [name] 安装向导
-WelcomeLabel2=本向导将在您的计算机上安装 [name/ver]。%n%n• 已内置传感垫 USB 串口驱动（微软 WHQL 认证），离线电脑安装后插上设备即可识别。%n• 安装过程中可自由勾选是否启用【专机全屏独占】与【开机自动启动】（普通电脑可取消勾选）。%n• 专机模式维护快捷键：Ctrl+Shift+F12 退出系统，Ctrl+Shift+F11 临时切换窗口模式。
+WelcomeLabel2=本向导将在您的计算机上安装 [name/ver]。%n%n• 已内置传感垫 USB 串口驱动（微软 WHQL 认证），离线电脑安装后插上设备即可识别。%n• 安装过程中可自由勾选是否启用【专机全屏独占】与【开机自动启动】（普通电脑可取消勾选）。%n• 专机维护退出：Ctrl+Shift+Q / Ctrl+Shift+F12 或顶部【帮助 → 退出系统】；切换窗口：Ctrl+Shift+W / F11。
 WizardSelectDir=选择安装位置
 SelectDirDesc=您希望将 [name] 安装到哪个文件夹？
 SelectDirLabel3=安装程序将把 [name] 安装至以下文件夹。
@@ -109,7 +109,7 @@ HardwareDriver=硬件驱动：
 InstallCh340Driver=安装足底压力传感垫 USB 串口驱动（CH340 微软认证版，推荐首次安装勾选）
 InstallingDriver=正在安装足底压力传感垫 USB 串口驱动，请稍候...
 KioskGroup=专机与启动选项（普通办公或测试电脑可取消勾选）：
-EnableKioskMode=启用严格专机全屏模式（无边框全屏独占，按 Ctrl+Shift+F12 退出）
+EnableKioskMode=启用严格专机全屏模式（无边框全屏独占，按 Ctrl+Shift+Q 或顶部【帮助 → 退出系统】退出）
 EnableAutoStart=开机自动启动智能肌少症检测系统（医院专机 / 演示终端推荐）
 LaunchingApp=正在启动 %1...
 LaunchProgram=立即启动 %1

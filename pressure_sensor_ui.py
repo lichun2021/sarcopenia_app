@@ -632,6 +632,10 @@ class PressureSensorUI:
         self.last_time = time.time()
         self._ui_loop_after_id = None
         self._hotplug_after_id = None
+        self._kiosk_hotkey_after_id = None
+        self._kiosk_exit_latch = False
+        self._kiosk_toggle_latch = False
+        self._kiosk_confirming_exit = False
         self._auto_discovering = False
         self._in_device_config_dialog = False
         self._last_failed_ports: Dict[str, float] = {}
@@ -696,6 +700,10 @@ class PressureSensorUI:
         help_menu.add_separator()
         help_menu.add_command(label="📋 V2.0 精简评估流程说明", command=self.show_protocol_help)
         help_menu.add_command(label="ℹ️ 关于系统", command=self.show_about_dialog)
+        if self.kiosk_mode:
+            help_menu.add_separator()
+            help_menu.add_command(label="🖥️ 切换全屏 / 窗口模式 (Ctrl+Shift+W)", command=self._admin_toggle_fullscreen)
+            help_menu.add_command(label="🔓 退出系统 (Ctrl+Shift+Q)", command=self._admin_request_exit)
 
     def setup_ui(self):
         self.create_menubar()
@@ -842,27 +850,104 @@ class PressureSensorUI:
             setup_fullscreen(self.root, "智能肌少症检测系统")
         self.add_log("智能肌少症检测系统 V2.0 已启动（足底压力评估 + 7 维度 100 分 + 双标准 PDF 报告）")
         if self.kiosk_mode:
-            self.add_log("严格专机全屏模式已启用（管理员退出：Ctrl+Shift+F12 · 切换窗口：Ctrl+Shift+F11）")
+            self.add_log("严格专机全屏模式已启用（退出：Ctrl+Shift+Q / Ctrl+Shift+F12 或【帮助 → 退出系统】；切换窗口：Ctrl+Shift+W / F11）")
         self.root.after(200, self._load_initial_device_config)
 
     def _apply_strict_kiosk_mode(self):
-        """启用严格专机全屏独占模式：无边框覆盖任务栏、屏蔽常规关闭与 Alt+F4，仅管理员快捷键可退出。"""
+        """启用严格专机全屏独占模式：无边框覆盖任务栏、屏蔽常规关闭与 Alt+F4，仅管理员快捷键或菜单确认可退出。"""
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         self.root.title("智能肌少症检测系统")
         self.root.geometry(f"{sw}x{sh}+0+0")
         self.root.attributes("-fullscreen", True)
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
         self._kiosk_fullscreen_active = True
         WindowManager._real_available_width = sw
         WindowManager._real_available_height = sh
 
         # 拦截 Alt+F4，防止患者或访客误操作关闭返回桌面
         self.root.bind("<Alt-F4>", self._block_kiosk_alt_f4)
-        # 管理员专用维护快捷键
-        self.root.bind_all("<Control-Shift-F12>", self._admin_request_exit)
-        self.root.bind_all("<Control-Shift-Alt-q>", self._admin_request_exit)
-        self.root.bind_all("<Control-Shift-Alt-Q>", self._admin_request_exit)
-        self.root.bind_all("<Control-Shift-F11>", self._admin_toggle_fullscreen)
+        # 统一通过原始 keycode + 修饰位掩码监听快捷键（免疫 NumLock / CapsLock / 中文输入法干扰）
+        self.root.bind_all("<KeyPress>", self._on_kiosk_keypress, add="+")
+        # 同时启用 Windows 底层硬件按键轮询兜底（免疫子控件失焦或输入法吞键）
+        self._schedule_kiosk_hotkey_poll()
+
+    def _on_kiosk_keypress(self, event):
+        if not self.kiosk_mode:
+            return None
+        state = int(getattr(event, "state", 0) or 0)
+        keycode = int(getattr(event, "keycode", 0) or 0)
+        keysym = str(getattr(event, "keysym", "") or "").lower()
+        ctrl = bool(state & 0x0004)
+        shift = bool(state & 0x0001)
+        if not (ctrl and shift):
+            return None
+        # Ctrl+Shift+Q (81) 或 Ctrl+Shift+F12 (123) -> 管理员退出
+        if keycode in (81, 123) or keysym in ("q", "f12"):
+            return self._admin_request_exit()
+        # Ctrl+Shift+W (87) 或 Ctrl+Shift+F11 (122) -> 切换全屏/窗口维护模式
+        if keycode in (87, 122) or keysym in ("w", "f11"):
+            return self._admin_toggle_fullscreen()
+        return None
+
+    def _schedule_kiosk_hotkey_poll(self):
+        if not self.kiosk_mode or os.name != "nt":
+            return
+        if self._kiosk_hotkey_after_id is not None:
+            try:
+                self.root.after_cancel(self._kiosk_hotkey_after_id)
+            except Exception:
+                pass
+        if self.root.winfo_exists():
+            self._kiosk_hotkey_after_id = self.root.after(100, self._poll_win32_kiosk_hotkeys)
+
+    def _poll_win32_kiosk_hotkeys(self):
+        self._kiosk_hotkey_after_id = None
+        if not self.kiosk_mode or not self.root.winfo_exists():
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetAsyncKeyState.restype = ctypes.c_short
+            # 仅当本进程窗口位于前台时响应，避免窗口维护模式下误干扰其他应用
+            fg_hwnd = user32.GetForegroundWindow()
+            fg_pid = ctypes.c_ulong(0)
+            if fg_hwnd:
+                user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+            if fg_pid.value == os.getpid():
+                ctrl = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                shift = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+                exit_pressed = ctrl and shift and (
+                    bool(user32.GetAsyncKeyState(0x7B) & 0x8000)  # VK_F12
+                    or bool(user32.GetAsyncKeyState(0x51) & 0x8000)  # VK_Q
+                )
+                toggle_pressed = ctrl and shift and (
+                    bool(user32.GetAsyncKeyState(0x7A) & 0x8000)  # VK_F11
+                    or bool(user32.GetAsyncKeyState(0x57) & 0x8000)  # VK_W
+                )
+                if exit_pressed and not self._kiosk_exit_latch:
+                    self._kiosk_exit_latch = True
+                    self._admin_request_exit()
+                elif not exit_pressed:
+                    self._kiosk_exit_latch = False
+
+                if toggle_pressed and not self._kiosk_toggle_latch:
+                    self._kiosk_toggle_latch = True
+                    self._admin_toggle_fullscreen()
+                elif not toggle_pressed:
+                    self._kiosk_toggle_latch = False
+            else:
+                self._kiosk_exit_latch = False
+                self._kiosk_toggle_latch = False
+        except Exception:
+            pass
+        finally:
+            if self.root.winfo_exists():
+                self._schedule_kiosk_hotkey_poll()
 
     def _block_kiosk_alt_f4(self, _event=None):
         if self.kiosk_mode and not self._allow_kiosk_exit:
@@ -879,21 +964,25 @@ class PressureSensorUI:
                 self.root.state("zoomed")
             except Exception:
                 pass
-            self.add_log("管理员已临时切换为窗口维护模式（再按 Ctrl+Shift+F11 恢复全屏独占）")
+            self.add_log("管理员已临时切换为窗口维护模式（再按 Ctrl+Shift+W / F11 恢复全屏独占）")
         else:
             self.add_log("已恢复严格专机全屏独占模式")
         return "break"
 
     def _admin_request_exit(self, _event=None):
-        if not self.root.winfo_exists():
+        if not self.root.winfo_exists() or self._kiosk_confirming_exit:
             return "break"
-        if messagebox.askyesno(
-            "管理员退出确认",
-            "确定退出专机全屏模式并关闭智能肌少症检测系统吗？",
-            parent=self.root,
-        ):
-            self._allow_kiosk_exit = True
-            self.on_closing(force=True)
+        self._kiosk_confirming_exit = True
+        try:
+            if messagebox.askyesno(
+                "管理员退出确认",
+                "确定退出专机全屏模式并关闭智能肌少症检测系统吗？",
+                parent=self.root,
+            ):
+                self._allow_kiosk_exit = True
+                self.on_closing(force=True)
+        finally:
+            self._kiosk_confirming_exit = False
         return "break"
 
     def _load_initial_device_config(self):
@@ -1535,7 +1624,7 @@ class PressureSensorUI:
         if self.kiosk_mode and not self._allow_kiosk_exit and not force:
             # 严格专机模式下屏蔽常规关闭按钮与 Alt+F4，仅允许管理员快捷键或升级器退出
             return
-        for aid in (self._ui_loop_after_id, self._hotplug_after_id):
+        for aid in (self._ui_loop_after_id, self._hotplug_after_id, self._kiosk_hotkey_after_id):
             if aid is not None:
                 try:
                     self.root.after_cancel(aid)

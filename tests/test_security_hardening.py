@@ -363,6 +363,25 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertFalse(is_kiosk_mode_enabled([]))
             self.assertTrue(is_kiosk_mode_enabled(["--kiosk"]))
 
+        # 验证专机按键分发在开启 NumLock(0x08) / CapsLock(0x02) / 中文输入法(keysym='??') 时依然可靠触发
+        from types import SimpleNamespace
+        from pressure_sensor_ui import PressureSensorUI
+
+        fake = SimpleNamespace(kiosk_mode=True, exits=0, toggles=0)
+        fake._admin_request_exit = lambda: (setattr(fake, "exits", fake.exits + 1) or "break")
+        fake._admin_toggle_fullscreen = lambda: (setattr(fake, "toggles", fake.toggles + 1) or "break")
+        # 模拟 NumLock + CapsLock + Ctrl + Shift + Q(81) / F12(123) 且 keysym 被中文输入法吞成 '??'
+        state_ime = 0x0004 | 0x0001 | 0x0002 | 0x0008
+        self.assertEqual(PressureSensorUI._on_kiosk_keypress(fake, SimpleNamespace(state=state_ime, keycode=81, keysym="??")), "break")
+        self.assertEqual(PressureSensorUI._on_kiosk_keypress(fake, SimpleNamespace(state=state_ime, keycode=123, keysym="??")), "break")
+        self.assertEqual(fake.exits, 2)
+        self.assertEqual(PressureSensorUI._on_kiosk_keypress(fake, SimpleNamespace(state=state_ime, keycode=87, keysym="??")), "break")
+        self.assertEqual(PressureSensorUI._on_kiosk_keypress(fake, SimpleNamespace(state=state_ime, keycode=122, keysym="??")), "break")
+        self.assertEqual(fake.toggles, 2)
+        # 未按 Ctrl+Shift 时不误触发
+        self.assertIsNone(PressureSensorUI._on_kiosk_keypress(fake, SimpleNamespace(state=0x0008, keycode=81, keysym="q")))
+        self.assertEqual(fake.exits, 2)
+
     def test_release_version_auto_bump_and_iss_bom_preservation(self):
         import importlib.util
 
