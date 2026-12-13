@@ -1,5 +1,5 @@
-﻿# 智能肌少症检测系统 V2.0 — 正式交付一键构建脚本
-# 默认每次构建自动递增修订号 (patch +1，如 2.0.0 -> 2.0.1)，构建失败自动回滚版本号。
+﻿# 双下肢功能动作评估系统 V2.0 — 正式交付一键构建脚本
+# 默认每次构建自动递增修订号 (patch +1，如 2.0.3 -> 2.0.4)，构建失败自动回滚版本号。
 # 流程：自动升版本 -> 单元测试与零 scipy 自检 -> PyInstaller 目录版 -> Inno Setup 6 安装包 -> latest.json
 
 param(
@@ -19,7 +19,7 @@ if (-not (Test-Path $bumpScript)) {
 }
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host " 智能肌少症检测系统 V2.0 - 正式交付构建 " -ForegroundColor Cyan
+Write-Host " 双下肢功能动作评估系统 V2.0 - 正式交付构建 " -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
 # 1. 自动升级版本号（支持失败回滚）
@@ -64,19 +64,19 @@ try {
 
     # 3. 干净环境模块导入与零 scipy 依赖自检
     Write-Host "[3/6] 执行发布前模块导入与零 scipy 自检..."
-    python -c "import sys; import pressure_sensor_ui, detection_wizard_ui, visualization, analysis_job, updater, update_dialog_ui, security_utils, app_runtime, assessment_engine.pdf_report, assessment_engine.report_visuals; assert not any(m=='scipy' or m.startswith('scipy.') for m in sys.modules), 'unexpected scipy import'; print('Import self-check OK')"
+    python -c "import sys; import pressure_sensor_ui, detection_wizard_ui, visualization, analysis_job, assessment_config, settings_dialog_ui, updater, update_dialog_ui, security_utils, app_runtime, assessment_engine.pdf_report, assessment_engine.report_visuals; assert not any(m=='scipy' or m.startswith('scipy.') for m in sys.modules), 'unexpected scipy import'; print('Import self-check OK')"
     if ($LASTEXITCODE -ne 0) {
         throw "模块导入自检失败"
     }
 
     # 4. 执行 PyInstaller onedir 打包
-    Write-Host "[4/6] 使用 PyInstaller 构建目录版 (dist\SarcopeniaApp)..."
-    python -m PyInstaller --clean --noconfirm SarcopeniaApp.spec
+    Write-Host "[4/6] 使用 PyInstaller 构建目录版 (dist\LowerLimbAssessApp)..."
+    python -m PyInstaller --clean --noconfirm LowerLimbAssessApp.spec
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller 打包失败"
     }
-    if (-not (Test-Path "dist\SarcopeniaApp\SarcopeniaApp.exe")) {
-        throw "未生成 dist\SarcopeniaApp\SarcopeniaApp.exe"
+    if (-not (Test-Path "dist\LowerLimbAssessApp\LowerLimbAssessApp.exe")) {
+        throw "未生成 dist\LowerLimbAssessApp\LowerLimbAssessApp.exe"
     }
 
     # 5. 查找 Inno Setup 6 编译器 ISCC.exe 并编译安装包
@@ -100,16 +100,16 @@ try {
     }
 
     # 确保 ISS 文件带 UTF-8 BOM，避免中文向导乱码
-    python -c "from pathlib import Path; p = Path('installer/SarcopeniaApp.iss'); txt = p.read_text(encoding='utf-8-sig'); p.write_text(txt, encoding='utf-8-sig')"
+    python -c "from pathlib import Path; p = Path('installer/LowerLimbAssessApp.iss'); txt = p.read_text(encoding='utf-8-sig'); p.write_text(txt, encoding='utf-8-sig')"
 
-    & $iscc "/DMyAppVersion=$appVersion" "installer\SarcopeniaApp.iss"
+    & $iscc "/DMyAppVersion=$appVersion" "installer\LowerLimbAssessApp.iss"
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup 编译失败"
     }
 
     # 6. 生成安装包校验指纹与远程更新清单模板
     Write-Host "[6/6] 生成 SHA-256 指纹与远程更新清单 (latest.json)..."
-    $installerPath = Join-Path $PSScriptRoot "dist\installer\SarcopeniaApp_Setup_v$appVersion.exe"
+    $installerPath = Join-Path $PSScriptRoot "dist\installer\LowerLimbAssessApp_Setup_v$appVersion.exe"
     if (-not (Test-Path $installerPath)) {
         throw "未找到安装包产物: $installerPath"
     }
@@ -121,12 +121,12 @@ try {
 
     $notes = $ReleaseNotes
     if (-not $notes) {
-        $notes = "1. 智能肌少症检测系统 v$appVersion 正式交付版本`n2. 内置微软 WHQL 认证 CH340 串口驱动与严格专机全屏自启模式`n3. 支持自定义 PDF 报告存储目录与在线自动升级"
+        $notes = "1. 双下肢功能动作评估系统 v$appVersion 正式交付版本`n2. 支持五类人群分型方案、五态动作质量控制、唯一七维度100分体系与十模块合规报告`n3. 内置微软 WHQL 认证 CH340 串口驱动与专机全屏自启模式"
     }
 
     $manifestObj = [ordered]@{
         version       = $appVersion
-        download_url  = "https://your-server.example.com/releases/SarcopeniaApp_Setup_v$appVersion.exe"
+        download_url  = "https://your-server.example.com/releases/LowerLimbAssessApp_Setup_v$appVersion.exe"
         package_type  = "installer"
         sha256        = $hash
         size_bytes    = $sizeBytes

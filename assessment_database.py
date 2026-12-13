@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-V2.0 下肢功能足底压力评估系统独立 SQLite 数据库层（lower_limb_assessment.db）。
+V2.0 双下肢功能动作评估系统 SQLite 数据库层（lower_limb_assessment.db）。
 
-独立于旧版 sarcopenia_system.db，支持：
+支持：
   - 单张大垫配置与方向旋转角度持久化
-  - 患者基础档案（分页搜索 + 最近评估分数/次数/报告状态）
-  - 评估会话（含 visit_number 复评次序、静立称重基线 F_base、7维度100分与结构化指标）
-  - 动作多试次（action_trials：支持单遍结束、跳过、重测、急停保留）
-  - PDF 报告索引（支持按不同个人对比基准：默认上次 / T0 / 任意历史次生成多份报告）
+  - 受试者档案（含 V2.0 评估分型 + 术后信息字段：手术类型、患侧、术后天数）
+  - 评估会话（快照分型/术后信息、操作员/科室、静立基准、完整性标志与七维度评分）
+  - 动作多遍/多组试次（支持五种动作状态：completed / attempted_incomplete / skipped / not_applicable / invalid）
+  - 自动无损迁移旧版表结构
 """
 
 from __future__ import annotations
@@ -20,7 +20,16 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
-from assessment_protocol import PROTOCOL_VERSION, build_session_trial_plan
+from assessment_config import get_runtime_protocol
+from assessment_protocol import (
+    ACTION_QUIET_STAND,
+    POP_FRAIL,
+    PROTOCOL_VERSION,
+    SCORABLE_STATUSES,
+    STATUS_NOT_APPLICABLE,
+    build_session_trial_plan,
+    normalize_population_type,
+)
 from mat_profile import DEFAULT_MAT_PROFILE
 
 
@@ -43,7 +52,7 @@ def _json_loads(raw: Optional[str], default: Any = None) -> Any:
 
 
 class AssessmentDatabase:
-    """下肢功能足底压力评估 V2.0 SQLite 数据库管理类。"""
+    """双下肢功能动作评估 V2.0 SQLite 数据库管理类。"""
 
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         self.db_path = str(db_path)
@@ -56,6 +65,71 @@ class AssessmentDatabase:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
+
+    def _table_columns(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(r["name"]) for r in rows}
+
+    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, col_name: str, col_ddl: str) -> None:
+        if col_name not in self._table_columns(conn, table_name):
+            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
+
+    def _migrate_action_trials_check_if_needed(self, conn: sqlite3.Connection) -> None:
+        """若旧版 action_trials 的 CHECK 约束不包含五态（attempted_incomplete/not_applicable/invalid），则安全重建表。"""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='action_trials'"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return
+        ddl = str(row["sql"])
+        if "attempted_incomplete" in ddl and "not_applicable" in ddl and "'invalid'" in ddl:
+            return
+
+        existing_cols = self._table_columns(conn, "action_trials")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("ALTER TABLE action_trials RENAME TO action_trials_legacy_v2")
+            conn.execute("""
+                CREATE TABLE action_trials (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL,
+                    trial_order INTEGER NOT NULL,
+                    stage_order INTEGER NOT NULL,
+                    action_code TEXT NOT NULL,
+                    trial_index INTEGER NOT NULL DEFAULT 1,
+                    side TEXT NOT NULL DEFAULT 'BOTH',
+                    label TEXT NOT NULL,
+                    support_mode TEXT NOT NULL DEFAULT 'NONE',
+                    facing TEXT NOT NULL DEFAULT 'FACING_AWAY_CHAIR',
+                    target_reps INTEGER NOT NULL DEFAULT 0,
+                    target_duration_sec INTEGER NOT NULL DEFAULT 0,
+                    min_finish_sec INTEGER NOT NULL DEFAULT 1,
+                    is_optional INTEGER NOT NULL DEFAULT 0,
+                    is_applicable INTEGER NOT NULL DEFAULT 1,
+                    rest_after_sec INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN (
+                            'pending', 'in_progress', 'completed', 'attempted_incomplete',
+                            'skipped', 'not_applicable', 'invalid', 'aborted'
+                        )),
+                    data_file_path TEXT,
+                    frame_count INTEGER DEFAULT 0,
+                    duration_sec REAL DEFAULT 0.0,
+                    sample_rate_hz REAL DEFAULT 45.0,
+                    trial_metrics_json TEXT,
+                    start_time TEXT,
+                    end_time TEXT,
+                    notes TEXT,
+                    FOREIGN KEY (session_id) REFERENCES assessment_sessions (id) ON DELETE CASCADE
+                )
+            """)
+            new_cols = self._table_columns(conn, "action_trials")
+            common = [c for c in existing_cols if c in new_cols]
+            col_list = ", ".join(common)
+            conn.execute(f"INSERT INTO action_trials ({col_list}) SELECT {col_list} FROM action_trials_legacy_v2")
+            conn.execute("DROP TABLE action_trials_legacy_v2")
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     def init_database(self):
         with closing(self._connect()) as conn, conn:
@@ -80,6 +154,10 @@ class AssessmentDatabase:
                     weight_kg REAL CHECK (weight_kg IS NULL OR (weight_kg >= 10 AND weight_kg <= 300)),
                     phone TEXT,
                     notes TEXT,
+                    population_type TEXT NOT NULL DEFAULT 'FRAIL',
+                    surgery_type TEXT,
+                    affected_side TEXT,
+                    post_op_days INTEGER,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_time TEXT NOT NULL,
                     updated_time TEXT NOT NULL
@@ -93,6 +171,12 @@ class AssessmentDatabase:
                     session_name TEXT NOT NULL,
                     visit_number INTEGER NOT NULL DEFAULT 1,
                     protocol_version TEXT NOT NULL DEFAULT 'V2.0',
+                    population_type TEXT NOT NULL DEFAULT 'FRAIL',
+                    surgery_type TEXT,
+                    affected_side TEXT,
+                    post_op_days INTEGER,
+                    department TEXT NOT NULL DEFAULT '康复医学科',
+                    operator_name TEXT,
                     status TEXT NOT NULL DEFAULT 'pending'
                         CHECK (status IN ('pending', 'in_progress', 'completed', 'interrupted', 'aborted')),
                     baseline_total_load REAL,
@@ -101,6 +185,8 @@ class AssessmentDatabase:
                     mat_spec_id TEXT NOT NULL DEFAULT 'jqgy_yl_295',
                     mat_rotation_deg INTEGER NOT NULL DEFAULT 0,
                     total_score REAL,
+                    evaluation_complete INTEGER NOT NULL DEFAULT 0,
+                    applicable_actions_count INTEGER NOT NULL DEFAULT 4,
                     dimension_scores_json TEXT,
                     body_part_scores_json TEXT,
                     action_metrics_json TEXT,
@@ -123,10 +209,17 @@ class AssessmentDatabase:
                     label TEXT NOT NULL,
                     support_mode TEXT NOT NULL DEFAULT 'NONE',
                     facing TEXT NOT NULL DEFAULT 'FACING_AWAY_CHAIR',
+                    target_reps INTEGER NOT NULL DEFAULT 0,
+                    target_duration_sec INTEGER NOT NULL DEFAULT 0,
+                    min_finish_sec INTEGER NOT NULL DEFAULT 1,
                     is_optional INTEGER NOT NULL DEFAULT 0,
+                    is_applicable INTEGER NOT NULL DEFAULT 1,
                     rest_after_sec INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (status IN ('pending', 'in_progress', 'completed', 'skipped', 'aborted')),
+                        CHECK (status IN (
+                            'pending', 'in_progress', 'completed', 'attempted_incomplete',
+                            'skipped', 'not_applicable', 'invalid', 'aborted'
+                        )),
                     data_file_path TEXT,
                     frame_count INTEGER DEFAULT 0,
                     duration_sec REAL DEFAULT 0.0,
@@ -161,6 +254,28 @@ class AssessmentDatabase:
                     created_time TEXT NOT NULL
                 )
             """)
+
+            # 兼容既有本地数据库的在线平滑迁移
+            self._ensure_column(conn, "patients", "population_type", "TEXT NOT NULL DEFAULT 'FRAIL'")
+            self._ensure_column(conn, "patients", "surgery_type", "TEXT")
+            self._ensure_column(conn, "patients", "affected_side", "TEXT")
+            self._ensure_column(conn, "patients", "post_op_days", "INTEGER")
+
+            self._ensure_column(conn, "assessment_sessions", "population_type", "TEXT NOT NULL DEFAULT 'FRAIL'")
+            self._ensure_column(conn, "assessment_sessions", "surgery_type", "TEXT")
+            self._ensure_column(conn, "assessment_sessions", "affected_side", "TEXT")
+            self._ensure_column(conn, "assessment_sessions", "post_op_days", "INTEGER")
+            self._ensure_column(conn, "assessment_sessions", "department", "TEXT NOT NULL DEFAULT '康复医学科'")
+            self._ensure_column(conn, "assessment_sessions", "operator_name", "TEXT")
+            self._ensure_column(conn, "assessment_sessions", "evaluation_complete", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "assessment_sessions", "applicable_actions_count", "INTEGER NOT NULL DEFAULT 4")
+
+            self._migrate_action_trials_check_if_needed(conn)
+            self._ensure_column(conn, "action_trials", "target_reps", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "action_trials", "target_duration_sec", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "action_trials", "min_finish_sec", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "action_trials", "is_applicable", "INTEGER NOT NULL DEFAULT 1")
+
             conn.execute("CREATE INDEX IF NOT EXISTS idx_patients_order ON patients(is_active, updated_time DESC, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_patient ON assessment_sessions(patient_id, created_time DESC, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_date ON assessment_sessions(created_time DESC, id DESC)")
@@ -238,25 +353,43 @@ class AssessmentDatabase:
             data["rotation_deg"] = 180 if (int(data.get("rotation_deg", 0)) % 360) == 180 else 0
             return data
 
-    # ==================== 患者档案管理 ====================
+    # ==================== 受试者档案管理 ====================
     def _normalize_patient_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
-        # 同时兼容 height/height_cm 与 weight/weight_kg 字段读取，方便 UI 复用
         out = dict(row)
         out["height"] = out.get("height_cm")
         out["weight"] = out.get("weight_kg")
+        out["population_type"] = normalize_population_type(out.get("population_type"))
         return out
 
-    def add_patient(self, name: str, gender: str, age: int,
-                    height: Optional[float] = None, weight: Optional[float] = None,
-                    phone: Optional[str] = None, notes: Optional[str] = None) -> int:
+    def add_patient(
+        self,
+        name: str,
+        gender: str,
+        age: int,
+        height: Optional[float] = None,
+        weight: Optional[float] = None,
+        phone: Optional[str] = None,
+        notes: Optional[str] = None,
+        population_type: str = POP_FRAIL,
+        surgery_type: Optional[str] = None,
+        affected_side: Optional[str] = None,
+        post_op_days: Optional[int] = None,
+    ) -> int:
         now = datetime.now().isoformat()
+        pop = normalize_population_type(population_type)
         with closing(self._connect()) as conn, conn:
             cur = conn.execute("""
-                INSERT INTO patients (name, gender, age, height_cm, weight_kg, phone, notes, created_time, updated_time)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (name.strip(), gender, int(age), height, weight, phone, notes, now, now))
+                INSERT INTO patients (
+                    name, gender, age, height_cm, weight_kg, phone, notes,
+                    population_type, surgery_type, affected_side, post_op_days,
+                    created_time, updated_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                name.strip(), gender, int(age), height, weight, phone, notes,
+                pop, surgery_type, affected_side, post_op_days, now, now,
+            ))
             pid = int(cur.lastrowid)
-            self._insert_audit(conn, "patient_create", "patient", pid, f"gender={gender},age={int(age)}")
+            self._insert_audit(conn, "patient_create", "patient", pid, f"gender={gender},age={int(age)},pop={pop}")
             return pid
 
     def update_patient(self, patient_id: int, **kwargs) -> bool:
@@ -270,11 +403,17 @@ class AssessmentDatabase:
             "weight_kg": "weight_kg",
             "phone": "phone",
             "notes": "notes",
+            "population_type": "population_type",
+            "surgery_type": "surgery_type",
+            "affected_side": "affected_side",
+            "post_op_days": "post_op_days",
         }
         sets: List[str] = []
         values: List[Any] = []
         for k, v in kwargs.items():
             if k in field_map:
+                if k == "population_type":
+                    v = normalize_population_type(v)
                 sets.append(f"{field_map[k]} = ?")
                 values.append(v)
         if not sets:
@@ -312,8 +451,8 @@ class AssessmentDatabase:
         params: Tuple[Any, ...] = ()
         if keyword and keyword.strip():
             kw = f"%{keyword.strip()}%"
-            where += " AND (p.name LIKE ? OR p.phone LIKE ? OR p.notes LIKE ?)"
-            params = (kw, kw, kw)
+            where += " AND (p.name LIKE ? OR p.phone LIKE ? OR p.notes LIKE ? OR p.surgery_type LIKE ?)"
+            params = (kw, kw, kw, kw)
         with closing(self._connect()) as conn:
             total = conn.execute(f"SELECT count(*) FROM patients p WHERE {where}", params).fetchone()[0]
             max_page = max(1, (total + page_size - 1) // page_size)
@@ -323,6 +462,7 @@ class AssessmentDatabase:
                        s.id AS latest_session_id,
                        s.status AS latest_status,
                        s.total_score AS latest_score,
+                       s.evaluation_complete AS latest_complete,
                        s.visit_number AS latest_visit_number,
                        (SELECT count(*) FROM assessment_sessions cs
                         WHERE cs.patient_id = p.id AND cs.status IN ('completed', 'aborted')) AS completed_visits,
@@ -348,10 +488,22 @@ class AssessmentDatabase:
         session_name: Optional[str] = None,
         mat_spec_id: str = DEFAULT_MAT_PROFILE.spec_id,
         mat_rotation_deg: int = DEFAULT_MAT_PROFILE.default_rotation_deg,
+        population_type: Optional[str] = None,
+        sls_applicable: Optional[bool] = None,
+        operator_name: Optional[str] = None,
+        department: str = "康复医学科",
+        protocol_overrides: Optional[Dict[str, Any]] = None,
     ) -> int:
         now = datetime.now()
         now_iso = now.isoformat()
         with closing(self._connect()) as conn, conn:
+            pat = conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+            pat_d = dict(pat) if pat else {}
+            pop = normalize_population_type(population_type or pat_d.get("population_type"))
+            surgery_type = pat_d.get("surgery_type")
+            affected_side = pat_d.get("affected_side")
+            post_op_days = pat_d.get("post_op_days")
+
             row = conn.execute(
                 "SELECT COALESCE(MAX(visit_number), 0) AS max_visit FROM assessment_sessions WHERE patient_id = ?",
                 (patient_id,),
@@ -359,33 +511,62 @@ class AssessmentDatabase:
             visit_number = int(row["max_visit"]) + 1
             code = f"AS-{now:%Y%m%d%H%M%S}-{patient_id}"
             name = session_name or f"第{visit_number}次评估 ({now:%Y-%m-%d %H:%M})"
+
+            rules = protocol_overrides or get_runtime_protocol(pop)
+            trial_plan = build_session_trial_plan(
+                population_type=pop,
+                protocol_overrides=rules,
+                sls_applicable=sls_applicable,
+            )
+            applicable_actions = {
+                bp.action_code for bp in trial_plan
+                if bp.action_code != ACTION_QUIET_STAND and bp.is_applicable
+            }
+
             cur = conn.execute("""
                 INSERT INTO assessment_sessions (
                     patient_id, session_code, session_name, visit_number,
-                    protocol_version, status, mat_spec_id, mat_rotation_deg, created_time
-                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-            """, (patient_id, code, name, visit_number, PROTOCOL_VERSION, mat_spec_id, int(mat_rotation_deg) % 360, now_iso))
+                    protocol_version, population_type, surgery_type, affected_side, post_op_days,
+                    department, operator_name, status, mat_spec_id, mat_rotation_deg,
+                    applicable_actions_count, created_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            """, (
+                patient_id, code, name, visit_number, PROTOCOL_VERSION,
+                pop, surgery_type, affected_side, post_op_days,
+                department or "康复医学科", operator_name,
+                mat_spec_id, int(mat_rotation_deg) % 360,
+                len(applicable_actions), now_iso,
+            ))
             session_id = int(cur.lastrowid)
 
-            for bp in build_session_trial_plan():
+            for bp in trial_plan:
                 conn.execute("""
                     INSERT INTO action_trials (
                         session_id, trial_order, stage_order, action_code, trial_index,
-                        side, label, support_mode, facing, is_optional, rest_after_sec, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NONE', ?, ?, ?, 'pending')
+                        side, label, support_mode, facing, target_reps, target_duration_sec,
+                        min_finish_sec, is_optional, is_applicable, rest_after_sec, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     session_id, bp.trial_order, bp.stage_order, bp.action_code, bp.trial_index,
-                    bp.side, bp.label, bp.facing, int(bp.is_optional), bp.rest_after_sec,
+                    bp.side, bp.label, bp.support_mode, bp.facing,
+                    bp.target_reps, bp.target_duration_sec, bp.min_finish_sec,
+                    int(bp.is_optional), int(bp.is_applicable), bp.rest_after_sec,
+                    bp.initial_status,
                 ))
             conn.execute("UPDATE patients SET updated_time = ? WHERE id = ?", (now_iso, patient_id))
-            self._insert_audit(conn, "session_create", "session", session_id, f"patient_id={patient_id},visit={visit_number}")
+            self._insert_audit(
+                conn, "session_create", "session", session_id,
+                f"patient_id={patient_id},visit={visit_number},pop={pop},trials={len(trial_plan)}",
+            )
             return session_id
 
     def _hydrate_session(self, row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
         if row is None:
             return None
         d = dict(row)
+        d["population_type"] = normalize_population_type(d.get("population_type"))
         d["baseline_assisted"] = bool(d.get("baseline_assisted"))
+        d["evaluation_complete"] = bool(d.get("evaluation_complete"))
         d["baseline_meta"] = _json_loads(d.get("baseline_meta_json"), {})
         d["dimension_scores"] = _json_loads(d.get("dimension_scores_json"), {})
         d["body_part_scores"] = _json_loads(d.get("body_part_scores_json"), {})
@@ -395,6 +576,7 @@ class AssessmentDatabase:
     def _hydrate_trial(self, row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
         d["is_optional"] = bool(d.get("is_optional"))
+        d["is_applicable"] = bool(d.get("is_applicable", 1))
         d["trial_metrics"] = _json_loads(d.get("trial_metrics_json"), {})
         return d
 
@@ -420,7 +602,6 @@ class AssessmentDatabase:
             return [self._hydrate_session(r) for r in rows]
 
     def get_patient_completed_sessions(self, patient_id: int, ascending: bool = False) -> List[Dict[str, Any]]:
-        """返回患者所有已结束且含有效评估数据的会话（completed / aborted 且静立基线已完成）。"""
         order = "ASC" if ascending else "DESC"
         with closing(self._connect()) as conn:
             rows = conn.execute(f"""
@@ -432,10 +613,6 @@ class AssessmentDatabase:
             return [self._hydrate_session(r) for r in rows]
 
     def get_comparable_history_sessions(self, patient_id: int, target_session_id: int) -> List[Dict[str, Any]]:
-        """
-        返回可供某次评估对比的历史有效会话（时间早于目标会话，按新到旧排列）。
-        列表第 0 项即“上一次评估”（默认对比基准），最后 1 项即“首次评估 T0”。
-        """
         target = self.get_session_by_id(target_session_id)
         if not target:
             return []
@@ -477,6 +654,7 @@ class AssessmentDatabase:
         start_time: Optional[str] = None,
         end_time: Optional[str] = None,
         notes: Optional[str] = None,
+        is_applicable: Optional[bool] = None,
     ) -> bool:
         sets = ["status = ?"]
         vals: List[Any] = [status]
@@ -491,13 +669,17 @@ class AssessmentDatabase:
             ("start_time", start_time),
             ("end_time", end_time),
             ("notes", notes),
+            ("is_applicable", int(bool(is_applicable)) if is_applicable is not None else None),
         ]
         for col, val in optional_fields:
             if val is not None:
                 sets.append(f"{col} = ?")
                 vals.append(val)
-        if status == "pending":
+        if status == STATUS_NOT_APPLICABLE and is_applicable is None:
+            sets.append("is_applicable = 0")
+        elif status == "pending":
             sets.extend([
+                "is_applicable = 1",
                 "data_file_path = NULL",
                 "frame_count = 0",
                 "duration_sec = 0.0",
@@ -508,7 +690,7 @@ class AssessmentDatabase:
         vals.append(trial_id)
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(f"UPDATE action_trials SET {', '.join(sets)} WHERE id = ?", vals)
-            if cur.rowcount > 0 and status in ("in_progress", "completed", "skipped"):
+            if cur.rowcount > 0 and status in ("in_progress", "completed", "attempted_incomplete", "skipped", "invalid"):
                 conn.execute("""
                     UPDATE assessment_sessions
                     SET status = 'in_progress'
@@ -561,21 +743,27 @@ class AssessmentDatabase:
     def save_session_analysis(
         self,
         session_id: int,
-        total_score: float,
+        total_score: Optional[float],
         dimension_scores: Dict[str, Any],
         body_part_scores: Dict[str, Any],
         action_metrics: Dict[str, Any],
         baseline_total_load: Optional[float] = None,
+        evaluation_complete: Optional[bool] = None,
+        applicable_actions_count: Optional[int] = None,
     ) -> bool:
+        score_val = round(float(total_score), 2) if total_score is not None else None
+        is_comp = int(bool(evaluation_complete if evaluation_complete is not None else (total_score is not None)))
+        app_cnt = int(applicable_actions_count if applicable_actions_count is not None else action_metrics.get("applicable_action_count", 4))
         with closing(self._connect()) as conn, conn:
             if baseline_total_load is not None:
                 cur = conn.execute("""
                     UPDATE assessment_sessions
-                    SET total_score = ?, dimension_scores_json = ?, body_part_scores_json = ?,
+                    SET total_score = ?, evaluation_complete = ?, applicable_actions_count = ?,
+                        dimension_scores_json = ?, body_part_scores_json = ?,
                         action_metrics_json = ?, baseline_total_load = ?
                     WHERE id = ?
                 """, (
-                    round(float(total_score), 2),
+                    score_val, is_comp, app_cnt,
                     _json_dumps(dimension_scores),
                     _json_dumps(body_part_scores),
                     _json_dumps(action_metrics),
@@ -585,11 +773,12 @@ class AssessmentDatabase:
             else:
                 cur = conn.execute("""
                     UPDATE assessment_sessions
-                    SET total_score = ?, dimension_scores_json = ?, body_part_scores_json = ?,
+                    SET total_score = ?, evaluation_complete = ?, applicable_actions_count = ?,
+                        dimension_scores_json = ?, body_part_scores_json = ?,
                         action_metrics_json = ?
                     WHERE id = ?
                 """, (
-                    round(float(total_score), 2),
+                    score_val, is_comp, app_cnt,
                     _json_dumps(dimension_scores),
                     _json_dumps(body_part_scores),
                     _json_dumps(action_metrics),
@@ -643,7 +832,7 @@ class AssessmentDatabase:
     def get_patient_reports(self, patient_id: int) -> List[Dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute("""
-                SELECT r.*, s.visit_number, s.session_name, s.total_score, s.created_time AS session_time
+                SELECT r.*, s.visit_number, s.session_name, s.total_score, s.evaluation_complete, s.created_time AS session_time
                 FROM session_reports r
                 JOIN assessment_sessions s ON s.id = r.session_id
                 WHERE s.patient_id = ?
@@ -657,5 +846,4 @@ class AssessmentDatabase:
             return result
 
 
-# 默认全局实例（便于模块间直接导入，测试可独立实例化隔离路径）
 assessment_db = AssessmentDatabase()

@@ -67,26 +67,27 @@ def _sample_body_parts(override_color: str = "#28a745"):
     def _part(label: str, fill: str = override_color):
         return {
             "label": label,
-            "score": 16.0,
-            "max_score": 20.0,
+            "ratio": 0.85,
             "missing": False,
+            "status": "completed",
             "tier": "good",
             "tier_label": "良好",
+            "metric_text": "实测良好",
             "trend_text": "",
-            "detail": "正常",
+            "detail": "客观指标正常",
             "fill": fill,
             "stroke": "#2c3e50",
             "text_color": "#1e7e34",
         }
     return {
-        "upper_support": _part("上肢脱手"),
-        "left_thigh": _part("左大腿"),
-        "right_thigh": _part("右大腿"),
-        "left_calf": _part("左小腿"),
-        "right_calf": _part("右小腿"),
-        "left_balance": _part("左平衡"),
-        "right_balance": _part("右平衡"),
-        "dynamic_gait": _part("动态步态"),
+        "upper_support": _part("支撑依赖度（手扶比例）"),
+        "left_thigh": _part("左大腿（坐站起立）"),
+        "right_thigh": _part("右大腿（坐站起立）"),
+        "left_calf": _part("左小腿与踝（提踵）"),
+        "right_calf": _part("右小腿与踝（提踵）"),
+        "left_balance": _part("左侧静态平衡（单腿）"),
+        "right_balance": _part("右侧静态平衡（单腿）"),
+        "dynamic_gait": _part("双足动态步态（原地踏步）"),
     }
 
 
@@ -142,6 +143,17 @@ class SecurityHardeningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_patient_form("张三", "男", "60", notes_raw="备" * 501)
 
+        # 术后人群必填校验（B5）
+        with self.assertRaises(ValueError):
+            validate_patient_form("术后患者", "男", "65", population_type="POST_OP")
+        post_ok = validate_patient_form(
+            "术后患者", "男", "65", population_type="POST_OP",
+            surgery_type_raw="右髋关节置换术", affected_side_raw="RIGHT", post_op_days_raw="21",
+        )
+        self.assertEqual(post_ok["population_type"], "POST_OP")
+        self.assertEqual(post_ok["affected_side"], "RIGHT")
+        self.assertEqual(post_ok["post_op_days"], 21)
+
     def test_svg_color_injection_neutralized(self):
         payload = '#ff0000" onload="alert(1)'
         self.assertEqual(validate_hex_color(payload, "#e0e0e0"), "#e0e0e0")
@@ -169,40 +181,51 @@ class SecurityHardeningTests(unittest.TestCase):
             timer.cancel()
         self.assertLess(time.monotonic() - t0, 3.0)
 
-        # 验证默认 keep_html=False 不会在输出目录留下明文 HTML 副本，且校验码存在
+        # 验证默认 keep_html=False 不会在输出目录留下明文 HTML 副本，且完整 64 位 SHA-256 校验码与科研免责声明存在
         report_data = {
             "patient": {"name": "CON", "gender": "男", "age": 70, "height": 170.0, "weight": 65.0},
             "session": {"id": 1, "session_code": "AS-20261209-1", "visit_number": 1, "created_time": "2026-12-09T12:00:00"},
             "action_metrics": {},
             "body_parts": _sample_body_parts(),
             "dimensions": {
-                "quiet_stand": {
-                    "label": "静立",
-                    "score": 8.0,
-                    "max_score": 10.0,
+                "lower_limb_strength": {
+                    "label": "下肢力量",
+                    "score": 20.0,
+                    "max_score": 25.0,
+                    "full_max_score": 25.0,
                     "ratio": 0.8,
                     "fill": "#28a745",
                     "missing": False,
+                    "status": "completed",
                 },
             },
+            "evaluation_complete": True,
             "total_score": 80.0,
-            "total_norm_status": "正常",
-            "total_norm_css": "normal-value",
+            "total_score_display": "80.0 / 100 分",
+            "total_norm_status": "良好",
+            "total_norm_css": "status-normal",
             "total_change_text": "首次基线",
             "total_change_css": "normal-value",
             "compared_session": None,
-            "compared_label": "普通人标准",
+            "compared_label": "参考值",
             "has_baseline": False,
             "history_sessions": [],
             "table_rows": [],
             "conclusions": ["下肢功能良好"],
-            "recommendations": [{"category": "力量训练", "content": "规律抗阻训练"}],
+            "recommendations": [{"category": "力量训练", "trigger_condition": "常规随访", "content": "规律抗阻训练"}],
         }
         code = compute_report_integrity_code(report_data)
-        self.assertEqual(len(code), 12)
+        self.assertEqual(len(code), 64)
+        self.assertEqual(code, code.upper())
         html = render_report_html(report_data)
         self.assertIn(code, html)
-        self.assertIn("不作为独立临床诊断依据", html)
+        self.assertIn("本报告仅供科研使用，不作为临床诊断依据", html)
+        self.assertNotIn("肌少症", html)
+
+        # 评估不完整（total_score=None）亦可安全渲染
+        incomplete_data = dict(report_data, evaluation_complete=False, total_score=None, total_score_display="评估不完整，未出具综合评分")
+        html_inc = render_report_html(incomplete_data)
+        self.assertIn("评估不完整，未出具综合评分", html_inc)
 
         with tempfile.TemporaryDirectory() as tmp:
             custom_dir = Path(tmp) / "custom_patient_pdfs"
@@ -331,21 +354,24 @@ class SecurityHardeningTests(unittest.TestCase):
 
             log_file = setup_runtime_logging(log_dir=Path(tmp) / "logs", filename="mask_test.log")
             self.assertEqual(log_file.name, "mask_test.log")
-            rt_logger = logging.getLogger("sarcopenia.runtime")
-            rt_logger.info("脱敏校验 13812345678")
-            for h in list(rt_logger.handlers):
-                if getattr(h, "baseFilename", "") == str(log_file.resolve()):
-                    h.flush()
-                    h.close()
-                    rt_logger.removeHandler(h)
+            rt_logger = logging.getLogger("lower_limb.runtime")
+            try:
+                rt_logger.info("脱敏校验 13812345678")
+            finally:
+                for h in list(rt_logger.handlers):
+                    if getattr(h, "baseFilename", "") == str(log_file.resolve()):
+                        h.flush()
+                        h.close()
+                        rt_logger.removeHandler(h)
             log_text = log_file.read_text(encoding="utf-8")
             self.assertIn("138****5678", log_text)
             self.assertNotIn("13812345678", log_text)
 
-        # 独立子进程验证核心业务全模块零 scipy 导入
+        # 独立子进程验证核心业务全模块零 scipy 导入（含 V2.0 新增配置与设置模块）
         code = (
             "import sys; "
             "import pressure_sensor_ui, detection_wizard_ui, visualization, analysis_job, "
+            "assessment_config, settings_dialog_ui, "
             "assessment_engine.preprocessor, assessment_engine.report_visuals, assessment_engine.pdf_report; "
             "assert not any(m == 'scipy' or m.startswith('scipy.') for m in sys.modules), "
             "[m for m in sys.modules if m.startswith('scipy')]"
@@ -394,7 +420,7 @@ class SecurityHardeningTests(unittest.TestCase):
             root = Path(tmp)
             (root / "installer").mkdir()
             (root / "app_version.py").write_text('APP_NAME = "X"\nAPP_VERSION = "2.0.0"\n', encoding="utf-8")
-            (root / "installer" / "SarcopeniaApp.iss").write_text(
+            (root / "installer" / "LowerLimbAssessApp.iss").write_text(
                 '#ifndef MyAppVersion\n  #define MyAppVersion "2.0.0"\n#endif\n; 中文\n',
                 encoding="utf-8-sig",
             )
@@ -402,7 +428,7 @@ class SecurityHardeningTests(unittest.TestCase):
             old_v, new_v = mod.bump_project_version(root, bump="patch")
             self.assertEqual((old_v, new_v), ("2.0.0", "2.0.1"))
             self.assertEqual(mod.read_app_version(root / "app_version.py"), "2.0.1")
-            iss_bytes = (root / "installer" / "SarcopeniaApp.iss").read_bytes()
+            iss_bytes = (root / "installer" / "LowerLimbAssessApp.iss").read_bytes()
             self.assertTrue(iss_bytes.startswith(b"\xef\xbb\xbf"))
             self.assertIn('#define MyAppVersion "2.0.1"', iss_bytes.decode("utf-8-sig"))
 

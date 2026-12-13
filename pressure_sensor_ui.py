@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-智能肌少症检测系统 — V2.0 主界面控制器
+双下肢功能动作评估系统 — V2.0 主界面控制器
 
 严格保持现有医院纯白蓝字 UI 风格与布局：
-  - 顶部控制面板：单张 JQGY-YL-295 大垫连接状态、设备配置、热力图视图切换、快速检测、生成 PDF 报告、当前患者状态
+  - 顶部控制面板：单张 JQGY-YL-295 大垫连接状态、设备配置、快速评估、生成 PDF 报告、受试者状态
   - 中部左右分栏：左侧 1650×900mm 真实比例实时热力图，右侧实时统计 + 淡蓝底评估日志
   - 底部状态栏：接收帧数、系统状态、实时帧率
-  - 报告生成：进程内本地引擎直接输出 A4 宋体 PDF（含医学人形分部位着色图），复评默认对比“上一次”并支持手选 T0 或任意历史次
+  - 报告生成：进程内本地引擎直接输出 A4 宋体 PDF（含后视图人形与唯一七维度 100 分体系），复评默认对比“上一次”并支持手选 T0 或任意历史次
 """
 
 from __future__ import annotations
@@ -31,9 +31,11 @@ from app_runtime import (
     open_local_directory,
     reset_reports_storage_dir,
     save_reports_storage_dir,
+    set_runtime_ui_log_callback,
     setup_runtime_logging,
 )
-from app_version import APP_PROTOCOL, APP_PUBLISHER, APP_VERSION
+from app_version import APP_NAME, APP_PROTOCOL, APP_PUBLISHER, APP_VERSION
+from assessment_config import get_runtime_options, save_last_operator_name
 from assessment_database import AssessmentDatabase, assessment_db as db
 from assessment_protocol import (
     ACTION_DEFINITIONS,
@@ -43,7 +45,10 @@ from assessment_protocol import (
     ACTION_SINGLE_LEG,
     ACTION_SIT_TO_STAND,
     ACTION_STEPPING,
+    AFFECTED_SIDE_LABELS,
     DIMENSION_WEIGHTS,
+    POP_POST_OP,
+    get_population_label,
 )
 from data_processor import DataProcessor
 from detection_wizard_ui import DetectionWizardDialog
@@ -56,6 +61,7 @@ from device_config import (
 from mat_profile import DEFAULT_MAT_PROFILE, get_mat_profile
 from patient_manager_ui import PatientManagerDialog, open_local_file
 from serial_interface import auto_discover_mat_port
+from settings_dialog_ui import AssessmentSettingsDialog
 from update_dialog_ui import AboutSystemDialog
 from updater import check_for_updates, cleanup_old_update_artifacts, load_update_config
 from visualization import HeatmapVisualizer
@@ -119,14 +125,19 @@ class ReportBaselineDialog:
 
         for s in self.sessions:
             dt = str(s["created_time"])[:16].replace("T", " ")
-            sc = f"{s['total_score']:.1f}分" if s.get("total_score") is not None else "待分析"
+            if s.get("total_score") is not None:
+                sc = f"{s['total_score']:.1f}分"
+            elif s.get("action_metrics"):
+                sc = "评估不完整"
+            else:
+                sc = "待分析"
             tag = "（部分中止）" if s["status"] == "aborted" else ""
             self.session_listbox.insert(tk.END, f"第 {s['visit_number']} 次评估 | {dt} | 评分：{sc} {tag}")
         self.session_listbox.selection_set(0)
         self.session_listbox.bind("<<ListboxSelect>>", self._on_session_selected)
 
         # 2. 选择双标准中的“个人对比基准”
-        b_frame = ttk.LabelFrame(frame, text="2. 双标准对照设置（普通人标准 + 个人对比基准）", padding=10)
+        b_frame = ttk.LabelFrame(frame, text="2. 双标准对照设置（参考值 + 个人历史基准）", padding=10)
         b_frame.pack(fill="x", pady=(0, 14))
 
         self.baseline_hint = ttk.Label(
@@ -181,8 +192,8 @@ class ReportBaselineDialog:
 
         self._baseline_options = []
         if not prior:
-            self.baseline_hint.config(text="说明：这是该患者第 1 次评估，将自动采用【普通人标准】对照，并存档为首次基线 T0。")
-            self._baseline_options.append((None, "仅普通人标准（首次建档 T0）"))
+            self.baseline_hint.config(text="说明：这是该受试者第 1 次评估，将采用【V2.0 参考值】对照，并存档为首次基线 T0。")
+            self._baseline_options.append((None, "仅对照参考值（首次建档 T0）"))
             self.baseline_combo["values"] = [opt[1] for opt in self._baseline_options]
             self.baseline_combo.current(0)
             self.baseline_combo.config(state="disabled")
@@ -217,8 +228,8 @@ class ReportBaselineDialog:
             else:
                 prefix = "【历史复评】"
             displays.append(f"{prefix} 第{h['visit_number']}次 · {dt} · {sc}")
-        self._baseline_options.append((None, "仅普通人标准（不对比历史）"))
-        displays.append("仅普通人标准（不对比历史）")
+        self._baseline_options.append((None, "仅参考值（不对比历史）"))
+        displays.append("仅参考值（不对比历史）")
 
         self.baseline_combo.config(state="readonly")
         self.baseline_combo["values"] = displays
@@ -343,7 +354,7 @@ class ProtocolGuideDialog:
         ACTION_QUIET_STAND: ("准备 0", "#1976d2", "#e3f2fd", "10 秒 · 必做基准"),
         ACTION_SIT_TO_STAND: ("动作 1", "#00897b", "#e0f2f1", "5 次 · 面向短边"),
         ACTION_HEEL_RAISE: ("动作 2", "#0288d1", "#e1f5fe", "10 次 · 面向长边"),
-        ACTION_SINGLE_LEG: ("动作 3", "#5e35b1", "#ede7f6", "左/右各 15 秒上限"),
+        ACTION_SINGLE_LEG: ("动作 3", "#5e35b1", "#ede7f6", "活力30s / 衰弱10s"),
         ACTION_STEPPING: ("动作 4", "#2e7d32", "#e8f5e9", "30 秒 · 满10秒可完成"),
     }
 
@@ -561,7 +572,7 @@ class ProtocolGuideDialog:
             score_panel,
             text=(
                 "• 首次评估：自动对照【普通人参考标准】生成 7 维度评分，并存档为个人首次基线 T0。\n"
-                "• 复评随访：默认采用【普通人标准 + 上一次评估】双标准对比，并支持手动切换【首次基线 T0】或任意历史评估。"
+                "• 复评随访：默认采用【参考值 + 上一次评估】双标准对比，并支持手动切换【首次基线 T0】或任意历史评估。"
             ),
             font=("Microsoft YaHei UI", 9),
             bg="#f8fafc",
@@ -591,8 +602,102 @@ class ProtocolGuideDialog:
         ).pack(side="right")
 
 
+class PreAssessmentConfirmDialog:
+    """开启新评估前的简洁确认弹窗：核对档案分型、术后单腿医嘱、操作人员与科室（B2 / 报告模块2）。"""
+
+    def __init__(self, parent, patient: Dict[str, Any]):
+        self.patient = patient
+        self.result: Optional[Dict[str, Any]] = None
+        self.pop_code = patient.get("population_type") or "FRAIL"
+
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title("开始 V2.0 评估前确认")
+        self.dialog.withdraw()
+        self.dialog.transient(parent)
+        self.dialog.resizable(False, False)
+        try:
+            self.dialog.iconbitmap("icon.ico")
+        except Exception:
+            pass
+        self._build_ui()
+        self.dialog.update_idletasks()
+        sw, sh = self.dialog.winfo_screenwidth(), self.dialog.winfo_screenheight()
+        w = max(480, self.dialog.winfo_reqwidth() + 16)
+        h = max(290, self.dialog.winfo_reqheight() + 16)
+        self.dialog.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
+        self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.focus_force()
+        self.dialog.grab_set()
+        self.dialog.wait_window()
+
+    def _build_ui(self):
+        frame = ttk.Frame(self.dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+
+        # 底部按钮优先固定在底端，确保术后人群多出一行复选框时绝不裁切
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x", side="bottom", pady=(8, 0))
+        self.cancel_btn = ttk.Button(btns, text="❌ 取消", command=self.dialog.destroy)
+        self.cancel_btn.pack(side="right", padx=(8, 0))
+        self.confirm_btn = ttk.Button(btns, text="🚀 确认并进入评估", command=self._confirm, style="Success.TButton")
+        self.confirm_btn.pack(side="right")
+
+        pop_lbl = get_population_label(self.pop_code)
+        info_txt = f"受试者：{self.patient['name']}（{self.patient['gender']}，{self.patient['age']}岁）\n评估分型：【{pop_lbl}】"
+        if self.pop_code == POP_POST_OP:
+            side_lbl = AFFECTED_SIDE_LABELS.get(self.patient.get("affected_side") or "", "未填写")
+            info_txt += f"\n术后信息：{self.patient.get('surgery_type') or '-'} | 患侧：{side_lbl} | 术后 {self.patient.get('post_op_days', '-')} 天"
+
+        ttk.Label(frame, text=info_txt, font=("Microsoft YaHei UI", 10, "bold"), foreground="#1565c0").pack(anchor="w", pady=(0, 10))
+
+        form = ttk.Frame(frame)
+        form.pack(fill="x", pady=(0, 10))
+        opts = get_runtime_options()
+        self.dept_var = tk.StringVar(value="康复医学科")
+        self.operator_var = tk.StringVar(value=opts.get("last_operator_name") or "")
+
+        ttk.Label(form, text="评估科室：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.dept_var, width=28).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Label(form, text="操作人员*：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.operator_var, width=28).grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Label(
+            form, text="注：正式评估必填操作员姓名（测试可填“测试”）。",
+            font=("Microsoft YaHei UI", 8), foreground="#607d8b",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        form.columnconfigure(1, weight=1)
+
+        self.post_op_allow_sls = tk.BooleanVar(value=False)
+        if self.pop_code == POP_POST_OP:
+            ttk.Checkbutton(
+                frame,
+                text="医生已明确允许患侧完全负重 → 启用【单腿站立】项目（默认不适用）",
+                variable=self.post_op_allow_sls,
+            ).pack(anchor="w", pady=(2, 10))
+
+    def _confirm(self):
+        op_name = self.operator_var.get().strip()
+        if not op_name or op_name in ("系统核验", "未填写"):
+            messagebox.showwarning(
+                "请填写操作人员",
+                "正式评估必须填写操作人员姓名（不得为空或系统默认值；测试场景可填写“测试”）。",
+                parent=self.dialog,
+            )
+            return
+        try:
+            save_last_operator_name(op_name)
+        except Exception:
+            pass
+        self.result = {
+            "department": self.dept_var.get().strip() or "康复医学科",
+            "operator_name": op_name,
+            "sls_applicable": True if (self.pop_code == POP_POST_OP and self.post_op_allow_sls.get()) else (False if self.pop_code == POP_POST_OP else None),
+        }
+        self.dialog.destroy()
+
+
 class PressureSensorUI:
-    """智能肌少症检测系统 V2.0 主界面控制器（保持现有医院蓝白视觉体系）。"""
+    """双下肢功能动作评估系统 V2.0 主界面控制器（保持医院蓝白视觉体系）。"""
 
     def __init__(self, root: tk.Tk, database: AssessmentDatabase = db, kiosk_mode: Optional[bool] = None):
         self.root = root
@@ -601,7 +706,7 @@ class PressureSensorUI:
         self._allow_kiosk_exit = False
         self._kiosk_fullscreen_active = False
         self.root.withdraw()
-        self.root.title("智能肌少症检测系统")
+        self.root.title(APP_NAME)
         self.root.configure(bg="#ffffff")
         self.root.option_add("*tearOff", False)
         try:
@@ -678,9 +783,10 @@ class PressureSensorUI:
 
         detect_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="检测与报告", menu=detect_menu)
-        detect_menu.add_command(label="🚀 开始/恢复 V2.0 检测", command=self.start_detection_process)
+        detect_menu.add_command(label="🚀 开始/恢复 V2.0 评估", command=self.start_detection_process)
         detect_menu.add_command(label="📊 生成双标准 PDF 报告", command=self.generate_report_for_patient)
         detect_menu.add_separator()
+        detect_menu.add_command(label="⚙️ 协议参数与参考值设置...", command=self.show_assessment_settings)
         detect_menu.add_command(label="📁 报告存储目录设置...", command=self.show_report_storage_dialog)
         detect_menu.add_command(label="📂 打开报告存储目录", command=self.open_reports_folder)
         detect_menu.add_separator()
@@ -847,8 +953,8 @@ class PressureSensorUI:
         if self.kiosk_mode:
             self._apply_strict_kiosk_mode()
         else:
-            setup_fullscreen(self.root, "智能肌少症检测系统")
-        self.add_log("智能肌少症检测系统 V2.0 已启动（足底压力评估 + 7 维度 100 分 + 双标准 PDF 报告）")
+            setup_fullscreen(self.root, APP_NAME)
+        self.add_log(f"{APP_NAME} {APP_PROTOCOL} 已启动（足底压力动作评估 + 7 维度 100 分 + 双标准 PDF 报告）")
         if self.kiosk_mode:
             self.add_log("严格专机全屏模式已启用（退出：Ctrl+Shift+Q / Ctrl+Shift+F12 或【帮助 → 退出系统】；切换窗口：Ctrl+Shift+W / F11）")
         self.root.after(200, self._load_initial_device_config)
@@ -857,7 +963,7 @@ class PressureSensorUI:
         """启用严格专机全屏独占模式：无边框覆盖任务栏、屏蔽常规关闭与 Alt+F4，仅管理员快捷键或菜单确认可退出。"""
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        self.root.title("智能肌少症检测系统")
+        self.root.title(APP_NAME)
         self.root.geometry(f"{sw}x{sh}+0+0")
         self.root.attributes("-fullscreen", True)
         self.root.lift()
@@ -976,7 +1082,7 @@ class PressureSensorUI:
         try:
             if messagebox.askyesno(
                 "管理员退出确认",
-                "确定退出专机全屏模式并关闭智能肌少症检测系统吗？",
+                f"确定退出专机全屏模式并关闭{APP_NAME}吗？",
                 parent=self.root,
             ):
                 self._allow_kiosk_exit = True
@@ -1194,24 +1300,40 @@ class PressureSensorUI:
             return
         self._preview_tick()
 
+    def _safe_grab_current_path(self) -> str:
+        """直接通过 Tcl 查询当前 grab 窗口路径，彻底避免 ttk.Combobox 下拉框（popdown）触发 KeyError: 'popdown'。"""
+        try:
+            return str(self.root.tk.call("grab", "current", self.root._w) or "")
+        except Exception:
+            return ""
+
     def _preview_tick(self):
         self._ui_loop_after_id = None
         if not self.root.winfo_exists():
             return
         wiz = self._active_detection_wizard
-        wiz_alive = bool(wiz is not None and getattr(wiz, "dialog", None) and wiz.dialog.winfo_exists())
+        try:
+            wiz_alive = bool(wiz is not None and getattr(wiz, "dialog", None) and wiz.dialog.winfo_exists())
+            wiz_path = str(wiz.dialog) if wiz_alive else ""
+        except tk.TclError:
+            wiz_alive = False
+            wiz_path = ""
         if self.is_running and self.serial_interface and self.serial_interface.is_connected():
             frames = self.serial_interface.get_multiple_data(max_count=16)
-            grab_cur = self.root.grab_current()
+            grab_path = self._safe_grab_current_path()
+            wiz_owns_grab = (not grab_path) or (wiz_path and (grab_path == wiz_path or grab_path.startswith(wiz_path + ".")))
             if frames:
-                if wiz_alive and grab_cur in (None, wiz.dialog):
+                if wiz_alive and wiz_owns_grab:
                     # 检测向导处于前台时，将最新帧直接推送给向导内嵌的高速实时热力图（~1.5ms/帧）
                     latest = frames[-1]
                     processed = self.data_processor.process_frame_data(latest, enable_jq_transform=True)
                     if "error" not in processed:
-                        wiz.update_live_heatmap(processed["matrix_2d"], processed["statistics"])
-                elif grab_cur is None:
-                    # 仅在无模态弹窗时重绘主界面 Matplotlib 热力图，避免抢占弹窗响应
+                        try:
+                            wiz.update_live_heatmap(processed["matrix_2d"], processed["statistics"])
+                        except tk.TclError:
+                            pass
+                elif not grab_path:
+                    # 仅在无模态弹窗或下拉框占用 grab 时重绘主界面 Matplotlib 热力图，避免抢占弹窗响应
                     latest = frames[-1]
                     processed = self.data_processor.process_frame_data(latest, enable_jq_transform=True)
                     if "error" not in processed:
@@ -1234,9 +1356,13 @@ class PressureSensorUI:
                 self.frame_count_label.config(text=f"📦 接收帧数: {cnt}")
                 self.data_rate_label.config(text=f"📈 数据速率: {self.data_rate:.1f} 帧/秒")
         elif wiz_alive:
-            wiz.update_live_heatmap(None, None)
+            try:
+                wiz.update_live_heatmap(None, None)
+            except tk.TclError:
+                pass
 
-        self._ui_loop_after_id = self.root.after(55, self._preview_tick)
+        if self.root.winfo_exists():
+            self._ui_loop_after_id = self.root.after(55, self._preview_tick)
 
     # ==================== 患者与 V2.0 检测流程 ====================
     def show_patient_manager(self):
@@ -1259,10 +1385,16 @@ class PressureSensorUI:
             return
         completed = self.db.get_patient_completed_sessions(self.current_patient["id"])
         visit_txt = f"已评 {len(completed)} 次" if completed else "首次建档"
+        pop_lbl = get_population_label(self.current_patient.get("population_type"))
         self.status_label.config(
-            text=f"👤 {self.current_patient['name']}（{self.current_patient['gender']}，{self.current_patient['age']}岁 · {visit_txt}）",
+            text=f"👤 {self.current_patient['name']}（{self.current_patient['gender']}，{self.current_patient['age']}岁 · {pop_lbl} · {visit_txt}）",
             fg="#1976d2",
         )
+
+    def show_assessment_settings(self):
+        dlg = AssessmentSettingsDialog(self.root)
+        if dlg.saved:
+            self.add_log("已更新 V2.0 参考值与分型协议参数配置")
 
     def start_detection_process(self):
         if not self.current_patient:
@@ -1292,13 +1424,19 @@ class PressureSensorUI:
                 session = latest
 
         if session is None:
+            confirm_dlg = PreAssessmentConfirmDialog(self.root, self.current_patient)
+            if not confirm_dlg.result:
+                return
             sid = self.db.create_assessment_session(
                 self.current_patient["id"],
                 mat_spec_id=self.profile.spec_id,
                 mat_rotation_deg=self.device_manager.get_rotation_deg(),
+                sls_applicable=confirm_dlg.result.get("sls_applicable"),
+                operator_name=confirm_dlg.result.get("operator_name"),
+                department=confirm_dlg.result.get("department") or "康复医学科",
             )
             session = self.db.get_session_by_id(sid)
-            self.add_log(f"创建新评估会话：{session['session_name']}")
+            self.add_log(f"创建新评估会话：{session['session_name']}（{get_population_label(session.get('population_type'))}）")
 
         self.current_session = session
         self.detection_in_progress = True
@@ -1436,8 +1574,9 @@ class PressureSensorUI:
                 messagebox.showerror("生成报告失败", err)
                 return
 
-            score = data["total_score"]
-            self.add_log(f"PDF 报告已生成：{pdf}（综合评分 {score:.1f}/100 分，对比基准：{data['compared_label']}）")
+            score = data.get("total_score")
+            score_desc = f"综合评分 {score:.1f}/100 分" if score is not None else "评估不完整（未出具综合评分）"
+            self.add_log(f"PDF 报告已生成：{pdf}（{score_desc}，对比基准：{data['compared_label']}）")
             self.update_patient_status()
             try:
                 open_local_file(pdf)
@@ -1613,17 +1752,29 @@ class PressureSensorUI:
         self.ai_log_text.delete("1.0", tk.END)
 
     def add_log(self, message: str):
-        ts = datetime.now().strftime("%H:%M:%S")
-        try:
-            self.ai_log_text.insert(tk.END, f"[{ts}] {message}\n")
-            self.ai_log_text.see(tk.END)
-        except Exception:
-            pass
+        def _append():
+            ts = datetime.now().strftime("%H:%M:%S")
+            try:
+                if hasattr(self, "ai_log_text") and self.ai_log_text.winfo_exists():
+                    self.ai_log_text.insert(tk.END, f"[{ts}] {message}\n")
+                    self.ai_log_text.see(tk.END)
+            except Exception:
+                pass
+
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                if self.root and self.root.winfo_exists():
+                    self.root.after(0, _append)
+            except Exception:
+                pass
+            return
+        _append()
 
     def on_closing(self, force: bool = False):
         if self.kiosk_mode and not self._allow_kiosk_exit and not force:
             # 严格专机模式下屏蔽常规关闭按钮与 Alt+F4，仅允许管理员快捷键或升级器退出
             return
+        set_runtime_ui_log_callback(None)
         for aid in (self._ui_loop_after_id, self._hotplug_after_id, self._kiosk_hotkey_after_id):
             if aid is not None:
                 try:
@@ -1642,13 +1793,13 @@ def main():
     log_path = setup_runtime_logging()
     guard = SingleInstanceGuard()
     if not guard.acquire():
-        if bring_existing_window_to_front("智能肌少症检测系统"):
+        if bring_existing_window_to_front(APP_NAME):
             return
         tmp_root = tk.Tk()
         tmp_root.withdraw()
         messagebox.showwarning(
             "程序已在运行",
-            "智能肌少症检测系统已在运行中，请勿重复打开。\n（单实例保护可避免串口设备与患者数据库冲突）",
+            f"{APP_NAME}已在运行中，请勿重复打开。\n（单实例保护可避免串口设备与受试者数据库冲突）",
             parent=tmp_root,
         )
         tmp_root.destroy()
@@ -1658,6 +1809,7 @@ def main():
         root = tk.Tk()
         install_global_exception_hooks(root=root, log_path=log_path)
         app = PressureSensorUI(root)
+        set_runtime_ui_log_callback(app.add_log)
         root.protocol("WM_DELETE_WINDOW", app.on_closing)
         root.mainloop()
     finally:

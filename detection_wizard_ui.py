@@ -7,7 +7,7 @@ V2.0 五阶段多试次检测向导（保持现有医院风格）。
   - 统一执行 准备0(静立称重) + 4 动作(坐站起立/提踵/单腿站立左·右/原地踏步) 共 6 个有序试次
   - 支持未做满次数按比例折算、跳过动作/单侧(记 0 分)、单试次重测
   - 采集期自动执行“双足物理轴向方向异常监测”，偏差约 90° 时弹窗提示引导受试者调整朝向后重测
-  - 单腿站立实时监测抬脚时长与最长保持记录（15s 自动结束，中途触地不中断，支持手动提前完成）
+  - 单腿站立实时监测抬脚时长与触地（按分型上限 30s/10s 或对侧脚落地触地自动结束，手动提前停止标“未测满”）
   - 试次间可选短暂休息，支持直接进入下一项
   - 右侧常驻实时 1650×900 足底压力热力图（测前校准站位、测中实时可见），与下方站姿图示 1:1 方向同步
   - 每个试次保存后立即在本地执行轻量算法质检并展示即时结果
@@ -42,12 +42,23 @@ from assessment_protocol import (
     ACTION_SINGLE_LEG,
     ACTION_SIT_TO_STAND,
     ACTION_STEPPING,
+    RESOLVED_STATUSES,
+    SCORABLE_STATUSES,
     SIDE_LEFT,
     SIDE_RIGHT,
+    STATUS_ATTEMPTED_INCOMPLETE,
+    STATUS_COMPLETED,
+    STATUS_INVALID,
+    STATUS_NOT_APPLICABLE,
+    STATUS_PENDING,
+    STATUS_SKIPPED,
     SUPPORT_LABELS,
     SUPPORT_NONE,
     SUPPORT_ONE_HAND,
     SUPPORT_TWO_HANDS,
+    get_population_label,
+    get_support_choices,
+    normalize_support_mode,
 )
 from data_processor import DataProcessor
 from mat_profile import (
@@ -81,6 +92,9 @@ class TrialRecorder:
         min_disk_free_mb: float = MIN_DISK_FREE_MB,
         max_frames: int = MAX_TRIAL_FRAMES,
         max_duration_sec: float = MAX_TRIAL_DURATION_SEC,
+        tare_matrix: Optional[np.ndarray] = None,
+        hint_split_col: Optional[int] = None,
+        target_reps: int = 0,
     ):
         self.path = Path(path)
         self.partial_path = self.path.with_suffix(".csv.partial")
@@ -102,6 +116,12 @@ class TrialRecorder:
         self.min_disk_free_mb = float(min_disk_free_mb)
         self.max_frames = max(1, int(max_frames))
         self.max_duration_sec = max(1.0, float(max_duration_sec))
+        self.tare_matrix = (
+            np.asarray(tare_matrix, dtype=np.int16).copy()
+            if tare_matrix is not None else None
+        )
+        self.hint_split_col = int(hint_split_col) if hint_split_col is not None else None
+        self.target_reps = int(target_reps or trial_meta.get("target_reps") or 0)
         self.limit_reached = False
 
         self.started_at = datetime.now()
@@ -127,8 +147,21 @@ class TrialRecorder:
         self.sls_best_hold_sec = 0.0
         self.sls_touchdowns = 0
         self.sls_auto_touchdown = False
+        self.sls_wrong_side = False
+        self.sls_detected_side: Optional[str] = None
         self._sls_off_streak = 0
         self._sls_touch_streak = 0
+
+        # N3 / N8：坐站起立与提踵实时计次监测（达到第 5 次站直自动结束；提踵第 10 次提示停止）
+        self.sts_live_reps = 0
+        self.sts_auto_done = False
+        self._sts_state: Optional[str] = None
+        self._sts_last_stand_t = 0.0
+        self._sts_done_since: Optional[float] = None
+        self.hr_live_reps = 0
+        self._hr_in_raise = False
+        self._hr_raise_start_t = 0.0
+        self._hr_flat_heel_share = 0.45
 
         self.worker = threading.Thread(target=self._write, name="trial-csv-writer", daemon=False)
 
@@ -179,6 +212,11 @@ class TrialRecorder:
                 "sls_best_hold_sec": self.sls_best_hold_sec,
                 "sls_touchdowns": self.sls_touchdowns,
                 "sls_auto_touchdown": self.sls_auto_touchdown,
+                "sls_wrong_side": self.sls_wrong_side,
+                "sls_detected_side": self.sls_detected_side,
+                "sts_live_reps": self.sts_live_reps,
+                "sts_auto_done": self.sts_auto_done,
+                "hr_live_reps": self.hr_live_reps,
                 "orient_frames": len(self._orient_buffer),
             }
 
@@ -207,15 +245,27 @@ class TrialRecorder:
             if action_code != ACTION_SINGLE_LEG and len(self._orient_buffer) < 90 and tot > 80.0:
                 self._orient_buffer.append(matrix_2d.copy())
 
-            # 单腿站立实时物理宽度离地起表 / 对侧触地自动停表（兼容受试者站在中线或任意位置单腿站立）
+            # 单腿站立实时物理宽度离地起表 / 对侧触地监控 + N2 左右承重侧自动校验
             if action_code == ACTION_SINGLE_LEG:
                 base = self.baseline_load if self.baseline_load > 50.0 else max(tot, 1.0)
                 col_p = body_mat.sum(axis=0)
                 peak_c = float(col_p.max()) if col_p.size else 0.0
                 nz = np.nonzero(col_p > max(peak_c * 0.08, 8.0))[0]
                 span_mm = float(nz[-1] - nz[0] + 1) * lr_pitch_mm if nz.size > 0 else 0.0
-                single_max_mm = max(185.0, lr_pitch_mm * 3.6)
-                is_one_foot = (0.0 < span_mm <= single_max_mm) and (tot > base * 0.30)
+                single_max_mm = max(195.0, lr_pitch_mm * 4.2)
+                is_one_foot = (0.0 < span_mm <= single_max_mm) and (tot > base * 0.25)
+
+                if is_one_foot and nz.size > 0:
+                    w_sub = col_p[nz]
+                    c_cent = float(np.dot(nz, w_sub) / max(float(w_sub.sum()), 1e-6))
+                    ref_mid = float(self.hint_split_col) if self.hint_split_col is not None else (body_mat.shape[1] * 0.5)
+                    off_mm = (c_cent - ref_mid) * lr_pitch_mm
+                    if abs(off_mm) >= 80.0:
+                        det_side = SIDE_LEFT if off_mm < 0 else SIDE_RIGHT
+                        self.sls_detected_side = det_side
+                        self.sls_wrong_side = (det_side != side)
+                    else:
+                        self.sls_wrong_side = False
 
                 if self.sls_lifted_since is None:
                     if is_one_foot:
@@ -235,13 +285,55 @@ class TrialRecorder:
                             if self.sls_hold_sec >= 0.8:
                                 self.sls_auto_touchdown = True
                                 self.sls_touchdowns += 1
-                            # 触地仅记录事件与最长时长，不中断采集：重置当前段以允许受试者重新抬脚继续
                             self.sls_lifted_since = None
                             self.sls_hold_sec = 0.0
                             self._sls_off_streak = 0
                             self._sls_touch_streak = 0
                     else:
                         self._sls_touch_streak = 0
+
+            # N3：坐站起立实时计次，首次站姿自动跳过，识别满第 5 次站直后延迟 0.5s 自动结束本遍
+            elif action_code == ACTION_SIT_TO_STAND and self.baseline_load > 50.0:
+                ratio = tot / self.baseline_load
+                if self._sts_state is None:
+                    self._sts_state = "WAIT_SIT" if ratio >= 0.50 else "SIT"
+                elif self._sts_state == "WAIT_SIT":
+                    if ratio <= 0.42:
+                        self._sts_state = "SIT"
+                elif self._sts_state == "SIT":
+                    if ratio >= 0.68 and (elapsed - self._sts_last_stand_t) >= 0.55:
+                        self._sts_state = "STANDING"
+                        self._sts_last_stand_t = elapsed
+                        self.sts_live_reps += 1
+                        if self.target_reps > 0 and self.sts_live_reps >= self.target_reps and self._sts_done_since is None:
+                            self._sts_done_since = elapsed
+                elif self._sts_state == "STANDING":
+                    if ratio <= 0.45:
+                        self._sts_state = "SIT"
+                if self._sts_done_since is not None and (elapsed - self._sts_done_since) >= 0.50:
+                    self.sts_auto_done = True
+
+            # N8：提踵实时计次（到达第 10 次在 UI 提示受试者停止）
+            elif action_code == ACTION_HEEL_RAISE and tot > 80.0:
+                h_rows = body_mat.shape[0]
+                row_p = body_mat.sum(axis=1)
+                nz_r = np.nonzero(row_p > max(float(row_p.max()) * 0.08, 6.0))[0]
+                if nz_r.size >= 3:
+                    mid_r = int((nz_r[0] + nz_r[-1]) // 2) + 1
+                    fore_v = float(body_mat[:mid_r, :].sum())
+                    heel_v = float(body_mat[mid_r:, :].sum())
+                    heel_sh = heel_v / max(fore_v + heel_v, 1.0)
+                    if not self._hr_in_raise and heel_sh > 0.20:
+                        self._hr_flat_heel_share = 0.92 * self._hr_flat_heel_share + 0.08 * heel_sh
+                    if not self._hr_in_raise:
+                        if heel_sh <= self._hr_flat_heel_share * 0.55:
+                            self._hr_in_raise = True
+                            self._hr_raise_start_t = elapsed
+                    else:
+                        if heel_sh >= self._hr_flat_heel_share * 0.72:
+                            if (elapsed - self._hr_raise_start_t) >= 0.35:
+                                self.hr_live_reps += 1
+                            self._hr_in_raise = False
 
     def _write(self):
         try:
@@ -265,7 +357,15 @@ class TrialRecorder:
                     if "error" in result:
                         raise ValueError(result["error"])
                     matrix = result["matrix_2d"]
-                    stats = result["statistics"]
+                    if self.tare_matrix is not None and matrix.shape == self.tare_matrix.shape:
+                        matrix = np.maximum(0, matrix.astype(np.int16) - self.tare_matrix).astype(np.uint8)
+                        stats = {
+                            "max_value": int(matrix.max()),
+                            "sum_value": int(matrix.sum()),
+                            "contact_area": int(np.count_nonzero(matrix > 2)),
+                        }
+                    else:
+                        stats = result["statistics"]
                     elapsed = frame["captured_monotonic"] - self.started_monotonic
                     last_elapsed = max(last_elapsed, elapsed)
                     timestamp = self.started_at + timedelta(seconds=elapsed)
@@ -303,6 +403,7 @@ class TrialRecorder:
                     "row_pitch_mm": round(float(row_pitch_mm), 6),
                     "col_pitch_mm": round(float(col_pitch_mm), 6),
                     "storage_order": "row_major_landscape",
+                    "tare_applied": bool(self.tare_matrix is not None),
                     "mat_rotation_deg": self.rotation_deg,
                     "physical_length_mm": self.profile.physical_length_mm,
                     "physical_width_mm": self.profile.physical_width_mm,
@@ -342,9 +443,9 @@ class DetectionWizardDialog:
         self.trials: List[Dict[str, Any]] = self.db.get_session_trials(self.session_info["id"])
         self.total_trials = len(self.trials)
 
-        # 定位到第一个未处理（pending / in_progress）的试次
+        # 定位到第一个未处理（pending / in_progress）的适用试次
         self.current_idx = next(
-            (i for i, tr in enumerate(self.trials) if tr["status"] not in ("completed", "skipped")),
+            (i for i, tr in enumerate(self.trials) if tr["status"] not in RESOLVED_STATUSES),
             max(0, self.total_trials - 1),
         )
         self.is_running = False
@@ -355,13 +456,16 @@ class DetectionWizardDialog:
         self._finishing = False
         self._waiting_device = False
         self._orientation_checked_this_trial = False
+        self._tare_matrix: Optional[np.ndarray] = None
+        self._latest_live_matrix: Optional[np.ndarray] = None
+        self._latest_live_load: float = 0.0
         self.completed_session = False
 
         if self.main_ui and hasattr(self.main_ui, "_active_detection_wizard"):
             self.main_ui._active_detection_wizard = self
 
         self.dialog = tk.Toplevel(self.parent)
-        self.dialog.title(f"🔬 智能肌少症检测向导 (V2.0) - {patient_info['name']}")
+        self.dialog.title(f"🔬 双下肢功能动作评估向导 (V2.0) - {patient_info['name']}")
         self.dialog.withdraw()
         self.dialog.resizable(True, True)
         self.dialog.transient(self.parent)
@@ -512,7 +616,7 @@ class DetectionWizardDialog:
         self.next_btn = ttk.Button(bottom_area, text="下一项 ▶️", command=self.next_trial)
         self.next_btn.pack(side="left", padx=(0, 6))
 
-        self.skip_btn = ttk.Button(bottom_area, text="⏭️ 跳过此项(0分)", command=self.skip_current_trial)
+        self.skip_btn = ttk.Button(bottom_area, text="⏭️ 跳过 / 不适用", command=self.skip_current_trial)
         self.skip_btn.pack(side="left", padx=(0, 6))
 
         self.retry_btn = ttk.Button(bottom_area, text="🔄 重测此项", command=self.retry_current_trial)
@@ -535,9 +639,10 @@ class DetectionWizardDialog:
         header.pack(fill="x", pady=(0, m["gap_y"]))
 
         visit_no = self.session_info.get("visit_number", 1)
+        pop_lbl = get_population_label(self.session_info.get("population_type") or self.patient_info.get("population_type"))
         ttk.Label(
             header,
-            text=f"👤 患者: {self.patient_info['name']}（{self.patient_info['gender']}，{self.patient_info['age']}岁）  |  第 {visit_no} 次评估",
+            text=f"👤 {self.patient_info['name']}（{self.patient_info['gender']}，{self.patient_info['age']}岁 · {pop_lbl}） | 第 {visit_no} 次评估",
             font=("Microsoft YaHei UI", m["header_pt"], "bold"),
             background="#ffffff",
             foreground="#2c3e50",
@@ -549,15 +654,15 @@ class DetectionWizardDialog:
         )
         self.progress_label.pack(side="right")
 
-        # 6 步独立可视化指示条（左脚单腿与右脚单腿明确拆为两步）
+        # 5 阶段总览指示条（按静立称重 + 4大动作聚合展示多遍进度，适配小屏零溢出）
         stage_bar = ttk.Frame(main_frame, style="Hospital.TFrame")
         stage_bar.pack(fill="x", pady=(0, m["gap_y"]))
-        self.stage_badges: List[tk.Label] = []
-        for idx, tr in enumerate(self.trials):
-            short_title = self._badge_title_for_trial(idx, tr)
+        self.stage_badges: Dict[str, tk.Label] = {}
+        for idx, code in enumerate(ACTION_ORDER):
+            ad = ACTION_DEFINITIONS[code]
             lbl = tk.Label(
                 stage_bar,
-                text=short_title,
+                text=f"{idx}. {ad.short_name}",
                 font=("Microsoft YaHei UI", 9, "bold"),
                 bg="#f1f5f9",
                 fg="#475569",
@@ -567,7 +672,7 @@ class DetectionWizardDialog:
                 bd=1,
             )
             lbl.pack(side="left", expand=True, fill="x", padx=2)
-            self.stage_badges.append(lbl)
+            self.stage_badges[code] = lbl
 
         self.step_progress = ttk.Progressbar(main_frame, mode="determinate", maximum=max(1, self.total_trials))
         self.step_progress.pack(fill="x", pady=(0, m["gap_y"] + 1))
@@ -692,9 +797,14 @@ class DetectionWizardDialog:
         # 绑定动态自动换行：窗口缩放或不同分辨率下，所有提示文字自动按容器实时宽度折行绝不截断
         def _bind_wrap(container, label, pad_px: int = 24):
             def _on_cfg(ev):
-                w = max(200, int(ev.width) - pad_px)
-                if label.cget("wraplength") != w:
-                    label.config(wraplength=w)
+                try:
+                    if not label.winfo_exists():
+                        return
+                    w = max(200, int(ev.width) - pad_px)
+                    if label.cget("wraplength") != w:
+                        label.config(wraplength=w)
+                except tk.TclError:
+                    pass
             container.bind("<Configure>", _on_cfg, add="+")
 
         _bind_wrap(desc_frame, self.safety_label, 28)
@@ -731,6 +841,11 @@ class DetectionWizardDialog:
             fg="#28a745" if init_connected else "#90a4ae",
         )
         self.hm_conn_badge.pack(side="right")
+
+        self.tare_btn = ttk.Button(
+            hm_top, text="⚖ 空垫调零", command=self._tare_empty_mat, width=10
+        )
+        self.tare_btn.pack(side="right", padx=(0, 8))
 
         self.live_heatmap = LiveHeatmapCanvas(
             hm_frame,
@@ -795,16 +910,18 @@ class DetectionWizardDialog:
         if trial["action_code"] == ACTION_QUIET_STAND:
             cb = ttk.Checkbutton(
                 self.option_container,
-                text="不能独立站立（双手轻扶标注）",
+                text="不能独立站立（双手轻扶标注，后续不计算手扶分担比例）",
                 variable=self.assisted_var,
             )
             cb.pack(side="left")
             self._option_controls.append(cb)
         else:
-            self.support_var.set(trial.get("support_mode") or SUPPORT_NONE)
-            ttk.Label(self.option_container, text="实际支撑:", font=("Microsoft YaHei UI", 9, "bold"),
+            choices = get_support_choices(trial["action_code"])
+            norm_sup = normalize_support_mode(trial["action_code"], trial.get("support_mode"))
+            self.support_var.set(norm_sup)
+            ttk.Label(self.option_container, text="支撑方式:", font=("Microsoft YaHei UI", 9, "bold"),
                       background="#ffffff", foreground="#37474f").pack(side="left", padx=(0, 6))
-            for code in (SUPPORT_NONE, SUPPORT_ONE_HAND, SUPPORT_TWO_HANDS):
+            for code in choices:
                 rb = ttk.Radiobutton(
                     self.option_container,
                     text=SUPPORT_LABELS[code],
@@ -867,30 +984,49 @@ class DetectionWizardDialog:
         c.delete("all")
         c.create_image(0, 0, anchor="nw", image=self._stance_photo)
 
-    def _badge_title_for_trial(self, idx: int, tr: Dict[str, Any]) -> str:
-        code = tr["action_code"]
-        if code == ACTION_SINGLE_LEG:
-            side_txt = "左脚单腿" if tr.get("side") == SIDE_LEFT else "右脚单腿"
-            return f"{idx + 1}. {side_txt}"
-        return f"{idx + 1}. {ACTION_DEFINITIONS[code].short_name}"
+    def _trial_duration_sec(self, trial: Dict[str, Any]) -> int:
+        ad = ACTION_DEFINITIONS[trial["action_code"]]
+        val = int(trial.get("target_duration_sec") or 0)
+        return val if val > 0 else ad.target_duration_sec
 
     def _refresh_stage_badges(self):
-        for idx, (tr, badge) in enumerate(zip(self.trials, self.stage_badges)):
-            st = tr.get("status", "pending")
-            if idx == self.current_idx:
-                badge.config(bg="#1976d2", fg="#ffffff")
-            elif st == "completed":
-                badge.config(bg="#d4edda", fg="#155724")
-            elif st == "skipped":
-                badge.config(bg="#e2e8f0", fg="#64748b")
+        cur_code = self._current_trial()["action_code"]
+        for idx, code in enumerate(ACTION_ORDER):
+            lbl = self.stage_badges.get(code)
+            if lbl is None:
+                continue
+            ad = ACTION_DEFINITIONS[code]
+            group = [t for t in self.trials if t["action_code"] == code]
+            if not group:
+                continue
+            done_cnt = sum(1 for t in group if t["status"] in SCORABLE_STATUSES)
+            na_all = all(t["status"] == STATUS_NOT_APPLICABLE for t in group)
+            inv_any = any(t["status"] == STATUS_INVALID for t in group) and done_cnt == 0
+            if na_all:
+                txt = f"{idx}. {ad.short_name}(不适用)"
+                bg, fg = "#eceff1", "#607d8b"
             else:
-                badge.config(bg="#f1f5f9", fg="#475569")
+                txt = f"{idx}. {ad.short_name}({done_cnt}/{len(group)})" if len(group) > 1 else f"{idx}. {ad.short_name}"
+                if code == cur_code:
+                    bg, fg = "#1976d2", "#ffffff"
+                elif done_cnt == len(group):
+                    bg, fg = "#d4edda", "#155724"
+                elif done_cnt > 0:
+                    bg, fg = "#fff3cd", "#856404"
+                elif inv_any:
+                    bg, fg = "#f8d7da", "#842029"
+                elif all(t["status"] == STATUS_SKIPPED for t in group):
+                    bg, fg = "#e2e8f0", "#64748b"
+                else:
+                    bg, fg = "#f1f5f9", "#475569"
+            lbl.config(text=txt, bg=bg, fg=fg)
 
     def update_trial_view(self):
         self._cancel_rest_timer()
         trial = self._current_trial()
         ad = ACTION_DEFINITIONS[trial["action_code"]]
-        done_count = sum(1 for t in self.trials if t["status"] in ("completed", "skipped"))
+        target_dur = self._trial_duration_sec(trial)
+        done_count = sum(1 for t in self.trials if t["status"] in RESOLVED_STATUSES)
 
         self.progress_label.config(text=f"试次 {self.current_idx + 1} / {self.total_trials}（已处理 {done_count}）")
         self.step_progress["value"] = done_count
@@ -899,10 +1035,13 @@ class DetectionWizardDialog:
         self.step_title.config(text=f"第 {self.current_idx + 1} 步：{trial['label']}")
 
         status_styles = {
-            "pending": ("待采集", "#e3f2fd", "#1976d2"),
+            STATUS_PENDING: ("待采集", "#e3f2fd", "#1976d2"),
             "in_progress": ("采集中", "#fff3cd", "#856404"),
-            "completed": ("已完成", "#d4edda", "#155724"),
-            "skipped": ("已跳过(0分)", "#e2e8f0", "#64748b"),
+            STATUS_COMPLETED: ("已完成", "#d4edda", "#155724"),
+            STATUS_ATTEMPTED_INCOMPLETE: ("尝试未完成", "#fff3cd", "#856404"),
+            STATUS_SKIPPED: ("已跳过(未评估)", "#e2e8f0", "#64748b"),
+            STATUS_NOT_APPLICABLE: ("不适用", "#eceff1", "#546e7a"),
+            STATUS_INVALID: ("采集无效", "#f8d7da", "#842029"),
             "aborted": ("已中止", "#f8d7da", "#721c24"),
         }
         st_txt, st_bg, st_fg = status_styles.get(trial["status"], ("待采集", "#e3f2fd", "#1976d2"))
@@ -913,7 +1052,10 @@ class DetectionWizardDialog:
             text=f"{'✅' if configured else '❌'} 足底压力传感垫（1650×900）",
             foreground="#28a745" if configured else "#dc3545",
         )
-        dur_hint = f"{ad.target_duration_sec}秒" + (" 自动结束" if ad.auto_finish_on_time else " 上限 / 满次可结束")
+        if trial["status"] == STATUS_NOT_APPLICABLE:
+            dur_hint = "不适用（不做，不计分）"
+        else:
+            dur_hint = f"{target_dur}秒" + (" 自动结束" if ad.auto_finish_on_time else " 上限 / 满次可结束")
         self.duration_label.config(text=f"⏱️ {dur_hint}")
 
         self._rebuild_option_widgets(trial)
@@ -923,19 +1065,20 @@ class DetectionWizardDialog:
         self.description_text.config(state="normal")
         self.description_text.delete("1.0", tk.END)
         if trial["action_code"] == ACTION_SINGLE_LEG:
-            if trial.get("side") == SIDE_LEFT:
+            if trial["status"] == STATUS_NOT_APPLICABLE:
+                sls_guide = "【当前分型/医嘱设置本项为“不适用”】\n无需执行单腿站立，本项不计分（如需启用可点击下方【🔄 重测此项】解除不适用状态）。"
+            elif trial.get("side") == SIDE_LEFT:
                 sls_guide = (
-                    "【当前引导：左脚踩稳垫面，请抬起右脚】\n"
-                    "1. 侧对墙或桌子站在传感垫中央，左脚踩稳，将右脚完全抬离垫面约一拳高（右脚不要靠在左腿上）。\n"
-                    "2. 全程限时 15 秒自动结束；中途触地不会自动停表，可重新抬起右脚继续或点【完成本试次】提前结束，系统自动取最长有效单腿时长。\n"
-                    "3. 完成左脚后再进入下一步测量右脚；如单侧无法完成可直接跳过。"
+                    f"【当前引导：左脚踩稳垫面，请抬起右脚（上限 {target_dur} 秒）】\n"
+                    "1. 侧对墙或桌子站在传感垫中央，左脚踩稳，将右脚完全抬离垫面约一拳高（不靠支撑腿）。\n"
+                    f"2. 达到 {target_dur} 秒上限或对侧脚落地触地时将自动结束本试次（请勿无故手动提前结束，否则标为未测满）。\n"
+                    "3. 系统自动记录最长连续保持时间与对侧脚触地次数。"
                 )
             else:
                 sls_guide = (
-                    "【当前引导：右脚踩稳垫面，请抬起左脚】\n"
-                    "1. 侧对墙或桌子站在传感垫中央，右脚踩稳，将左脚完全抬离垫面约一拳高（左脚不要靠在右腿上）。\n"
-                    "2. 全程限时 15 秒自动结束；中途触地不会自动停表，可重新抬起左脚继续或点【完成本试次】提前结束，系统自动取最长有效单腿时长。\n"
-                    "3. 如单侧无法完成可直接跳过。"
+                    f"【当前引导：右脚踩稳垫面，请抬起左脚（上限 {target_dur} 秒）】\n"
+                    "1. 侧对墙或桌子站在传感垫中央，右脚踩稳，将左脚完全抬离垫面约一拳高（不靠支撑腿）。\n"
+                    f"2. 达到 {target_dur} 秒上限或对侧脚落地触地时将自动结束本试次（请勿无故手动提前结束，否则标为未测满）。"
                 )
             self.description_text.insert("1.0", f"{sls_guide}\n{ad.facing_tip}")
         else:
@@ -944,23 +1087,35 @@ class DetectionWizardDialog:
         self.safety_label.config(text=f"⚠️ {ad.safety_tip}")
 
         self.elapsed_label.config(text="00:00")
-        self.remaining_label.config(text=f"{ad.target_duration_sec // 60:02d}:{ad.target_duration_sec % 60:02d}")
-        self.time_progress["maximum"] = max(1, ad.target_duration_sec)
+        self.remaining_label.config(text=f"{target_dur // 60:02d}:{target_dur % 60:02d}")
+        self.time_progress["maximum"] = max(1, target_dur)
         self.time_progress["value"] = 0
         self.live_load_label.config(text="实时负荷：--  |  左/右：--")
 
-        is_done = trial["status"] == "completed"
-        is_skipped = trial["status"] == "skipped"
-        quiet_done = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
-        any_action_done = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+        st = trial["status"]
+        is_done = st in SCORABLE_STATUSES
+        is_resolved = st in RESOLVED_STATUSES
+        quiet_done = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] in SCORABLE_STATUSES for t in self.trials)
+        any_action_done = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] in SCORABLE_STATUSES for t in self.trials)
 
-        if is_done:
+        if st == STATUS_COMPLETED:
             self.status_label.config(text="✅ 本试次已完成", fg="#28a745")
             summary = (trial.get("trial_metrics") or {}).get("summary_text") or trial.get("notes") or "已保存采集数据"
             self.data_info_label.config(text=f"✅ {summary}")
-        elif is_skipped:
-            self.status_label.config(text="⏭️ 已跳过此试次", fg="#64748b")
-            self.data_info_label.config(text="⏭️ 此项已跳过（整项动作跳过时对应部位记 0 分）")
+        elif st == STATUS_ATTEMPTED_INCOMPLETE:
+            self.status_label.config(text="🟡 尝试未完成（按实测计分）", fg="#d48806")
+            summary = (trial.get("trial_metrics") or {}).get("summary_text") or trial.get("notes") or "已按实际结果记录"
+            self.data_info_label.config(text=f"🟡 {summary}")
+        elif st == STATUS_NOT_APPLICABLE:
+            self.status_label.config(text="➖ 本项不适用（不计分）", fg="#546e7a")
+            self.data_info_label.config(text="➖ 分型或医嘱规定不做，报告显示“不适用”且不计分")
+        elif st == STATUS_INVALID:
+            self.status_label.config(text="❌ 采集无效（不计分，建议重测）", fg="#b71c1c")
+            summary = (trial.get("trial_metrics") or {}).get("qc_reason") or trial.get("notes") or "信号/识别无效"
+            self.data_info_label.config(text=f"❌ {summary}")
+        elif st == STATUS_SKIPPED:
+            self.status_label.config(text="⏭️ 已跳过（未评估，不计分）", fg="#64748b")
+            self.data_info_label.config(text=f"⏭️ {trial.get('notes') or '已跳过'}（必做项跳过将导致报告显示“评估不完整”）")
         else:
             self.status_label.config(text="⏸️ 等待开始", fg="#1976d2")
             self.data_info_label.config(text="📊 等待开始采集（完成后自动执行本地信号质检）")
@@ -968,14 +1123,13 @@ class DetectionWizardDialog:
         self.prev_btn.config(state="normal" if self.current_idx > 0 else "disabled")
         self.next_btn.config(state="normal" if self.current_idx < self.total_trials - 1 else "disabled")
         self.skip_btn.config(state="disabled" if (ad.is_mandatory or is_done) else "normal")
-        self.retry_btn.config(state="normal" if (is_done or is_skipped) else "disabled")
+        self.retry_btn.config(state="normal" if is_resolved else "disabled")
         self.start_btn.config(
-            text="✅ 已完成" if is_done else "🚀 开始采集",
-            state="normal" if (configured and not is_done) else "disabled",
+            text="✅ 已完成" if is_done else ("➖ 不适用" if st == STATUS_NOT_APPLICABLE else "🚀 开始采集"),
+            state="normal" if (configured and not is_done and st != STATUS_NOT_APPLICABLE) else "disabled",
         )
         self.finish_btn.config(state="disabled")
-        self._set_trial_options_locked(is_done or self.is_running or self._waiting_device or self._finishing)
-        # 只要静立称重完成且至少完成了 1 个动作试次，即可随时结束评估出 PDF 报告
+        self._set_trial_options_locked(is_done or st == STATUS_NOT_APPLICABLE or self.is_running or self._waiting_device or self._finishing)
         self.complete_session_btn.config(state="normal" if (quiet_done and any_action_done) else "disabled")
 
     def _get_mat_profile(self) -> MatHardwareProfile:
@@ -985,26 +1139,73 @@ class DetectionWizardDialog:
 
     def update_live_heatmap(self, matrix_2d: Optional[np.ndarray], stats: Optional[Dict[str, Any]] = None):
         """接收主界面实时传感帧并刷新向导内嵌热力图（纯 NumPy+Pillow，约 1.5ms/帧，不阻塞采集）。"""
-        if not self.dialog or not self.dialog.winfo_exists() or not hasattr(self, "live_heatmap"):
+        if (
+            not self.dialog
+            or not self.dialog.winfo_exists()
+            or not hasattr(self, "live_heatmap")
+            or not self.hm_conn_badge.winfo_exists()
+            or not self.hm_stats_label.winfo_exists()
+        ):
             return
-        connected = self._ready_interface() is not None
-        self.live_heatmap.set_connection_state(connected)
-        if connected:
-            self.hm_conn_badge.config(text="● 实时在线", fg="#28a745")
-        else:
-            self.hm_conn_badge.config(text="○ 未连接", fg="#90a4ae")
-            self.hm_stats_label.config(text="峰值: 0  |  总负荷: 0  |  左/右: 0% / 0%  |  触点: 0")
-            return
-        if matrix_2d is not None:
-            self.live_heatmap.update_data(matrix_2d, stats)
-        if stats:
-            self.hm_stats_label.config(
-                text=(
-                    f"峰值: {stats.get('max_value', 0)}  |  总负荷: {stats.get('sum_value', 0)}  |  "
-                    f"左/右: {stats.get('left_ratio', 0.0):.0f}% / {stats.get('right_ratio', 0.0):.0f}%  |  "
-                    f"触点: {stats.get('nonzero_count', 0)}"
+        try:
+            connected = self._ready_interface() is not None
+            self.live_heatmap.set_connection_state(connected)
+            if connected:
+                self.hm_conn_badge.config(text="● 实时在线", fg="#28a745")
+            else:
+                self.hm_conn_badge.config(text="○ 未连接", fg="#90a4ae")
+                self.hm_stats_label.config(text="峰值: 0  |  总负荷: 0  |  左/右: 0% / 0%  |  触点: 0")
+                return
+            if matrix_2d is not None:
+                self._latest_live_matrix = matrix_2d.copy()
+                disp_mat = matrix_2d
+                if self._tare_matrix is not None and matrix_2d.shape == self._tare_matrix.shape:
+                    disp_mat = np.maximum(0, matrix_2d.astype(np.int16) - self._tare_matrix).astype(np.uint8)
+                    self._latest_live_load = float(disp_mat.sum())
+                    disp_stats = dict(stats or {})
+                    disp_stats["max_value"] = int(disp_mat.max())
+                    disp_stats["sum_value"] = int(disp_mat.sum())
+                    disp_stats["nonzero_count"] = int(np.count_nonzero(disp_mat > 2))
+                    stats = disp_stats
+                else:
+                    self._latest_live_load = float(matrix_2d.sum())
+                self.live_heatmap.update_data(disp_mat, stats)
+            if stats:
+                self.hm_stats_label.config(
+                    text=(
+                        f"峰值: {stats.get('max_value', 0)}  |  总负荷: {stats.get('sum_value', 0)}  |  "
+                        f"左/右: {stats.get('left_ratio', 0.0):.0f}% / {stats.get('right_ratio', 0.0):.0f}%  |  "
+                        f"触点: {stats.get('nonzero_count', 0)}"
+                    )
                 )
-            )
+        except tk.TclError:
+            return
+
+    def _tare_empty_mat(self):
+        """N6：空垫一键调零，采集当前空垫漂移矩阵并在后续所有试次中实时扣除。"""
+        if self.is_running:
+            messagebox.showwarning("正在采集中", "请先结束当前试次后再执行空垫调零。", parent=self.dialog)
+            return
+        if self._latest_live_matrix is None:
+            if self._tare_matrix is not None:
+                self._tare_matrix = None
+                self.tare_btn.config(text="⚖ 空垫调零")
+                self.data_info_label.config(text="ℹ️ 已清除空垫调零偏置。")
+            else:
+                messagebox.showinfo("提示", "尚未收到实时压力帧，请先确认传感垫在线且无人站在垫上。", parent=self.dialog)
+            return
+        raw_sum = float(self._latest_live_matrix.sum())
+        if raw_sum > 800.0:
+            if not messagebox.askyesno(
+                "检测到垫面有较大压力",
+                f"当前垫面读数总和为 {raw_sum:.0f}（疑似有人或椅脚压在垫上）。\n\n"
+                "空垫调零须在无人站在传感垫上时执行。确定仍要将当前读数设为零点吗？",
+                parent=self.dialog,
+            ):
+                return
+        self._tare_matrix = self._latest_live_matrix.astype(np.int16).copy()
+        self.tare_btn.config(text="✅ 已调零")
+        self.data_info_label.config(text=f"✅ 空垫调零完成（已扣除零点漂移总和 {raw_sum:.0f}），后续采集将自动生效。")
 
     def _is_mat_configured(self) -> bool:
         return bool(self.main_ui and self.main_ui.device_manager.get_current_device_info())
@@ -1028,9 +1229,13 @@ class DetectionWizardDialog:
 
     def _schedule(self, delay_ms: int, fn):
         self._cancel_callback()
+        if not self.dialog or not self.dialog.winfo_exists():
+            return
 
         def _run():
             self._callback = None
+            if not self.dialog or not self.dialog.winfo_exists():
+                return
             fn()
 
         self._callback = self.dialog.after(delay_ms, _run)
@@ -1038,15 +1243,20 @@ class DetectionWizardDialog:
     def _cancel_rest_timer(self):
         if self._rest_callback is not None:
             try:
-                self.dialog.after_cancel(self._rest_callback)
+                if self.dialog and self.dialog.winfo_exists():
+                    self.dialog.after_cancel(self._rest_callback)
             except Exception:
                 pass
             self._rest_callback = None
         self._rest_remaining = 0
-        self.rest_frame.pack_forget()
+        try:
+            if hasattr(self, "rest_frame") and self.rest_frame.winfo_exists():
+                self.rest_frame.pack_forget()
+        except tk.TclError:
+            pass
 
     def _start_rest_timer(self, seconds: int):
-        if seconds <= 0:
+        if seconds <= 0 or not self.dialog or not self.dialog.winfo_exists():
             return
         self._cancel_rest_timer()
         self._rest_remaining = int(seconds)
@@ -1054,12 +1264,23 @@ class DetectionWizardDialog:
         self._tick_rest()
 
     def _tick_rest(self):
+        if not self.dialog or not self.dialog.winfo_exists():
+            self._rest_callback = None
+            return
         if self._rest_remaining <= 0:
             self._cancel_rest_timer()
-            self.status_label.config(text="✅ 休息结束，可开始下一遍采集", fg="#28a745")
+            try:
+                if self.status_label.winfo_exists():
+                    self.status_label.config(text="✅ 休息结束，可开始下一遍采集", fg="#28a745")
+            except tk.TclError:
+                pass
             return
         m, s = divmod(self._rest_remaining, 60)
-        self.rest_label.config(text=f"⏳ 遍/组间休息倒计时：{m:02d}:{s:02d}（让受试者充分恢复，也可点击右侧跳过）")
+        try:
+            if self.rest_label.winfo_exists():
+                self.rest_label.config(text=f"⏳ 遍/组间休息倒计时：{m:02d}:{s:02d}（让受试者充分恢复，也可点击右侧跳过）")
+        except tk.TclError:
+            return
         self._rest_remaining -= 1
         self._rest_callback = self.dialog.after(1000, self._tick_rest)
 
@@ -1072,19 +1293,31 @@ class DetectionWizardDialog:
             self.status_label.config(text="⏳ 正在完成上一项保存或设备连接，请稍候 1 秒后再点开始...", fg="#d48806")
             return
         trial = self._current_trial()
-        if trial["status"] == "completed":
+        if trial["status"] in SCORABLE_STATUSES or trial["status"] == STATUS_NOT_APPLICABLE:
             return
         # 强制先完成静立称重
         if trial["action_code"] != ACTION_QUIET_STAND:
-            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] in SCORABLE_STATUSES for t in self.trials)
             if not quiet_ok:
-                messagebox.showwarning("请先完成静立称重", "准备 0（静立称重）为体重基准必做项，请先完成第 1 步静立称重。", parent=self.dialog)
+                messagebox.showwarning("请先完成静立称重", "基准标定（静立称重）为必做项，请先完成第 1 步静立称重。", parent=self.dialog)
                 self.current_idx = 0
                 self.update_trial_view()
                 return
 
         if not self._is_mat_configured():
             messagebox.showwarning("设备未配置", "请先在主界面配置足底压力传感垫。", parent=self.dialog)
+            return
+
+        # N3：坐站起立开始前严格检测坐姿（足底负荷须低于阈值才允许开始计时），杜绝把初始站姿误计为第 1 次起立
+        base_load = float(self.session_info.get("baseline_total_load") or 0.0)
+        if trial["action_code"] == ACTION_SIT_TO_STAND and base_load > 50.0 and self._latest_live_load >= base_load * 0.55:
+            messagebox.showwarning(
+                "请先坐稳再开始（坐姿检测）",
+                f"当前垫面负荷约占静立基准 {self._latest_live_load / base_load * 100.0:.0f}%（未标定），检测到受试者尚处于站姿。\n\n"
+                "坐站起立必须从坐姿开始计时（系统将在第 5 次站直后自动结束）。\n"
+                "请受试者平稳坐回椅子上（待垫面负荷降至 50% 以下），再点击【开始采集】。",
+                parent=self.dialog,
+            )
             return
 
         self._cancel_rest_timer()
@@ -1145,12 +1378,17 @@ class DetectionWizardDialog:
                 trial["id"], "in_progress",
                 support_mode=support_mode, facing=facing, start_time=now.isoformat(),
             )
+            base_meta = self.session_info.get("baseline_meta") or {}
+            same_hint = base_meta.get("split_col") if base_meta.get("facing") == facing else None
             self.recorder = TrialRecorder(
                 path=path,
                 interface=interface,
                 device_info=dev_info,
                 trial_meta=trial_meta,
                 baseline_load=float(self.session_info.get("baseline_total_load") or 0.0),
+                tare_matrix=self._tare_matrix,
+                hint_split_col=same_hint,
+                target_reps=int(trial.get("target_reps") or 0),
             )
             self.recorder.start()
         except Exception as exc:
@@ -1178,7 +1416,7 @@ class DetectionWizardDialog:
 
     def _timer_tick(self):
         rec = self.recorder
-        if not self.is_running or rec is None:
+        if not self.is_running or rec is None or not self.dialog or not self.dialog.winfo_exists():
             return
         if self._device_lost():
             rec.error = rec.error or "传感垫连接已中断，请检查连接后重测本试次"
@@ -1188,20 +1426,21 @@ class DetectionWizardDialog:
 
         trial = self._current_trial()
         ad = ACTION_DEFINITIONS[trial["action_code"]]
+        target_dur = self._trial_duration_sec(trial)
         elapsed = max(0.0, time.monotonic() - rec.started_monotonic)
         elapsed_i = int(elapsed)
-        remaining = max(0, ad.target_duration_sec - elapsed_i)
+        remaining = max(0, target_dur - elapsed_i)
 
         snap = rec.get_live_snapshot()
         self.elapsed_label.config(text=f"{elapsed_i // 60:02d}:{elapsed_i % 60:02d}")
         self.remaining_label.config(text=f"{remaining // 60:02d}:{remaining % 60:02d}")
-        self.time_progress["value"] = min(ad.target_duration_sec, elapsed)
+        self.time_progress["value"] = min(target_dur, elapsed)
 
         base_load = float(self.session_info.get("baseline_total_load") or 0.0)
         if base_load > 50:
             pct_bw = snap["total_load"] / base_load * 100.0
             self.live_load_label.config(
-                text=f"负荷：{pct_bw:.0f}% 体重  |  左 {snap['left_ratio']:.0f}% / 右 {snap['right_ratio']:.0f}%  |  {snap['rows']} 帧"
+                text=f"负荷：{pct_bw:.0f}% 相对基准（未标定）  |  左 {snap['left_ratio']:.0f}% / 右 {snap['right_ratio']:.0f}%  |  {snap['rows']} 帧"
             )
         else:
             self.live_load_label.config(
@@ -1256,30 +1495,63 @@ class DetectionWizardDialog:
                 rec.started_monotonic += (time.monotonic() - pause_start)
                 rec.paused.clear()
 
-        # ---- 单腿站立实时提示（仅实时展示保持时长，绝不因触地自动停表）----
+        # ---- 动作专项实时提示（N2 单腿左右告警 / N3 坐站满 5 次自动结束 / N8 提踵满 10 次提示停止）----
         if trial["action_code"] == ACTION_SINGLE_LEG:
             sup_cn = "左脚" if trial.get("side") == SIDE_LEFT else "右脚"
             lift_cn = "右脚" if trial.get("side") == SIDE_LEFT else "左脚"
             best_s = float(snap.get("sls_best_hold_sec") or 0.0)
-            if snap["sls_lifted"]:
+            if snap.get("sls_wrong_side"):
+                det_cn = "左脚" if snap.get("sls_detected_side") == SIDE_LEFT else "右脚"
                 self.status_label.config(
-                    text=f"🟢 {sup_cn}单腿保持中（{lift_cn}已离地）：{snap['sls_hold_sec']:.1f} 秒（本次最长 {best_s:.1f}s）",
-                    fg="#28a745",
+                    text=f"⚠️ 检测到【{det_cn}】承重！本试次要求【{sup_cn}支撑、抬起{lift_cn}】，请核对是否抬错脚！",
+                    fg="#c62828",
                 )
-            elif snap.get("sls_touchdowns", 0) > 0:
+            elif snap.get("sls_auto_touchdown"):
+                # N5：单腿站立在对侧脚触地落地时自动结束本试次（避免误测或手动提前截断）
                 self.status_label.config(
-                    text=f"🟡 {lift_cn}已触地（本次最长 {best_s:.1f}s）— 可重新抬起{lift_cn}，或点【✅ 完成本试次】结束",
+                    text=f"🟡 {lift_cn}已落地触地（本次保持 {best_s:.1f}s），自动结束本试次...",
                     fg="#d48806",
+                )
+                self.finish_current_trial(automatic=True)
+                return
+            elif snap["sls_lifted"]:
+                self.status_label.config(
+                    text=f"🟢 {sup_cn}单腿保持中（{lift_cn}已离地）：{snap['sls_hold_sec']:.1f} 秒（上限 {target_dur}s）",
+                    fg="#28a745",
                 )
             else:
                 self.status_label.config(
-                    text=f"🔴 请【{sup_cn}踩稳】，抬起【{lift_cn}】离开垫面（{ad.target_duration_sec}s 自动结束，触地不中断）...",
+                    text=f"🔴 请【{sup_cn}踩稳】，抬起【{lift_cn}】离开垫面（满 {target_dur}s 或落地触地自动结束）...",
                     fg="#d32f2f",
+                )
+        elif trial["action_code"] == ACTION_SIT_TO_STAND:
+            tgt_r = int(trial.get("target_reps") or 5)
+            cur_r = int(snap.get("sts_live_reps") or 0)
+            if snap.get("sts_auto_done"):
+                self.status_label.config(text=f"✅ 已完成 {tgt_r}/{tgt_r} 次坐站，自动结束本遍...", fg="#28a745")
+                self.finish_current_trial(automatic=True)
+                return
+            self.status_label.config(
+                text=f"🔴 坐站起立采集中：已识别 {cur_r}/{tgt_r} 次站直（满 {tgt_r} 次将自动结束）",
+                fg="#1976d2" if cur_r > 0 else "#d32f2f",
+            )
+        elif trial["action_code"] == ACTION_HEEL_RAISE:
+            tgt_r = int(trial.get("target_reps") or 10)
+            cur_r = int(snap.get("hr_live_reps") or 0)
+            if cur_r >= tgt_r:
+                self.status_label.config(
+                    text=f"✅ 已完成 {cur_r}/{tgt_r} 次提踵！请提示受试者停止并点击【✅ 完成本试次】",
+                    fg="#28a745",
+                )
+            else:
+                self.status_label.config(
+                    text=f"🔴 提踵采集中：已识别 {cur_r}/{tgt_r} 次（满 {tgt_r} 次后停止）",
+                    fg="#1976d2" if cur_r > 0 else "#d32f2f",
                 )
 
         if remaining == 0 and ad.auto_finish_on_time:
             self.finish_current_trial(automatic=True)
-        elif elapsed >= ad.target_duration_sec:
+        elif elapsed >= target_dur:
             self.finish_current_trial(automatic=True)
         else:
             self._schedule(200, self._timer_tick)
@@ -1333,6 +1605,7 @@ class DetectionWizardDialog:
                 else None
             )
             assisted = bool(self.assisted_var.get()) if trial["action_code"] == ACTION_QUIET_STAND else False
+            baseline_assisted = bool(self.session_info.get("baseline_assisted", False))
             self._finishing = True
 
             def _apply_metrics(metrics: Dict[str, Any]):
@@ -1341,10 +1614,10 @@ class DetectionWizardDialog:
                     return
                 if trial["action_code"] == ACTION_QUIET_STAND:
                     if not metrics.get("valid"):
-                        self.db.update_trial(trial["id"], "pending")
+                        self.db.update_trial(trial["id"], STATUS_PENDING)
                         self.trials = self.db.get_session_trials(self.session_info["id"])
                         self.update_trial_view()
-                        messagebox.showwarning("静立称重无效", metrics.get("summary_text", "未检测到有效双足站立负荷，请重测。"), parent=self.dialog)
+                        messagebox.showwarning("静立称重标定异常", metrics.get("summary_text", "未检测到有效双足站立负荷，请重测。"), parent=self.dialog)
                         return
                     self.db.update_session_baseline(
                         self.session_info["id"],
@@ -1358,17 +1631,42 @@ class DetectionWizardDialog:
                         },
                     )
                     self.session_info = self.db.get_session_by_id(self.session_info["id"]) or self.session_info
+                    final_status = STATUS_COMPLETED
+                else:
+                    sugg = str(metrics.get("suggested_status") or STATUS_COMPLETED)
+                    need_confirm = bool(metrics.get("needs_operator_confirm"))
+                    if sugg == STATUS_INVALID or need_confirm:
+                        qc_msg = metrics.get("qc_reason") or metrics.get("summary_text") or "未识别到完整有效动作"
+                        choice = messagebox.askyesnocancel(
+                            "现场质控提示（D4/D5）",
+                            f"【{trial['label']}】质检提醒：\n{qc_msg}\n\n"
+                            "【是】立即重测本试次（推荐，排查站位/识别问题）；\n"
+                            "【否】受试者已尽力尝试但能力不足 → 标记为【尝试未完成】（计分）；\n"
+                            "【取消】保留数据但标记为【采集无效】（不计分，不参与综合评分）。",
+                            parent=self.dialog,
+                        )
+                        if choice is True:
+                            self.db.update_trial(trial["id"], STATUS_PENDING, notes="质控提醒后重测")
+                            self.trials = self.db.get_session_trials(self.session_info["id"])
+                            self.update_trial_view()
+                            return
+                        if choice is False:
+                            final_status = STATUS_ATTEMPTED_INCOMPLETE
+                        else:
+                            final_status = STATUS_INVALID
+                    else:
+                        final_status = sugg if sugg in (STATUS_COMPLETED, STATUS_ATTEMPTED_INCOMPLETE) else STATUS_COMPLETED
 
                 notes = f"已保存 {rec.rows} 帧 ({rec.duration_sec:.1f}s) | {metrics.get('summary_text', '')}"
                 self.db.update_trial(
                     trial["id"],
-                    "completed",
+                    final_status,
                     support_mode=rec.trial_meta["support_mode"],
                     facing=rec.trial_meta["facing"],
                     data_file_path=str(rec.path),
                     frame_count=rec.rows,
                     duration_sec=rec.duration_sec,
-                    sample_rate_hz=rec.profile.expected_fps,
+                    sample_rate_hz=float(metrics.get("sample_rate_hz") or rec.profile.expected_fps),
                     trial_metrics=metrics,
                     end_time=datetime.now().isoformat(),
                     notes=notes,
@@ -1376,29 +1674,39 @@ class DetectionWizardDialog:
                 self.trials = self.db.get_session_trials(self.session_info["id"])
                 self.update_trial_view()
 
-                # 自动推进逻辑：单腿站立若保持过短(<2.0s，疑似误触/刚上垫落脚)则停留本步提醒重测或手动下一项，绝不悄悄跳过左脚
+                # 查找下一个待采集（非不适用）的试次
+                next_pending_idx = next(
+                    (i for i in range(self.current_idx + 1, self.total_trials) if self.trials[i]["status"] != STATUS_NOT_APPLICABLE),
+                    None,
+                )
                 rest_sec = int(trial.get("rest_after_sec") or 0)
-                if self.current_idx < self.total_trials - 1:
-                    next_trial = self.trials[self.current_idx + 1]
+                if next_pending_idx is not None and final_status in SCORABLE_STATUSES:
+                    next_trial = self.trials[next_pending_idx]
                     is_short_sls = (
                         trial["action_code"] == ACTION_SINGLE_LEG
-                        and float(metrics.get("hold_time_sec") or 0.0) < 2.0
+                        and (float(metrics.get("hold_time_sec") or 0.0) < 2.0 or bool(metrics.get("truncated_early")))
                     )
                     if is_short_sls:
                         sup_cn = "左脚" if trial.get("side") == SIDE_LEFT else "右脚"
                         hold_s = float(metrics.get("hold_time_sec") or 0.0)
-                        self.status_label.config(
-                            text=f"⚠️ {sup_cn}单腿仅保持 {hold_s:.1f}s（可点【🔄 重测此项】重测，或点【下一项 ▶️】继续）",
-                            fg="#d48806",
-                        )
+                        if metrics.get("truncated_early"):
+                            self.status_label.config(
+                                text=f"⚠️ {sup_cn}单腿于 {hold_s:.1f}s 手动提前终止（未满 {target_dur}s 上限，报告将标为未测满，建议【🔄 重测此项】）",
+                                fg="#d48806",
+                            )
+                        else:
+                            self.status_label.config(
+                                text=f"⚠️ {sup_cn}单腿保持 {hold_s:.1f}s（可点【🔄 重测此项】重测，或点【下一项 ▶️】继续）",
+                                fg="#d48806",
+                            )
                     elif rest_sec > 0 and next_trial["action_code"] == trial["action_code"]:
-                        self.current_idx += 1
+                        self.current_idx = next_pending_idx
                         self.update_trial_view()
                         self._start_rest_timer(rest_sec)
                     elif automatic:
                         def _advance_with_banner():
-                            prev_label = trial["label"]
-                            self.next_trial()
+                            self.current_idx = next_pending_idx
+                            self.update_trial_view()
                             if self.dialog and self.dialog.winfo_exists():
                                 cur_t = self._current_trial()
                                 self.status_label.config(
@@ -1406,13 +1714,14 @@ class DetectionWizardDialog:
                                     fg="#1976d2",
                                 )
                         self._schedule(1200, _advance_with_banner)
-                else:
-                    if messagebox.askyesno("全部试次完成", "所有评估试次已完成！是否立即结束评估并生成 PDF 报告？", parent=self.dialog):
+                elif next_pending_idx is None:
+                    if messagebox.askyesno("全部适用试次已处理", "全部适用评估试次已完成！是否立即结束评估并生成 PDF 报告？", parent=self.dialog):
                         self.finish_assessment_now()
 
-            # 在后台线程解析 CSV 并执行本地信号质检，主线程轻量轮询收结果（严禁子线程调用 Tk .after）
             qc_done = threading.Event()
             qc_holder: Dict[str, Any] = {"metrics": None}
+            target_dur = self._trial_duration_sec(trial)
+            target_reps = int(trial.get("target_reps") or 0) or None
 
             def _qc_worker():
                 try:
@@ -1423,9 +1732,13 @@ class DetectionWizardDialog:
                         side=trial["side"],
                         assisted=assisted,
                         hint_split_col=same_facing_hint,
+                        baseline_assisted=baseline_assisted,
+                        target_reps=target_reps,
+                        target_duration=float(target_dur),
+                        support_mode=rec.trial_meta["support_mode"],
                     )
                 except Exception as exc:
-                    res = {"valid": False, "summary_text": f"质检解析异常：{exc}"}
+                    res = {"valid": False, "suggested_status": STATUS_INVALID, "summary_text": f"质检解析异常：{exc}"}
                 qc_holder["metrics"] = res
                 qc_done.set()
 
@@ -1479,41 +1792,70 @@ class DetectionWizardDialog:
         trial = self._current_trial()
         ad = ACTION_DEFINITIONS[trial["action_code"]]
         if ad.is_mandatory:
-            messagebox.showinfo("必做项", "静立称重为必做项，不可跳过。", parent=self.dialog)
+            messagebox.showinfo("必做项", "静立称重为基准标定必做项，不可跳过。", parent=self.dialog)
             return
 
-        def _do_skip():
-            self.db.update_trial(trial["id"], "skipped", notes="操作员手动跳过")
+        choice = messagebox.askyesnocancel(
+            "选择未执行状态（C1 五态规则）",
+            f"请选择【{trial['label']}】的标记方式：\n\n"
+            "【是】跳过（因身体不适、拒绝等原因未执行；不计分，报告将提示评估不完整）；\n"
+            "【否】设为不适用（分型或医嘱规定不做；不计分，不影响其余适用项综合评分）；\n"
+            "【取消】返回当前试次。",
+            parent=self.dialog,
+        )
+        if choice is None:
+            return
+
+        def _do_mark():
+            if choice is True:
+                reason = simpledialog.askstring("跳过原因（可选）", "可填写跳过原因（如身体不适/拒绝/疲劳）：", parent=self.dialog)
+                note = f"跳过：{reason.strip()}" if (reason and reason.strip()) else "操作员手动跳过"
+                self.db.update_trial(trial["id"], STATUS_SKIPPED, notes=note)
+            else:
+                self.db.update_trial(trial["id"], STATUS_NOT_APPLICABLE, is_applicable=False, notes="分型/医嘱设为不适用")
             self.trials = self.db.get_session_trials(self.session_info["id"])
             if self.current_idx < self.total_trials - 1:
                 self.current_idx += 1
             self.update_trial_view()
 
-        self._leave_trial(_do_skip)
+        self._leave_trial(_do_mark)
 
     def retry_current_trial(self):
         trial = self._current_trial()
-        if not messagebox.askyesno("重测确认", f"确定清除并重新采集【{trial['label']}】吗？", parent=self.dialog):
+        msg = (
+            f"确定解除【{trial['label']}】的“不适用”状态并启用采集吗？"
+            if trial["status"] == STATUS_NOT_APPLICABLE
+            else f"确定清除并重新采集【{trial['label']}】吗？"
+        )
+        if not messagebox.askyesno("重测 / 启用确认", msg, parent=self.dialog):
             return
 
         def _do_retry():
-            self.db.update_trial(trial["id"], "pending", notes="")
+            self.db.update_trial(trial["id"], STATUS_PENDING, is_applicable=True, notes="")
             self.trials = self.db.get_session_trials(self.session_info["id"])
             self.update_trial_view()
 
         self._leave_trial(_do_retry)
 
     def finish_assessment_now(self):
-        """完成评估：将剩余未做的可选/跳过试次标记为 skipped，并关闭向导进入 PDF 报告生成。"""
+        """完成评估：将剩余未做的适用试次标记为 skipped，并关闭向导进入 PDF 报告生成。"""
         def _finish():
-            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
-            any_act = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] == "completed" for t in self.trials)
+            quiet_ok = any(t["action_code"] == ACTION_QUIET_STAND and t["status"] in SCORABLE_STATUSES for t in self.trials)
+            any_act = any(t["action_code"] != ACTION_QUIET_STAND and t["status"] in SCORABLE_STATUSES for t in self.trials)
             if not quiet_ok or not any_act:
                 messagebox.showwarning("数据不足", "请至少完成【静立称重】和任意 1 个评估动作后再结束评估。", parent=self.dialog)
                 return
-            for t in self.trials:
-                if t["status"] in ("pending", "in_progress"):
-                    self.db.update_trial(t["id"], "skipped", notes="提前结束评估未执行")
+            remaining_pending = [t for t in self.trials if t["status"] in (STATUS_PENDING, "in_progress")]
+            if remaining_pending:
+                if not messagebox.askyesno(
+                    "存在未完成试次",
+                    f"尚有 {len(remaining_pending)} 个适用试次未执行。提前结束将把剩余项标记为【跳过（未评估）】，"
+                    "若必做动作未全部有效，报告将显示“评估不完整，未出具综合评分”。\n\n确定立即结束吗？",
+                    parent=self.dialog,
+                ):
+                    return
+                for t in remaining_pending:
+                    self.db.update_trial(t["id"], STATUS_SKIPPED, notes="提前结束评估未执行")
             self.db.update_session_status(self.session_info["id"], "completed")
             self.completed_session = True
             self.dialog.destroy()

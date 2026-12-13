@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-V2.0 专业医疗报告可视化引擎（基于真实清洗后的传感垫采集帧离线生成高清 Base64 PNG）：
-  1. 足底压力分布热力图组（全垫双足分布 + 左脚/右脚高密放大三区压力图 + 前掌/中足/后跟实测特征）
-  2. 静立与单腿站立 COP（压力中心）晃动轨迹图（带 95% 稳定椭圆包络、路径长 mm 与面积 mm²）
-  3. 动作生物力学过程波形图（坐站起立负荷周期 + 提踵前掌/后跟分离 + 原地踏步左右交替节律）
+V2.0 报告离线可视化引擎（基于真实清洗后的传感垫采集帧离线生成高清 Base64 PNG）：
+  1. 足底压力分布热力图组：
+     - D7 统一使用 select_quiet_stand_stable_slice 平稳时间窗，全报告静立左右负重比例 100% 一致
+     - D9 色标标注“相对压力（未标定）”（加载压力标定曲线后显示 kPa）
+     - E2 删除扁平足/足弓塌陷等诊断性语言，只客观陈述三区占比并按统一 5% 阈值判定对称性
+  2. 静立与单腿站立 COP 轨迹图（仅作辅助参考）：
+     - D6 单腿站立仅截取抬脚后 0.5s 至落地前 0.2s 的稳定单脚支撑段绘制
+  3. E3 & D3 分动作完整波形图组（每个已完成动作各出独立一张完整时间轴高清波形图）：
+     - 坐站起立：总负荷曲线（%体重），标出每次起立波峰
+     - 提踵：前脚掌与后脚跟负荷分离曲线，标出足跟离地到位点
+     - 单腿站立（左/右）：左/右脚负荷曲线，绿色高亮阴影标出计时起止段
+     - 原地踏步：完整实测时长左右脚交替负荷曲线（取消原 15 秒截断）
 """
 
 from __future__ import annotations
@@ -27,25 +35,29 @@ from assessment_protocol import (
     ACTION_SINGLE_LEG,
     ACTION_SIT_TO_STAND,
     ACTION_STEPPING,
+    SCORABLE_STATUSES,
     SIDE_LEFT,
     SIDE_RIGHT,
 )
+from assessment_engine.analyzers import SLS_LIFT_OFF_THR, SLS_TOUCHDOWN_THR
 from assessment_engine.preprocessor import (
     TrialRecording,
     clean_trial_recording,
     compute_forefoot_heel_series,
     compute_left_right_series,
-    find_left_right_split_col,
+    extract_single_leg_support_series,
     load_trial_csv,
+    select_quiet_stand_stable_slice,
 )
-from mat_profile import FACING_AWAY_CHAIR, upsample_and_gaussian_smooth_2d
+from mat_profile import DEFAULT_MAT_PROFILE, FACING_AWAY_CHAIR, upsample_and_gaussian_smooth_2d
 
 matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "SimSun", "DejaVu Sans"]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
+ZONE_SYMMETRY_DIFF_THR = 5.0  # E2：前后掌/足跟左右分区对称统一阈值（差值 <=5% 为基本对称）
+
 
 def _medical_cmap() -> LinearSegmentedColormap:
-    """医用足底压力方案 A 色阶（冰蓝底 -> 青绿 -> 明黄 -> 橙红 -> 深红）。"""
     stops = [
         (0.000, "#EEF6FF"),
         (0.025, "#CFEAFF"),
@@ -69,7 +81,6 @@ def _fig_to_b64(fig: Figure, dpi: int = 150) -> str:
 
 
 def _smooth_physical(mat: np.ndarray, row_pitch_mm: float, col_pitch_mm: float, px_mm: float = 5.0) -> np.ndarray:
-    """严格保正零振铃物理等比例高清平滑，仅用于报告视觉呈现。"""
     arr = np.asarray(mat, dtype=np.float32)
     if arr.size == 0:
         return arr
@@ -102,9 +113,6 @@ def _load_cleaned_trial(trial: Dict[str, Any], default_rot: int = 0) -> Optional
 
 
 def _compute_single_foot_zones(foot_mat: np.ndarray) -> Tuple[float, float, float, Optional[Tuple[int, int, int, int]]]:
-    """
-    从单脚子矩阵（行 0=脚尖、行末=脚跟）提取前脚掌 / 中足 / 后脚跟压力占比及裁剪框 (r0, r1, c0, c1)。
-    """
     arr = np.asarray(foot_mat, dtype=np.float64)
     tot = float(arr.sum())
     if tot <= 10.0:
@@ -118,11 +126,10 @@ def _compute_single_foot_zones(foot_mat: np.ndarray) -> Tuple[float, float, floa
     sub = arr[r0:r1 + 1, c0:c1 + 1]
     h = sub.shape[0]
     row_sums = sub.sum(axis=1)
-    # 按脚长解剖比例划分：前掌 0~42%、中足/足弓 42~68%、后脚跟 68~100%
     if h >= 3:
         b1 = max(1, int(round(h * 0.42)))
         b2 = max(b1 + 1, int(round(h * 0.68)))
-        b2 = min(b2, h - 1) if h >= 3 else h
+        b2 = min(b2, h - 1)
         fore = float(row_sums[:b1].sum())
         mid = float(row_sums[b1:b2].sum())
         heel = float(row_sums[b2:].sum())
@@ -138,38 +145,44 @@ def _compute_single_foot_zones(foot_mat: np.ndarray) -> Tuple[float, float, floa
     return round(fore / s * 100.0, 1), round(mid / s * 100.0, 1), round(heel / s * 100.0, 1), (r0, r1, c0, c1)
 
 
-def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _render_plantar_pressure_panel(
+    rec: TrialRecording,
+    quiet_metrics: Optional[Dict[str, Any]] = None,
+    is_calibrated: bool = False,
+) -> Dict[str, Any]:
     """
-    基于清洗后的真实静立/双足站立压力矩阵，生成：
-      - 3 联高清足底压力热力图（全垫双足分布 + 左脚放大三区 + 右脚放大三区）
-      - 左右前掌 / 中足 / 后跟实测占比与临床文字特征
+    基于与 analyze_quiet_stand 严格一致的平稳时间窗，生成静立足底压力三联热力图与客观文字特征（D7 / D9 / E2）。
     """
     frames = rec.frames_body
-    totals = frames.sum(axis=(1, 2))
-    valid = frames[totals > 50.0]
-    if valid.shape[0] == 0:
+    if frames.shape[0] == 0:
         return {"heatmap_b64": None, "zones": None, "features": []}
 
-    # 取最稳定核心段求平均足底印迹（剔除边缘瞬态）
-    n = valid.shape[0]
-    s0 = int(round(n * 0.15)) if n >= 8 else 0
-    s1 = max(s0 + 1, n - s0) if n >= 8 else n
-    mean_body = valid[s0:s1].mean(axis=0)
-    h, w = mean_body.shape
-    split_col = find_left_right_split_col(valid[s0:s1], lr_pitch_mm=rec.lr_pitch_mm)
+    s, _tot, stable_left, stable_right, split_col = select_quiet_stand_stable_slice(
+        frames, rec.fps, lr_pitch_mm=rec.lr_pitch_mm,
+    )
+    window_frames = frames[s]
+    if window_frames.shape[0] == 0:
+        return {"heatmap_b64": None, "zones": None, "features": []}
 
+    mean_body = window_frames.mean(axis=0)
+    h, w = mean_body.shape
     left_full = mean_body[:, :split_col]
     right_full = mean_body[:, split_col:]
-    l_sum = float(left_full.sum())
-    r_sum = float(right_full.sum())
-    tot_lr = max(l_sum + r_sum, 1e-6)
-    l_pct = round(l_sum / tot_lr * 100.0, 1)
-    r_pct = round(100.0 - l_pct, 1)
+
+    # D7：优先复用 quiet_metrics 中已计算的同一窗口左右比例，保证全报告分毫不差
+    if quiet_metrics and quiet_metrics.get("left_ratio") is not None:
+        l_pct = round(float(quiet_metrics["left_ratio"]), 1)
+        r_pct = round(100.0 - l_pct, 1)
+    else:
+        l_sum = float(np.sum(stable_left[s]))
+        r_sum = float(np.sum(stable_right[s]))
+        tot_lr = max(l_sum + r_sum, 1e-6)
+        l_pct = round(l_sum / tot_lr * 100.0, 1)
+        r_pct = round(100.0 - l_pct, 1)
 
     lf, lm, lh, l_box = _compute_single_foot_zones(left_full)
     rf, rm, rh, r_box = _compute_single_foot_zones(right_full)
 
-    # 裁剪全垫双足有效站立视窗（聚焦主体双足周围 ±180mm，兼顾真实比例与大尺寸清晰度）
     nz_r, nz_c = np.nonzero(mean_body > max(float(mean_body.max()) * 0.05, 2.0))
     pad_r = max(2, int(round(140.0 / max(rec.fwd_pitch_mm, 10.0))))
     pad_c = max(2, int(round(160.0 / max(rec.lr_pitch_mm, 10.0))))
@@ -184,7 +197,6 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
     bilat_h_mm = bilateral_crop.shape[0] * rec.fwd_pitch_mm
     bilat_w_mm = bilateral_crop.shape[1] * rec.lr_pitch_mm
 
-    # 计算总 COP 在裁剪图中的毫米坐标
     rr, cc = np.mgrid[0:bilateral_crop.shape[0], 0:bilateral_crop.shape[1]]
     bc_tot = max(float(bilateral_crop.sum()), 1e-6)
     cop_r_mm = float((rr * bilateral_crop).sum() / bc_tot + 0.5) * rec.fwd_pitch_mm
@@ -193,11 +205,11 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
 
     cmap = _medical_cmap()
     vmax = max(60.0, float(mean_body.max()) * 1.05)
+    cbar_label = "压强 (kPa)" if is_calibrated else "相对压力（未标定）"
 
     fig = Figure(figsize=(7.2, 2.75), dpi=150, facecolor="white")
     gs = fig.add_gridspec(1, 3, width_ratios=[1.55, 1.0, 1.08], wspace=0.22)
 
-    # Panel 1: 双足整体压力分布 + COP
     ax0 = fig.add_subplot(gs[0, 0])
     ax0.imshow(
         bilat_sm, cmap=cmap, vmin=0.0, vmax=vmax,
@@ -206,13 +218,12 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
     if 0.0 < split_x_mm < bilat_w_mm:
         ax0.axvline(split_x_mm, color="#1976d2", linestyle="--", linewidth=1.0, alpha=0.65)
     ax0.scatter([cop_c_mm], [cop_r_mm], s=42, facecolor="#1976d2", edgecolor="#ffffff", linewidth=1.4, zorder=5, label="压力中心 COP")
-    ax0.set_title(f"双足整体压力分布（左 {l_pct:.1f}% / 右 {r_pct:.1f}%）", fontsize=8.8, fontweight="bold", pad=5)
+    ax0.set_title(f"双足静立压力分布（左 {l_pct:.1f}% / 右 {r_pct:.1f}%）", fontsize=8.6, fontweight="bold", pad=5)
     ax0.set_xlabel("左右方向 (mm)", fontsize=7.5)
     ax0.set_ylabel("脚尖 ↑  前后方向 (mm)", fontsize=7.5)
     ax0.tick_params(labelsize=6.8)
     ax0.legend(loc="lower right", fontsize=6.6, framealpha=0.88)
 
-    # Helper: 单脚放大三区热力图
     def _plot_single_foot(ax, side_arr: np.ndarray, box, title: str, f_p: float, m_p: float, h_p: float, add_cbar: bool = False):
         if box is not None:
             r0, r1, c0, c1 = box
@@ -221,7 +232,6 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
             sr0, sr1 = max(0, r0 - pr), min(side_arr.shape[0] - 1, r1 + pr)
             sc0, sc1 = max(0, c0 - pc), min(side_arr.shape[1] - 1, c1 + pc)
             sub = side_arr[sr0:sr1 + 1, sc0:sc1 + 1]
-            # 足部实体在子图中的起止毫米坐标
             foot_y0 = (r0 - sr0) * rec.fwd_pitch_mm
             foot_y1 = (r1 - sr0 + 1) * rec.fwd_pitch_mm
         else:
@@ -234,7 +244,6 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
             sm, cmap=cmap, vmin=0.0, vmax=vmax,
             extent=[0.0, sw_mm, sh_mm, 0.0], aspect="equal", interpolation="bilinear",
         )
-        # 标出前掌 / 中足 / 后跟三区分界虚线与实测占比
         flen = max(foot_y1 - foot_y0, 20.0)
         y_b1 = foot_y0 + flen * 0.42
         y_b2 = foot_y0 + flen * 0.68
@@ -247,7 +256,7 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
                 color="#37474f", bbox=dict(boxstyle="round,pad=0.12", fc="#ffffff", ec="none", alpha=0.75))
         ax.text(tx, foot_y0 + flen * 0.84, f"后跟 {h_p:.0f}%", ha="right", va="center", fontsize=6.6,
                 color="#b71c1c", fontweight="bold", bbox=dict(boxstyle="round,pad=0.12", fc="#ffffff", ec="none", alpha=0.75))
-        ax.set_title(title, fontsize=8.8, fontweight="bold", pad=5)
+        ax.set_title(title, fontsize=8.6, fontweight="bold", pad=5)
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
@@ -255,55 +264,53 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
             sp.set_linewidth(1.0)
         if add_cbar:
             cb = fig.colorbar(im, ax=ax, fraction=0.07, pad=0.04)
-            cb.set_label("ADC 强度", fontsize=7)
+            cb.set_label(cbar_label, fontsize=6.8)
             cb.ax.tick_params(labelsize=6.5)
 
-    _plot_single_foot(fig.add_subplot(gs[0, 1]), left_full, l_box, f"左脚三区压力 ({l_pct:.1f}%)", lf, lm, lh, add_cbar=False)
-    _plot_single_foot(fig.add_subplot(gs[0, 2]), right_full, r_box, f"右脚三区压力 ({r_pct:.1f}%)", rf, rm, rh, add_cbar=True)
+    _plot_single_foot(fig.add_subplot(gs[0, 1]), left_full, l_box, f"左脚三区占比 ({l_pct:.1f}%)", lf, lm, lh, add_cbar=False)
+    _plot_single_foot(fig.add_subplot(gs[0, 2]), right_full, r_box, f"右脚三区占比 ({r_pct:.1f}%)", rf, rm, rh, add_cbar=True)
 
-    fig.subplots_adjust(left=0.07, right=0.93, top=0.88, bottom=0.15)
+    fig.subplots_adjust(left=0.07, right=0.92, top=0.88, bottom=0.15)
     heatmap_b64 = _fig_to_b64(fig)
 
-    # 基于真实实测值生成临床足底三区特征解读（完全替代原 V1 静态硬编码文案）
+    # E2：纯客观陈述各区占比并按统一阈值（差值 <=5% 为基本对称，>5% 指出差值与偏高侧），删除全部诊断性用语
     features: List[Dict[str, str]] = []
-    fore_diff = abs(lf - rf)
-    if fore_diff <= 10.0:
-        fore_desc = f"左前脚掌占比 {lf:.1f}%，右前脚掌占比 {rf:.1f}%，双侧前掌受力分布基本均衡。"
-    elif lf > rf:
-        fore_desc = f"左前脚掌占比 {lf:.1f}% 高于右侧 {rf:.1f}%（差 {fore_diff:.1f}%），提示左侧前掌代偿性承重偏多。"
+    fore_diff = round(abs(lf - rf), 1)
+    if fore_diff <= ZONE_SYMMETRY_DIFF_THR:
+        fore_desc = f"左前脚掌占比 {lf:.1f}%，右前脚掌占比 {rf:.1f}%（左右差 {fore_diff:.1f}%，处于 ≤{ZONE_SYMMETRY_DIFF_THR:.0f}% 对称参考阈值内，分布基本对称）。"
     else:
-        fore_desc = f"右前脚掌占比 {rf:.1f}% 高于左侧 {lf:.1f}%（差 {fore_diff:.1f}%），提示右侧前掌代偿性承重偏多。"
+        hi = "左前脚掌" if lf > rf else "右前脚掌"
+        fore_desc = f"左前脚掌占比 {lf:.1f}%，右前脚掌占比 {rf:.1f}%（左右差 {fore_diff:.1f}%，超出 {ZONE_SYMMETRY_DIFF_THR:.0f}% 对称阈值，{hi}占比偏高）。"
     features.append({"zone": "前脚掌区域", "detail": fore_desc})
 
-    mid_mean = 0.5 * (lm + rm)
-    if mid_mean <= 22.0:
-        mid_desc = f"左中足占比 {lm:.1f}%、右中足占比 {rm:.1f}%（均值 {mid_mean:.1f}%），足弓受力轻、形态完整，无明显扁平足/足弓塌陷征象。"
-    else:
-        mid_desc = f"左中足占比 {lm:.1f}%、右中足占比 {rm:.1f}%（均值 {mid_mean:.1f}%），中足接触负荷偏高，建议结合临床观察足弓支撑与内旋情况。"
-    features.append({"zone": "中足 / 足弓区域", "detail": mid_desc})
+    mid_diff = round(abs(lm - rm), 1)
+    mid_desc = (
+        f"左中足占比 {lm:.1f}%，右中足占比 {rm:.1f}%（左右差 {mid_diff:.1f}%）。"
+        "注：受传感单元物理间距限制，此处仅客观呈现中足区压力占比，不作足弓形态诊断。"
+    )
+    features.append({"zone": "中足区域", "detail": mid_desc})
 
-    heel_diff = abs(lh - rh)
-    if heel_diff <= 10.0:
-        heel_desc = f"左后脚跟占比 {lh:.1f}%，右后脚跟占比 {rh:.1f}%，双侧足跟承重基本对称。"
-    elif lh > rh:
-        heel_desc = f"左后脚跟占比 {lh:.1f}% 高于右侧 {rh:.1f}%，提示静态承重略向左侧后跟偏移。"
+    heel_diff = round(abs(lh - rh), 1)
+    if heel_diff <= ZONE_SYMMETRY_DIFF_THR:
+        heel_desc = f"左后脚跟占比 {lh:.1f}%，右后脚跟占比 {rh:.1f}%（左右差 {heel_diff:.1f}%，处于 ≤{ZONE_SYMMETRY_DIFF_THR:.0f}% 对称参考阈值内，分布基本对称）。"
     else:
-        heel_desc = f"右后脚跟占比 {rh:.1f}% 高于左侧 {lh:.1f}%，提示静态承重略向右侧后跟偏移。"
+        hi = "左后脚跟" if lh > rh else "右后脚跟"
+        heel_desc = f"左后脚跟占比 {lh:.1f}%，右后脚跟占比 {rh:.1f}%（左右差 {heel_diff:.1f}%，超出 {ZONE_SYMMETRY_DIFF_THR:.0f}% 对称阈值，{hi}占比偏高）。"
     features.append({"zone": "后脚跟区域", "detail": heel_desc})
 
-    lr_dev = abs(l_pct - 50.0)
+    lr_dev = round(abs(l_pct - 50.0), 1)
     if lr_dev <= 5.0:
-        sym_desc = f"静立双足总负重左 {l_pct:.1f}% / 右 {r_pct:.1f}%（偏差 {lr_dev:.1f}%），处于正常对称区间（45%~55%）。"
+        sym_desc = f"静立双足总负重左 {l_pct:.1f}% / 右 {r_pct:.1f}%（相对 50% 偏差 {lr_dev:.1f}%），处于 45%–55% 对称参考区间内。"
     else:
         heavier = "左侧" if l_pct > r_pct else "右侧"
-        lighter = "右侧" if l_pct > r_pct else "左侧"
-        sym_desc = f"静立双足总负重左 {l_pct:.1f}% / 右 {r_pct:.1f}%，{heavier}承重偏高，提示{lighter}下肢可能存在保护性减重。"
-    features.append({"zone": "双侧总负重均衡性", "detail": sym_desc})
+        sym_desc = f"静立双足总负重左 {l_pct:.1f}% / 右 {r_pct:.1f}%（相对 50% 偏差 {lr_dev:.1f}%），{heavier}静态承重占比偏高。"
+    features.append({"zone": "双侧总负重比例", "detail": sym_desc})
 
     return {
         "heatmap_b64": heatmap_b64,
         "zones": {
             "left_pct": l_pct, "right_pct": r_pct,
+            "left_ratio": l_pct, "right_ratio": r_pct,
             "left_forefoot": lf, "left_midfoot": lm, "left_heel": lh,
             "right_forefoot": rf, "right_midfoot": rm, "right_heel": rh,
         },
@@ -311,11 +318,28 @@ def _render_plantar_pressure_panel(rec: TrialRecording, baseline_meta: Optional[
     }
 
 
-def _extract_cop_xy_mm(rec: TrialRecording) -> Tuple[np.ndarray, np.ndarray]:
-    """提取相对质心的 COP (x_mm 左右, y_mm 前后) 轨迹序列。"""
+def _extract_cop_xy_mm(
+    rec: TrialRecording,
+    t_start: Optional[float] = None,
+    t_end: Optional[float] = None,
+    trim_steady: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """提取相对质心的 COP (x_mm 左右, y_mm 前后) 轨迹序列；D6 支持截取稳定单腿段（抬脚后0.5s至落地前0.2s）。"""
     frames = rec.frames_body
+    times = rec.times
     totals = frames.sum(axis=(1, 2))
     mask = totals > 60.0
+    if t_start is not None and t_end is not None and t_end > t_start:
+        dur = t_end - t_start
+        if trim_steady and dur > 1.2:
+            lo, hi = t_start + 0.5, t_end - 0.2
+        elif trim_steady and dur > 0.6:
+            lo, hi = t_start + 0.15, t_end - 0.15
+        else:
+            lo, hi = t_start, t_end
+        time_mask = (times >= lo) & (times <= hi)
+        if int(np.sum(mask & time_mask)) >= 3:
+            mask = mask & time_mask
     if int(np.sum(mask)) < 3:
         return np.array([]), np.array([])
     valid = frames[mask]
@@ -326,7 +350,7 @@ def _extract_cop_xy_mm(rec: TrialRecording) -> Tuple[np.ndarray, np.ndarray]:
     r_c = (valid * rows).sum(axis=(1, 2)) / tots
     c_c = (valid * cols).sum(axis=(1, 2)) / tots
     x_mm = (c_c - np.mean(c_c)) * rec.lr_pitch_mm
-    y_mm = (np.mean(r_c) - r_c) * rec.fwd_pitch_mm  # 向上为脚尖前向(+)
+    y_mm = (np.mean(r_c) - r_c) * rec.fwd_pitch_mm
     return x_mm, y_mm
 
 
@@ -336,39 +360,49 @@ def _render_cop_trajectory_panel(
     sls_r_rec: Optional[TrialRecording],
     am: Dict[str, Any],
 ) -> Optional[str]:
-    """生成静立 + 左/右单腿 COP 压力中心晃动轨迹图（带 95% 椭圆包络）。"""
-    panels: List[Tuple[str, Optional[TrialRecording], str]] = []
+    """生成静立 + 左/右单腿稳定段 COP 压力中心轨迹图（仅作辅助参考，C8 & D6）。"""
+    panels: List[Tuple[str, Optional[TrialRecording], str, Optional[float], Optional[float], bool]] = []
     q = am.get("quiet_stand") or {}
     if quiet_rec is not None:
-        sub = f"路径 {q.get('cop_path_mm', 0.0):.1f}mm / 面积 {q.get('cop_area_mm2', 0.0):.0f}mm²"
-        panels.append(("双足静立 COP 轨迹", quiet_rec, sub))
+        sub = f"参考路径 {q.get('cop_path_mm', 0.0):.1f}mm / 面积 {q.get('cop_area_mm2', 0.0):.0f}mm²"
+        panels.append(("双足静立 COP（辅助参考）", quiet_rec, sub, None, None, False))
 
     sls = am.get("single_leg") or {}
-    if sls_l_rec is not None:
+    best_l = sls.get("best_left") or {}
+    best_r = sls.get("best_right") or {}
+    if sls_l_rec is not None and sls.get("left_performed"):
         lp = sls.get("cop_left_path_mm") or 0.0
         la = sls.get("cop_left_area_mm2") or 0.0
         lh = sls.get("best_left_sec") or 0.0
         if lh > 0.0:
-            panels.append((f"左脚单腿 COP（{lh:.1f}s）", sls_l_rec, f"路径 {lp:.1f}mm / 面积 {la:.0f}mm²"))
+            panels.append((
+                f"左脚单腿稳态 COP（{lh:.1f}s）", sls_l_rec,
+                f"参考路径 {lp:.1f}mm / 面积 {la:.0f}mm²",
+                best_l.get("hold_start_sec"), best_l.get("hold_end_sec"), True,
+            ))
         else:
-            panels.append(("左脚单腿 COP（0.0s）", None, "未检测到有效离地"))
-    if sls_r_rec is not None:
+            panels.append(("左脚单腿 COP（0.0s）", None, "未能离地，无单腿稳态段", None, None, False))
+    if sls_r_rec is not None and sls.get("right_performed"):
         rp = sls.get("cop_right_path_mm") or 0.0
         ra = sls.get("cop_right_area_mm2") or 0.0
         rh = sls.get("best_right_sec") or 0.0
         if rh > 0.0:
-            panels.append((f"右脚单腿 COP（{rh:.1f}s）", sls_r_rec, f"路径 {rp:.1f}mm / 面积 {ra:.0f}mm²"))
+            panels.append((
+                f"右脚单腿稳态 COP（{rh:.1f}s）", sls_r_rec,
+                f"参考路径 {rp:.1f}mm / 面积 {ra:.0f}mm²",
+                best_r.get("hold_start_sec"), best_r.get("hold_end_sec"), True,
+            ))
         else:
-            panels.append(("右脚单腿 COP（0.0s）", None, "未检测到有效离地"))
+            panels.append(("右脚单腿 COP（0.0s）", None, "未能离地，无单腿稳态段", None, None, False))
 
     if not panels:
         return None
 
     ncols = len(panels)
     fig = Figure(figsize=(7.2, 2.35), dpi=150, facecolor="white")
-    for idx, (title, rec, sub_txt) in enumerate(panels, 1):
+    for idx, (title, rec, sub_txt, ts, te, trim_s) in enumerate(panels, 1):
         ax = fig.add_subplot(1, ncols, idx)
-        x_mm, y_mm = _extract_cop_xy_mm(rec) if rec is not None else (np.array([]), np.array([]))
+        x_mm, y_mm = _extract_cop_xy_mm(rec, ts, te, trim_steady=trim_s) if rec is not None else (np.array([]), np.array([]))
         if x_mm.size >= 3:
             ax.plot(x_mm, y_mm, color="#1976d2", linewidth=1.1, alpha=0.82)
             ax.scatter([x_mm[0]], [y_mm[0]], s=22, color="#28a745", zorder=4, label="起点")
@@ -382,14 +416,14 @@ def _render_cop_trajectory_panel(
             ax.set_xlim(-lim, lim)
             ax.set_ylim(-lim, lim)
         else:
-            msg = "未检测到明显单腿离地\n（无单腿 COP 轨迹）" if rec is None else "有效轨迹点不足"
+            msg = "无有效单腿稳态 COP 轨迹"
             ax.text(0.0, 0.0, msg, ha="center", va="center", fontsize=7.8, color="#90a4ae")
             ax.set_xlim(-40, 40)
             ax.set_ylim(-40, 40)
         ax.axhline(0, color="#cfd8dc", linewidth=0.7)
         ax.axvline(0, color="#cfd8dc", linewidth=0.7)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_title(f"{title}\n{sub_txt}", fontsize=8.0, fontweight="bold", pad=4)
+        ax.set_title(f"{title}\n{sub_txt}", fontsize=7.8, fontweight="bold", pad=4)
         ax.set_xlabel("左右偏移 (mm)", fontsize=7)
         if idx == 1:
             ax.set_ylabel("前后偏移 (mm)", fontsize=7)
@@ -400,61 +434,114 @@ def _render_cop_trajectory_panel(
     return _fig_to_b64(fig)
 
 
-def _render_action_waveforms_panel(
-    sts_rec: Optional[TrialRecording],
-    hr_rec: Optional[TrialRecording],
-    step_rec: Optional[TrialRecording],
+def _render_single_action_waveform(
+    code: str,
+    rec: TrialRecording,
     baseline_load: float,
-) -> Optional[str]:
-    """生成坐站起立 / 提踵 / 原地踏步三大动态动作的真实足底负荷过程波形图。"""
-    items: List[Tuple[str, TrialRecording]] = []
-    if sts_rec is not None and sts_rec.frame_count >= 5:
-        items.append((ACTION_SIT_TO_STAND, sts_rec))
-    if hr_rec is not None and hr_rec.frame_count >= 5:
-        items.append((ACTION_HEEL_RAISE, hr_rec))
-    if step_rec is not None and step_rec.frame_count >= 5:
-        items.append((ACTION_STEPPING, step_rec))
-    if not items:
-        return None
+    metrics: Optional[Dict[str, Any]] = None,
+    side: str = "BOTH",
+    title_override: Optional[str] = None,
+    hint_split_col: Optional[int] = None,
+    is_calibrated: bool = False,
+) -> Dict[str, str]:
+    """
+    E3 / D3 / N1 / N2 / N3 / N4 / N6 / N8：
+      - 为每个已完成动作生成独立、完整时间轴高清波形图并标注关键事件点
+      - 未标定前纵轴显式注明“（未标定）”
+      - 单腿站立复用 extract_single_leg_support_series 单脚主簇曲线，彻底消除中心站位切片导致的伪 7% 曲线
+    """
+    m = metrics or {}
+    t = rec.times
+    total, left, right, split_col = compute_left_right_series(
+        rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm
+    )
+    eff_base = baseline_load if baseline_load > 50.0 else max(float(np.percentile(total, 95)), 1.0)
+    cal_tag = "" if is_calibrated else "（未标定）"
 
-    fig = Figure(figsize=(7.2, 2.35), dpi=150, facecolor="white")
-    ncols = len(items)
-    for idx, (code, rec) in enumerate(items, 1):
-        ax = fig.add_subplot(1, ncols, idx)
-        t = rec.times
-        total, left, right, split_col = compute_left_right_series(rec.frames_body, lr_pitch_mm=rec.lr_pitch_mm)
-        eff_base = baseline_load if baseline_load > 50.0 else max(float(np.percentile(total, 95)), 1.0)
+    fig = Figure(figsize=(7.2, 2.30), dpi=150, facecolor="white")
+    ax = fig.add_subplot(111)
 
-        if code == ACTION_SIT_TO_STAND:
-            pct = total / eff_base * 100.0
-            ax.plot(t, pct, color="#1976d2", linewidth=1.25, label="足底总负荷")
-            ax.axhline(100.0, color="#28a745", linestyle="--", linewidth=0.9, label="体重基准 100%")
-            ax.fill_between(t, 0, pct, color="#bbdefb", alpha=0.28)
-            ax.set_title("坐站起立 · 负荷周期波形", fontsize=8.3, fontweight="bold", pad=4)
-            ax.set_ylabel("体重占比 (%)", fontsize=7.2)
-            ax.set_ylim(0, max(135.0, float(pct.max()) * 1.12))
-        elif code == ACTION_HEEL_RAISE:
-            fh = compute_forefoot_heel_series(rec.frames_body, split_col, rec.fps)
-            fore, heel = fh["total_fore"], fh["total_heel"]
-            ax.plot(t, fore / eff_base * 100.0, color="#1976d2", linewidth=1.2, label="前脚掌")
-            ax.plot(t, heel / eff_base * 100.0, color="#f57c00", linewidth=1.1, alpha=0.85, label="后脚跟")
-            ax.set_title("提踵 · 前掌/后跟分离波形", fontsize=8.3, fontweight="bold", pad=4)
-            ax.set_ylabel("体重占比 (%)", fontsize=7.2)
-        else:
-            # 原地踏步最多截取前 15 秒以保证左右交替波峰清晰可辨
-            mask = t <= min(float(t[-1]), 15.0)
-            ax.plot(t[mask], left[mask] / eff_base * 100.0, color="#1976d2", linewidth=1.15, label="左脚")
-            ax.plot(t[mask], right[mask] / eff_base * 100.0, color="#ff7043", linewidth=1.15, alpha=0.88, label="右脚")
-            ax.set_title("原地踏步 · 左右交替节律", fontsize=8.3, fontweight="bold", pad=4)
-            ax.set_ylabel("体重占比 (%)", fontsize=7.2)
+    if code == ACTION_SIT_TO_STAND:
+        pct = total / eff_base * 100.0
+        ax.plot(t, pct, color="#1976d2", linewidth=1.3, label="足底总负荷")
+        ax.axhline(100.0, color="#28a745", linestyle="--", linewidth=0.9, label="静立基准 100%")
+        ax.fill_between(t, 0, pct, color="#bbdefb", alpha=0.25)
+        ws, we = m.get("sts_window_start_sec"), m.get("sts_window_end_sec")
+        if ws is not None and we is not None and float(we) > float(ws):
+            ax.axvspan(float(ws), float(we), color="#e8f5e9", alpha=0.45, label=f"计分5次段 ({float(m.get('total_time_sec', float(we)-float(ws))):.1f}s)")
+        peaks = m.get("rep_peak_times") or []
+        for idx_p, pt in enumerate(peaks, 1):
+            p_idx = int(np.argmin(np.abs(t - float(pt))))
+            ax.scatter([t[p_idx]], [pct[p_idx]], color="#d93025", s=26, zorder=5)
+            ax.annotate(f"起立{idx_p}", (t[p_idx], pct[p_idx]), textcoords="offset points",
+                        xytext=(0, 6), ha="center", fontsize=6.8, color="#b71c1c", fontweight="bold")
+        skip_note = "，已剔除初始站姿" if m.get("started_standing_skipped") else ""
+        title = title_override or f"动作 1：坐站起立 · 足底总负荷波形（计分 {m.get('completed_reps', len(peaks))}/{m.get('target_reps', 5)} 次{skip_note}）"
+        ax.set_ylim(0, max(135.0, float(pct.max()) * 1.18))
 
-        ax.set_xlabel("时间 (s)", fontsize=7.2)
-        ax.tick_params(labelsize=6.5)
-        ax.grid(True, linestyle=":", alpha=0.45)
-        ax.legend(loc="upper right", fontsize=6.4, framealpha=0.85)
+    elif code == ACTION_HEEL_RAISE:
+        fh = compute_forefoot_heel_series(rec.frames_body, split_col, rec.fps)
+        fore_pct = fh["total_fore"] / eff_base * 100.0
+        heel_pct = fh["total_heel"] / eff_base * 100.0
+        ax.plot(t, fore_pct, color="#1976d2", linewidth=1.25, label="前脚掌负荷")
+        ax.plot(t, heel_pct, color="#f57c00", linewidth=1.15, alpha=0.88, label="后脚跟负荷")
+        ach_times = m.get("achieved_peak_times") or []
+        if ach_times:
+            pts_x, pts_y = [], []
+            for pt in ach_times:
+                p_idx = int(np.argmin(np.abs(t - float(pt))))
+                pts_x.append(t[p_idx])
+                pts_y.append(heel_pct[p_idx])
+            ax.scatter(pts_x, pts_y, color="#2e7d32", s=24, marker="v", zorder=5, label=f"计分到位点 ({len(ach_times)}次)")
+        tot_att = int(m.get("total_attempted_reps", m.get("attempted_reps", len(ach_times))))
+        tgt = int(m.get("target_reps", 10))
+        extra_note = f"，实做{tot_att}次取前{tgt}次" if tot_att > tgt else ""
+        title = title_override or f"动作 2：提踵 · 前掌/足跟负荷分离波形（到位 {m.get('achieved_reps', len(ach_times))}/{tgt} 次{extra_note}）"
 
+    elif code == ACTION_SINGLE_LEG:
+        # N2 / N6：复用与 analyze_single_leg 完全一致的单脚簇分离算法，消除居中单腿被中线误切产生的 7% 伪曲线
+        ext = extract_single_leg_support_series(rec, side, eff_base, hint_split_col=hint_split_col)
+        sup_pct = ext["support_load"] / eff_base * 100.0
+        lift_pct = ext["lifted_load"] / eff_base * 100.0
+        ax.plot(t, sup_pct, color="#1976d2", linewidth=1.25, label="支撑脚负荷（主足簇）")
+        ax.plot(t, lift_pct, color="#ff7043", linewidth=1.2, alpha=0.90, label="抬起脚负荷")
+        ax.axhline(SLS_LIFT_OFF_THR * 100.0, color="#2e7d32", linestyle=":", linewidth=0.8, label=f"抬脚阈值 ({SLS_LIFT_OFF_THR*100:.0f}%)")
+        ax.axhline(SLS_TOUCHDOWN_THR * 100.0, color="#c62828", linestyle=":", linewidth=0.8, label=f"触地阈值 ({SLS_TOUCHDOWN_THR*100:.0f}%)")
+        hs = m.get("hold_start_sec")
+        he = m.get("hold_end_sec")
+        hold_v = float(m.get("hold_time_sec") or 0.0)
+        if hs is not None and he is not None and he > hs:
+            hold_lbl = f"有效保持段 (≥{hold_v:.1f}s 未测满)" if m.get("truncated_early") else f"有效保持段 ({hold_v:.1f}s)"
+            ax.axvspan(float(hs), float(he), color="#c8e6c9", alpha=0.35, label=hold_lbl)
+            ax.axvline(float(hs), color="#2e7d32", linestyle="--", linewidth=0.9)
+            ax.axvline(float(he), color="#c62828", linestyle="--", linewidth=0.9)
+        side_cn = "左脚支撑" if side == SIDE_LEFT else "右脚支撑"
+        hold_txt = f"≥{hold_v:.1f}s·手动终止" if m.get("truncated_early") else f"保持 {hold_v:.1f}s"
+        warn_txt = "【复核：实测承重侧相反】" if m.get("wrong_side_detected") else ""
+        title = title_override or f"动作 3：单腿站立（{side_cn}）· 支撑/抬脚负荷波形（{hold_txt}{warn_txt}）"
+
+    else:
+        # D3 / N4：完整时间轴绘制原地踏步左右脚交替曲线，步数与步频与正文 100% 统一
+        l_pct = left / eff_base * 100.0
+        r_pct = right / eff_base * 100.0
+        ax.plot(t, l_pct, color="#1976d2", linewidth=1.1, label="左脚负荷")
+        ax.plot(t, r_pct, color="#ff7043", linewidth=1.1, alpha=0.88, label="右脚负荷")
+        eff_d = float(m.get("effective_duration_sec") or m.get("duration_sec") or float(t[-1]))
+        l_cnt = int(m.get("left_step_count", 0))
+        r_cnt = int(m.get("right_step_count", 0))
+        cnt_sub = f"（左{l_cnt}+右{r_cnt}）" if (l_cnt + r_cnt) > 0 else ""
+        title = title_override or (
+            f"动作 4：原地踏步 · 完整时间轴波形（{m.get('step_count', 0)} 步{cnt_sub} / 有效 {eff_d:.1f}s，步频 {float(m.get('cadence_spm') or 0.0):.1f} 步/分）"
+        )
+
+    ax.set_title(title, fontsize=8.6, fontweight="bold", pad=5)
+    ax.set_xlabel(f"时间 (s)（全长 {float(t[-1]):.1f}s）", fontsize=7.6)
+    ax.set_ylabel(f"相对静立基准{cal_tag} (%)", fontsize=7.4)
+    ax.tick_params(labelsize=6.8)
+    ax.grid(True, linestyle=":", alpha=0.45)
+    ax.legend(loc="upper right", fontsize=6.4, framealpha=0.88, ncol=3)
     fig.tight_layout()
-    return _fig_to_b64(fig)
+    return {"action_code": code, "title": title, "image_b64": _fig_to_b64(fig)}
 
 
 def build_session_report_visuals(
@@ -463,48 +550,107 @@ def build_session_report_visuals(
     session: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    从本次评估已完成的试次 CSV 中离线提取并渲染全部实测可视化资产：
-      - plantar_heatmap_b64 / plantar_zones / plantar_features
-      - cop_trajectory_b64
-      - action_waveforms_b64
+    离线提取并渲染全部实测可视化资产：
+      - plantar_heatmap_b64 / plantar_zones / plantar_features（D7 / D9 / E2）
+      - cop_trajectory_b64（C8 / D6）
+      - action_waveform_charts：每个已完成动作独立一张完整波形图（D3 / E3）
+      - action_waveforms_b64：向后兼容字段（首个波形图 Base64）
       - total_frames（总有效采集帧数）
     """
     default_rot = int((session or {}).get("mat_rotation_deg") or 0)
-    completed = [t for t in trials if t.get("status") == "completed"]
-    total_frames = sum(int(t.get("frame_count") or 0) for t in completed)
+    scorable = [t for t in trials if t.get("status") in SCORABLE_STATUSES]
+    total_frames = sum(int(t.get("frame_count") or 0) for t in scorable)
+    if total_frames <= 0:
+        total_frames = int((action_metrics.get("quiet_stand") or {}).get("frame_count") or 0) + sum(
+            int(tm.get("frame_count") or 0)
+            for k in ("sit_to_stand", "heel_raise", "single_leg", "stepping")
+            for tm in ((action_metrics.get(k) or {}).get("trials") or [])
+        )
 
-    def _pick(code: str, side: Optional[str] = None) -> Optional[TrialRecording]:
-        for t in completed:
+    by_id = {t.get("id"): t for t in scorable if t.get("id") is not None}
+
+    def _pick_for_metric(code: str, best_metric: Optional[Dict[str, Any]] = None, side: Optional[str] = None) -> Optional[TrialRecording]:
+        if best_metric and best_metric.get("trial_id") in by_id:
+            rec = _load_cleaned_trial(by_id[best_metric["trial_id"]], default_rot=default_rot)
+            if rec is not None and rec.frame_count >= 2:
+                return rec
+        for t in scorable:
             if t.get("action_code") == code and (side is None or t.get("side") == side):
                 rec = _load_cleaned_trial(t, default_rot=default_rot)
                 if rec is not None and rec.frame_count >= 2:
                     return rec
         return None
 
-    quiet_rec = _pick(ACTION_QUIET_STAND)
-    sts_rec = _pick(ACTION_SIT_TO_STAND)
-    hr_rec = _pick(ACTION_HEEL_RAISE)
-    sls_l_rec = _pick(ACTION_SINGLE_LEG, SIDE_LEFT)
-    sls_r_rec = _pick(ACTION_SINGLE_LEG, SIDE_RIGHT)
-    step_rec = _pick(ACTION_STEPPING)
+    quiet_m = action_metrics.get("quiet_stand") or {}
+    sts_m = action_metrics.get("sit_to_stand") or {}
+    hr_m = action_metrics.get("heel_raise") or {}
+    sls_m = action_metrics.get("single_leg") or {}
+    step_m = action_metrics.get("stepping") or {}
 
-    # 足底压力热力图优先采用静立称重，缺失时回退提踵或坐站
+    quiet_rec = _pick_for_metric(ACTION_QUIET_STAND)
+    sts_rec = _pick_for_metric(ACTION_SIT_TO_STAND, sts_m.get("best")) if sts_m.get("performed") else None
+    hr_rec = _pick_for_metric(ACTION_HEEL_RAISE, hr_m.get("best")) if hr_m.get("performed") else None
+    sls_l_rec = _pick_for_metric(ACTION_SINGLE_LEG, sls_m.get("best_left"), SIDE_LEFT) if sls_m.get("left_performed") else None
+    sls_r_rec = _pick_for_metric(ACTION_SINGLE_LEG, sls_m.get("best_right"), SIDE_RIGHT) if sls_m.get("right_performed") else None
+    step_rec = _pick_for_metric(ACTION_STEPPING, step_m.get("best")) if step_m.get("performed") else None
+
+    is_calibrated = DEFAULT_MAT_PROFILE.calibration_fn is not None
     plantar_src = quiet_rec or hr_rec or sts_rec
     if plantar_src is not None:
-        plantar = _render_plantar_pressure_panel(plantar_src, (session or {}).get("baseline_meta"))
+        plantar = _render_plantar_pressure_panel(
+            plantar_src,
+            quiet_metrics=quiet_m if plantar_src is quiet_rec else None,
+            is_calibrated=is_calibrated,
+        )
     else:
         plantar = {"heatmap_b64": None, "zones": None, "features": []}
 
     cop_b64 = _render_cop_trajectory_panel(quiet_rec, sls_l_rec, sls_r_rec, action_metrics)
-    quiet_m = action_metrics.get("quiet_stand") or {}
     base_load = float(quiet_m.get("baseline_total_load") or (session or {}).get("baseline_total_load") or 0.0)
-    waveforms_b64 = _render_action_waveforms_panel(sts_rec, hr_rec, step_rec, baseline_load=base_load)
+    quiet_split = quiet_m.get("split_col")
+    quiet_facing = quiet_rec.metadata.get("facing") if quiet_rec is not None else None
+
+    def _same_hint(rec_obj: Optional[TrialRecording]) -> Optional[int]:
+        if rec_obj is None or quiet_split is None:
+            return None
+        if quiet_facing is None or rec_obj.metadata.get("facing") == quiet_facing:
+            return int(quiet_split)
+        return None
+
+    # E3：每个已完成/尝试未完成的动作独立出一张完整波形图
+    waveform_charts: List[Dict[str, str]] = []
+    if sts_rec is not None and sts_rec.frame_count >= 5:
+        waveform_charts.append(_render_single_action_waveform(
+            ACTION_SIT_TO_STAND, sts_rec, base_load, sts_m.get("best") or sts_m,
+            hint_split_col=_same_hint(sts_rec), is_calibrated=is_calibrated,
+        ))
+    if hr_rec is not None and hr_rec.frame_count >= 5:
+        waveform_charts.append(_render_single_action_waveform(
+            ACTION_HEEL_RAISE, hr_rec, base_load, hr_m.get("best") or hr_m,
+            hint_split_col=_same_hint(hr_rec), is_calibrated=is_calibrated,
+        ))
+    if sls_l_rec is not None and sls_l_rec.frame_count >= 5:
+        waveform_charts.append(_render_single_action_waveform(
+            ACTION_SINGLE_LEG, sls_l_rec, base_load, sls_m.get("best_left"), side=SIDE_LEFT,
+            hint_split_col=_same_hint(sls_l_rec), is_calibrated=is_calibrated,
+        ))
+    if sls_r_rec is not None and sls_r_rec.frame_count >= 5:
+        waveform_charts.append(_render_single_action_waveform(
+            ACTION_SINGLE_LEG, sls_r_rec, base_load, sls_m.get("best_right"), side=SIDE_RIGHT,
+            hint_split_col=_same_hint(sls_r_rec), is_calibrated=is_calibrated,
+        ))
+    if step_rec is not None and step_rec.frame_count >= 5:
+        waveform_charts.append(_render_single_action_waveform(
+            ACTION_STEPPING, step_rec, base_load, step_m.get("best") or step_m,
+            hint_split_col=_same_hint(step_rec), is_calibrated=is_calibrated,
+        ))
 
     return {
         "plantar_heatmap_b64": plantar["heatmap_b64"],
         "plantar_zones": plantar["zones"],
         "plantar_features": plantar["features"],
         "cop_trajectory_b64": cop_b64,
-        "action_waveforms_b64": waveforms_b64,
+        "action_waveform_charts": waveform_charts,
+        "action_waveforms_b64": waveform_charts[0]["image_b64"] if waveform_charts else None,
         "total_frames": total_frames,
     }

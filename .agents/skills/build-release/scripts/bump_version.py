@@ -5,7 +5,7 @@
 
 功能：
   - 读取并更新 app_version.py 中的 APP_VERSION（默认 patch +1：2.0.0 -> 2.0.1）
-  - 同步更新 installer/SarcopeniaApp.iss 的默认 #define MyAppVersion 兜底值（保留 UTF-8 BOM）
+  - 同步更新 installer/LowerLimbAssessApp.iss 的默认 #define MyAppVersion 兜底值（保留 UTF-8 BOM）
   - 支持 --bump patch|minor|major|none、--set X.Y.Z、--dry-run
   - 严格校验 X.Y.Z 格式，失败时零副作用
 """
@@ -85,12 +85,16 @@ def bump_project_version(
     dry_run: bool = False,
 ) -> Tuple[str, str]:
     app_ver_file = project_root / "app_version.py"
-    iss_file = project_root / "installer" / "SarcopeniaApp.iss"
+    iss_candidates = [
+        project_root / "installer" / "LowerLimbAssessApp.iss",
+        project_root / "installer" / "SarcopeniaApp.iss",
+    ]
     old_ver = read_app_version(app_ver_file)
     new_ver = compute_next_version(old_ver, bump=bump, explicit=explicit)
     if not dry_run and new_ver != old_ver:
         write_app_version(app_ver_file, new_ver)
-        sync_iss_version(iss_file, new_ver)
+        for iss_file in iss_candidates:
+            sync_iss_version(iss_file, new_ver)
     return old_ver, new_ver
 
 

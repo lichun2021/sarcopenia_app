@@ -320,9 +320,12 @@ class DeviceConfigDialog:
         threading.Thread(target=worker, daemon=True).start()
 
     def _poll_queue(self):
+        self._poll_after_id = None
         if not self.dialog or not self.dialog.winfo_exists():
             return
         try:
+            if not self.scan_status_label.winfo_exists():
+                return
             while True:
                 kind, data = self.update_queue.get_nowait()
                 if kind == "ports":
@@ -342,7 +345,10 @@ class DeviceConfigDialog:
                     self.scan_status_label.config(text=f"❌ 串口扫描失败: {data}", foreground="#dc3545")
         except queue.Empty:
             pass
-        self.dialog.after(120, self._poll_queue)
+        except tk.TclError:
+            return
+        if self.dialog and self.dialog.winfo_exists():
+            self._poll_after_id = self.dialog.after(120, self._poll_queue)
 
     def _refresh_port_combo(self):
         items = []
@@ -394,6 +400,14 @@ class DeviceConfigDialog:
 
     def _on_close(self):
         self._stop_probes.set()
+        poll_id = getattr(self, "_poll_after_id", None)
+        if poll_id is not None:
+            try:
+                if self.dialog and self.dialog.winfo_exists():
+                    self.dialog.after_cancel(poll_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
         try:
             if self.dialog and self.dialog.winfo_exists():
                 self.dialog.destroy()

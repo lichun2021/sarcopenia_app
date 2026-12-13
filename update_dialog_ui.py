@@ -128,7 +128,7 @@ class UpdateDialog:
         ).pack(fill="x")
         tk.Label(
             self._root,
-            text=f"{APP_PUBLISHER}  ·  {APP_PROTOCOL} 下肢功能康复评估系统",
+            text=f"{APP_PUBLISHER}  ·  {APP_PROTOCOL} 双下肢功能评估协议",
             font=("Microsoft YaHei UI", 9),
             bg="#ffffff",
             fg="#546e7a",
@@ -137,8 +137,8 @@ class UpdateDialog:
         tk.Label(
             self._root,
             text=(
-                "适配设备：柔性足底压力传感垫（1650×900mm，45Hz）\n"
-                "核心特性：0+4 动作评估 · 7 维度 100 分 · 双标准对比 · 离线医疗 PDF 报告"
+                "适配设备：柔性足底压力传感垫（1650×900mm，32×32共1024点，约45Hz）\n"
+                "核心特性：基准标定 + 4 动作评估 · 七维度 100 分 · 双标准对比 · 离线 PDF 报告"
             ),
             font=("Microsoft YaHei UI", 8),
             bg="#ffffff",

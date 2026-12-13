@@ -230,7 +230,7 @@ def fetch_update_manifest(
     req = Request(
         url,
         headers={
-            "User-Agent": f"SarcopeniaApp/{APP_VERSION} (Windows)",
+            "User-Agent": f"LowerLimbAssessApp/{APP_VERSION} (Windows)",
             "Accept": "application/json",
             "Cache-Control": "no-cache",
         },
@@ -274,9 +274,9 @@ def check_for_updates(
 def get_updates_staging_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA")
     if base:
-        root = Path(base) / "SarcopeniaApp" / "updates"
+        root = Path(base) / "LowerLimbAssessApp" / "updates"
     else:
-        root = Path(tempfile.gettempdir()) / "SarcopeniaApp_updates"
+        root = Path(tempfile.gettempdir()) / "LowerLimbAssessApp_updates"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -322,13 +322,13 @@ def download_update_package(
 
     ext = ".zip" if manifest.package_type == "zip" else ".exe"
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", manifest.version)
-    final_path = staging / f"SarcopeniaApp_v{safe_ver}_{manifest.package_type}{ext}"
+    final_path = staging / f"LowerLimbAssessApp_v{safe_ver}_{manifest.package_type}{ext}"
     part_path = final_path.with_suffix(ext + ".part")
 
     req = Request(
         url,
         headers={
-            "User-Agent": f"SarcopeniaApp/{APP_VERSION} (Windows)",
+            "User-Agent": f"LowerLimbAssessApp/{APP_VERSION} (Windows)",
             "Cache-Control": "no-cache",
         },
     )
@@ -443,7 +443,7 @@ for ($i = 0; $i -lt 75; $i++) {{
 }}
 Start-Sleep -Milliseconds 500
 
-$StageDir = Join-Path $env:TEMP ("sarcopenia_extract_" + $TargetPid)
+$StageDir = Join-Path $env:TEMP ("lower_limb_extract_" + $TargetPid)
 if (Test-Path $StageDir) {{ Remove-Item -Recurse -Force $StageDir }}
 Expand-Archive -Path $NewZip -DestinationPath $StageDir -Force
 
@@ -588,7 +588,7 @@ def apply_update_and_restart(
             message=(
                 f"新版本（v{manifest.version}）已下载并完成完整性校验：\n{pkg_path}\n\n"
                 "当前为 Python 源码开发运行模式，已跳过自动替换 python.exe；\n"
-                "打包为正式 SarcopeniaApp.exe 后点击更新将自动替换并重启。"
+                "打包为正式 LowerLimbAssessApp.exe 后点击更新将自动替换并重启。"
             ),
         )
 
@@ -604,7 +604,7 @@ def apply_update_and_restart(
         package_type=manifest.package_type,
         relaunch=True,
     )
-    helper_path = Path(tempfile.gettempdir()) / f"sarcopenia_updater_{os.getpid()}.ps1"
+    helper_path = Path(tempfile.gettempdir()) / f"lower_limb_updater_{os.getpid()}.ps1"
     # UTF-8 with BOM，确保 Windows PowerShell 5.1 正确解析中文路径
     helper_path.write_text(script_content, encoding="utf-8-sig")
 

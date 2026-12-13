@@ -138,6 +138,20 @@ def clean_trial_recording(
     if n < 3:
         return rec
 
+    # 0. N6 边角常驻零点漂移/坏点自动清零（例如边界持续恒定读数且方差极小的孤立点）
+    if n >= 10 and h > 4 and w > 4:
+        cell_mean = frames.mean(axis=0)
+        cell_std = frames.std(axis=0)
+        border_mask = np.zeros((h, w), dtype=bool)
+        border_mask[0, :] = True
+        border_mask[-1, :] = True
+        border_mask[:, 0] = True
+        border_mask[:, -1] = True
+        stuck_border = border_mask & (cell_mean > 3.0) & (cell_std < 2.0)
+        interior_max = float(cell_mean[2:-2, 2:-2].max())
+        if np.any(stuck_border) and interior_max > 25.0:
+            frames[:, stuck_border] = 0.0
+
     frame_totals = frames.sum(axis=(1, 2))
     active_idx = np.nonzero(frame_totals > 40.0)[0]
     if active_idx.size < 2:
@@ -145,6 +159,10 @@ def clean_trial_recording(
 
     # 1. 空间主站立区聚焦（基于物理毫米距离的连通组筛选：选总质量最大的受试者双足主簇，
     #    不受远端路人走过或保护人员长时间踩边角拉偏质心的影响）
+    #    踏步与单腿动作允许更大横向/前后活动范围，避免迈步跨出裁剪区造成总负荷异常偏低 (D2)
+    is_dynamic_foot = action_code in ("STEPPING", "SINGLE_LEG")
+    roi_fwd_mm = 460.0 if is_dynamic_foot else 380.0
+    roi_lr_mm = 460.0 if is_dynamic_foot else 400.0
     mean_img = frames[active_idx].mean(axis=0)
     peak_m = float(mean_img.max())
     masked_cells = 0
@@ -172,7 +190,7 @@ def clean_trial_recording(
                         if not visited[j]:
                             dr_mm = abs(int(strong_pts[j, 0]) - int(r0)) * fwd_p
                             dc_mm = abs(int(strong_pts[j, 1]) - int(c0)) * lr_p
-                            if dr_mm <= 380.0 and dc_mm <= 460.0:
+                            if dr_mm <= 420.0 and dc_mm <= 480.0:
                                 visited[j] = True
                                 queue_idx.append(j)
                 g_pts = strong_pts[group]
@@ -188,7 +206,7 @@ def clean_trial_recording(
                 rr, cc = np.mgrid[0:h, 0:w]
                 fwd_dist_mm = np.abs(rr - r_center) * fwd_p
                 lr_dist_mm = np.abs(cc - c_center) * lr_p
-                roi_mask = (fwd_dist_mm <= 360.0) & (lr_dist_mm <= 400.0)
+                roi_mask = (fwd_dist_mm <= roi_fwd_mm) & (lr_dist_mm <= roi_lr_mm)
                 outside = ~roi_mask
                 masked_cells = int(np.count_nonzero(mean_img[outside] > 0.5))
                 if masked_cells > 0:
@@ -287,6 +305,15 @@ def load_trial_csv(
     rows = int(meta.get("rows", used_profile.array_rows))
     cols = int(meta.get("cols", used_profile.array_cols))
 
+    # N6：若录制前执行过“空垫调零”并在 .meta.json 保存了 32×32 零点矩阵，则自动扣除零点漂移
+    tare_arr: Optional[np.ndarray] = None
+    raw_tare = meta.get("tare_matrix")
+    if isinstance(raw_tare, list) and len(raw_tare) == rows * cols:
+        try:
+            tare_arr = np.asarray(raw_tare, dtype=np.float64).reshape(rows, cols)
+        except Exception:
+            tare_arr = None
+
     # 超大 CSV 预先估算抽帧步长，避免单次读取瞬间耗尽内存
     file_size = path.stat().st_size
     stride = 1
@@ -321,7 +348,10 @@ def load_trial_csv(
                     continue
             valid_row_idx += 1
             times.append(t_val)
-            frames.append(arr.reshape(rows, cols))
+            mat2d = arr.reshape(rows, cols)
+            if tare_arr is not None:
+                mat2d = np.maximum(0.0, mat2d - tare_arr)
+            frames.append(mat2d)
             # 动态再抽帧，确保内存中累积帧数永远有上界
             if len(frames) >= cap_frames * 2:
                 times = times[::2]
@@ -541,4 +571,124 @@ def compute_cop_metrics(
     return {
         "cop_path_mm": round(path_mm, 1),
         "cop_area_mm2": round(area_mm2, 1),
+    }
+
+
+def select_quiet_stand_stable_slice(
+    frames_body: np.ndarray,
+    fps: float,
+    lr_pitch_mm: Optional[float] = None,
+) -> Tuple[slice, np.ndarray, np.ndarray, np.ndarray, int]:
+    """
+    统一提取静立称重的最平稳连续时间窗（供分析器与热力图共用，消除 D7 左右负重比例差异）。
+    返回：(window_slice, total, left, right, split_col)。
+    """
+    total, left, right, split_col = compute_left_right_series(frames_body, lr_pitch_mm=lr_pitch_mm)
+    n = total.size
+    if n >= 18:
+        win = max(8, min(int(round(fps * 4.0)), int(round(n * 0.55))))
+        best_score = float("inf")
+        best_s = slice(int(round(n * 0.15)), max(int(round(n * 0.15)) + 3, n - int(round(n * 0.15))))
+        step = max(1, win // 12)
+        global_med = float(np.median(total[total > 40.0])) if np.any(total > 40.0) else 0.0
+        for i in range(0, n - win + 1, step):
+            seg_t = total[i:i + win]
+            mean_t = float(np.mean(seg_t))
+            if mean_t < max(50.0, global_med * 0.65):
+                continue
+            seg_l = left[i:i + win]
+            seg_r = right[i:i + win]
+            lr_ratio_seg = seg_l / np.maximum(seg_l + seg_r, 1.0)
+            score = float(np.std(seg_t)) / mean_t + 1.5 * float(np.std(lr_ratio_seg))
+            if score < best_score:
+                best_score = score
+                best_s = slice(i, i + win)
+        s = best_s
+    elif n >= 10:
+        margin = int(round(n * 0.15))
+        s = slice(margin, max(margin + 3, n - margin))
+    else:
+        s = slice(0, n)
+    return s, total, left, right, split_col
+
+
+def extract_single_leg_support_series(
+    rec: TrialRecording,
+    support_side: str,
+    effective_base: float,
+    hint_split_col: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    N2 / N6：分析器与单腿波形共用的单脚簇负荷分离函数。
+      - 自动识别受试者居中单脚站立时的完整单足压力簇（避免用固定中线将单脚切开形成伪对侧 7% 曲线）
+      - 结合静立分界列 hint_split_col 检测实际承重脚与目标支撑侧是否相反（wrong_side_detected）
+    """
+    total, left, right, split_col = compute_left_right_series(
+        rec.frames_body, hint_split_col=hint_split_col, lr_pitch_mm=rec.lr_pitch_mm,
+    )
+    w = rec.frames_body.shape[2]
+    lr_pitch = max(float(rec.lr_pitch_mm), 10.0)
+    col_p = rec.frames_body.sum(axis=1)  # (N, W)
+    frame_tot = col_p.sum(axis=1)
+    col_max = col_p.max(axis=1, keepdims=True)
+    active_mask = col_p > np.maximum(col_max * 0.08, 12.0)
+
+    spans_mm = np.zeros(col_p.shape[0], dtype=np.float64)
+    centroids_col = np.full(col_p.shape[0], -1.0, dtype=np.float64)
+    col_indices = np.arange(w, dtype=np.float64)
+    for i in range(col_p.shape[0]):
+        nz = np.nonzero(active_mask[i])[0]
+        if nz.size > 0:
+            spans_mm[i] = float(nz[-1] - nz[0] + 1) * lr_pitch
+            w_sub = col_p[i, nz]
+            w_sum = float(w_sub.sum())
+            if w_sum > 0:
+                centroids_col[i] = float(np.dot(nz, w_sub) / w_sum)
+
+    single_foot_max_mm = max(195.0, lr_pitch * 4.2)
+    one_foot_candidates = (spans_mm > 0.0) & (spans_mm <= single_foot_max_mm) & (frame_tot > effective_base * 0.25)
+    min_run = max(2, int(round(rec.fps * 0.12)))
+
+    detected_support_side: Optional[str] = None
+    wrong_side_detected = False
+    c_sup: Optional[float] = None
+
+    if int(np.sum(one_foot_candidates)) >= min_run:
+        c_sup = float(np.median(centroids_col[one_foot_candidates]))
+        # 宽 115mm 带宽完整包裹单脚（含前掌宽部），避免单脚边缘被误划为对侧触地
+        band_mask = np.abs(col_indices - c_sup) * lr_pitch <= 115.0
+        band_cols = np.nonzero(band_mask)[0]
+        c_lo = int(band_cols[0]) if band_cols.size else 0
+        c_hi = int(band_cols[-1]) + 1 if band_cols.size else w
+        support_col_slice = slice(c_lo, c_hi)
+        support_load = col_p[:, c_lo:c_hi].sum(axis=1)
+        lifted_load = np.maximum(0.0, frame_tot - support_load)
+
+        # N2：仅当单脚质心明确位于静立中线一侧（>= 80mm）时判定其所在左右侧并核对是否与目标侧相反
+        ref_mid = float(hint_split_col) if hint_split_col is not None else (w * 0.5)
+        offset_mm = (c_sup - ref_mid) * lr_pitch
+        if abs(offset_mm) >= 80.0:
+            detected_support_side = "LEFT" if offset_mm < 0 else "RIGHT"
+            wrong_side_detected = (detected_support_side != support_side)
+    else:
+        if support_side == "LEFT":
+            support_load = left
+            lifted_load = right
+            support_col_slice = slice(0, split_col)
+        else:
+            support_load = right
+            lifted_load = left
+            support_col_slice = slice(split_col, w)
+
+    return {
+        "total": total,
+        "left": left,
+        "right": right,
+        "split_col": split_col,
+        "support_load": support_load,
+        "lifted_load": lifted_load,
+        "support_col_slice": support_col_slice,
+        "support_centroid_col": c_sup,
+        "detected_support_side": detected_support_side,
+        "wrong_side_detected": wrong_side_detected,
     }

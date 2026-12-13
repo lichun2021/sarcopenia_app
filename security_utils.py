@@ -100,17 +100,28 @@ def validate_patient_form(
     weight_raw: Any = "",
     phone_raw: Any = "",
     notes_raw: Any = "",
+    population_type: Any = "FRAIL",
+    surgery_type_raw: Any = "",
+    affected_side_raw: Any = "",
+    post_op_days_raw: Any = "",
 ) -> Dict[str, Any]:
-    """校验并清洗患者档案表单输入，返回规范化字典，不合法时抛出 ValueError。"""
+    """校验并清洗患者档案表单输入（含 V2.0 评估分型与术后必填项），返回规范化字典，不合法时抛出 ValueError。"""
+    from assessment_protocol import (
+        AFFECTED_SIDE_LABELS,
+        POP_POST_OP,
+        POPULATION_BY_LABEL,
+        POPULATION_LABELS,
+    )
+
     clean_name = clean_inline_text(name)
     if not clean_name:
-        raise ValueError("请输入患者姓名")
+        raise ValueError("请输入受试者姓名")
     if len(clean_name) > 32:
-        raise ValueError("患者姓名不能超过 32 个字符")
+        raise ValueError("受试者姓名不能超过 32 个字符")
 
     clean_gender = clean_inline_text(gender)
     if clean_gender not in ("男", "女"):
-        raise ValueError("患者性别必须为“男”或“女”")
+        raise ValueError("性别必须为“男”或“女”")
 
     try:
         age_text = clean_inline_text(age_raw)
@@ -119,6 +130,14 @@ def validate_patient_form(
             raise ValueError
     except ValueError:
         raise ValueError("请输入 1-120 之间的有效年龄")
+
+    raw_pop = clean_inline_text(population_type)
+    if raw_pop in POPULATION_LABELS:
+        clean_pop = raw_pop
+    elif raw_pop in POPULATION_BY_LABEL:
+        clean_pop = POPULATION_BY_LABEL[raw_pop]
+    else:
+        raise ValueError("请选择有效的评估分型（活力型/衰弱前期型/衰弱型/功能受限型/术后人群）")
 
     def _opt_float(raw: Any, lo: float, hi: float, label: str) -> Optional[float]:
         txt = clean_inline_text(raw)
@@ -142,6 +161,37 @@ def validate_patient_form(
     else:
         clean_phone = None
 
+    clean_surgery = clean_inline_text(surgery_type_raw)
+    raw_side = clean_inline_text(affected_side_raw)
+    side_by_label = {v: k for k, v in AFFECTED_SIDE_LABELS.items()}
+    clean_side: Optional[str] = None
+    if raw_side in AFFECTED_SIDE_LABELS:
+        clean_side = raw_side
+    elif raw_side in side_by_label:
+        clean_side = side_by_label[raw_side]
+
+    days_txt = clean_inline_text(post_op_days_raw)
+    clean_days: Optional[int] = None
+    if days_txt:
+        try:
+            clean_days = int(days_txt)
+            if not (0 <= clean_days <= 3650):
+                raise ValueError
+        except ValueError:
+            raise ValueError("术后天数应为 0-3650 之间的整数")
+
+    if clean_pop == POP_POST_OP:
+        if not clean_surgery:
+            raise ValueError("术后人群必须填写手术类型（如全膝关节置换、髋关节置换、股骨颈骨折内固定等）")
+        if len(clean_surgery) > 64:
+            raise ValueError("手术类型不能超过 64 个字符")
+        if clean_side is None:
+            raise ValueError("术后人群必须选择患侧（左侧/右侧/双侧）")
+        if clean_days is None:
+            raise ValueError("术后人群必须填写术后天数")
+    else:
+        clean_surgery = clean_surgery or None
+
     clean_notes = clean_multiline_text(notes_raw)
     if len(clean_notes) > 500:
         raise ValueError("临床备注不能超过 500 个字符")
@@ -156,6 +206,10 @@ def validate_patient_form(
         "weight": weight,
         "phone": clean_phone,
         "notes": clean_notes,
+        "population_type": clean_pop,
+        "surgery_type": clean_surgery,
+        "affected_side": clean_side,
+        "post_op_days": clean_days,
     }
 
 
@@ -180,17 +234,20 @@ def check_disk_free_mb(directory: str | Path, min_free_mb: float = 100.0) -> Tup
 
 
 def compute_report_integrity_code(report_data: Dict[str, Any]) -> str:
-    """基于患者基本信息与核心评估结果计算 12 位大写 SHA-256 报告校验指纹。"""
+    """基于受试者基本信息与核心评估结果计算完整 64 位大写 SHA-256 报告校验指纹（D8）。"""
     patient = report_data.get("patient") or {}
     session = report_data.get("session") or {}
+    raw_total = report_data.get("total_score")
     payload = {
         "patient_name": str(patient.get("name") or ""),
         "patient_gender": str(patient.get("gender") or ""),
         "patient_age": patient.get("age"),
+        "population_type": str(session.get("population_type") or patient.get("population_type") or ""),
         "session_code": str(session.get("session_code") or ""),
         "visit_number": session.get("visit_number"),
         "created_time": str(session.get("created_time") or "")[:19],
-        "total_score": round(float(report_data.get("total_score") or 0.0), 2),
+        "evaluation_complete": bool(report_data.get("evaluation_complete", raw_total is not None)),
+        "total_score": round(float(raw_total), 2) if raw_total is not None else None,
         "dimensions": {
             k: round(float((v or {}).get("score") or 0.0), 2)
             for k, v in sorted((report_data.get("dimensions") or {}).items())
@@ -198,7 +255,7 @@ def compute_report_integrity_code(report_data: Dict[str, Any]) -> str:
         "compared_label": str(report_data.get("compared_label") or ""),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:12].upper()
+    return hashlib.sha256(raw).hexdigest().upper()
 
 
 def restrict_directory_to_current_user(directory: str | Path) -> bool:

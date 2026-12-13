@@ -60,6 +60,8 @@ class WindowManager:
         elif level == WindowLevel.MANAGEMENT:
             # 管理界面 - 等待获取真实尺寸后计算80%
             def setup_mgmt_delayed():
+                if not window.winfo_exists():
+                    return
                 width, height = cls.get_management_size(window)
                 cls._setup_management_window(window, width, height, 
                                            screen_width, screen_height)
@@ -74,6 +76,8 @@ class WindowManager:
         elif level == WindowLevel.DIALOG:
             # 对话框 - 使用自定义尺寸，但限制最大80%
             def setup_dialog_delayed():
+                if not window.winfo_exists():
+                    return
                 if custom_size:
                     width, height = custom_size
                 else:

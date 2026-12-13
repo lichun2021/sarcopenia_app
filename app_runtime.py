@@ -29,7 +29,7 @@ from security_utils import mask_sensitive_text
 
 ERROR_ALREADY_EXISTS = 183
 ERROR_ACCESS_DENIED = 5
-DEFAULT_MUTEX_BASENAME = "SarcopeniaApp_SingleInstance_V2"
+DEFAULT_MUTEX_BASENAME = "LowerLimbAssessApp_SingleInstance_V2"
 
 
 class _SanitizingFormatter(logging.Formatter):
@@ -103,13 +103,13 @@ class SingleInstanceGuard:
         self.release()
 
 
-def setup_runtime_logging(log_dir: str | Path = "logs", filename: str = "sarcopenia_runtime.log") -> Path:
+def setup_runtime_logging(log_dir: str | Path = "logs", filename: str = "lower_limb_runtime.log") -> Path:
     """初始化脱敏滚动文件日志（2 MB × 5 份），返回日志文件路径。"""
     target_dir = Path(log_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     log_path = target_dir / filename
 
-    logger = logging.getLogger("sarcopenia.runtime")
+    logger = logging.getLogger("lower_limb.runtime")
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
@@ -129,48 +129,75 @@ def setup_runtime_logging(log_dir: str | Path = "logs", filename: str = "sarcope
     return log_path
 
 
-def install_global_exception_hooks(root=None, log_path: Optional[Path] = None) -> Path:
-    """安装 sys / threading / Tkinter 全局未捕获异常钩子，防止打包后静默闪退。"""
-    effective_log = log_path or setup_runtime_logging()
-    logger = logging.getLogger("sarcopenia.runtime")
-    dialog_lock = threading.Lock()
-    state = {"showing": False}
+_UI_LOG_CALLBACK_LOCK = threading.Lock()
+_UI_LOG_CALLBACK = None
 
-    def _record_and_notify(source: str, exc_type, exc_value, exc_tb, allow_dialog: bool = False):
+
+def set_runtime_ui_log_callback(callback=None) -> None:
+    """注册或解绑主界面右侧日志控制台输出回调，用于将未捕获后台异常静默输出至右侧日志栏。"""
+    global _UI_LOG_CALLBACK
+    with _UI_LOG_CALLBACK_LOCK:
+        _UI_LOG_CALLBACK = callback
+
+
+def install_global_exception_hooks(root=None, log_path: Optional[Path] = None, on_log=None) -> Path:
+    """安装 sys / threading / Tkinter 全局未捕获异常钩子：写入滚动日志并输出至右侧 UI 控制台，不再弹框打断操作。"""
+    effective_log = log_path or setup_runtime_logging()
+    logger = logging.getLogger("lower_limb.runtime")
+    if on_log is not None:
+        set_runtime_ui_log_callback(on_log)
+    emitting_lock = threading.Lock()
+    state = {"emitting": False}
+
+    def _record_and_print(source: str, exc_type, exc_value, exc_tb):
         if issubclass(exc_type, KeyboardInterrupt):
             return
         tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        logger.error("未捕获异常 [%s]:\n%s", source, tb_text)
+        masked_tb = mask_sensitive_text(tb_text)
+        logger.error("未捕获异常 [%s]:\n%s", source, masked_tb)
+        try:
+            if sys.stderr is not None:
+                sys.stderr.write(f"\n[运行异常][{source}]（日志已保存至 {effective_log}）\n{masked_tb}\n")
+                sys.stderr.flush()
+        except Exception:
+            pass
 
-        if allow_dialog:
-            with dialog_lock:
-                if state["showing"]:
-                    return
-                state["showing"] = True
-            try:
-                from tkinter import messagebox
-                messagebox.showerror(
-                    "系统运行异常",
-                    f"发生未预期的运行错误：\n{mask_sensitive_text(str(exc_value) or exc_type.__name__)}\n\n"
-                    f"诊断日志已安全保存至：\n{effective_log}",
-                    parent=root if (root is not None and root.winfo_exists()) else None,
-                )
-            except Exception:
-                pass
-            finally:
-                with dialog_lock:
-                    state["showing"] = False
+        with _UI_LOG_CALLBACK_LOCK:
+            ui_cb = _UI_LOG_CALLBACK
+        if ui_cb is None:
+            return
+        with emitting_lock:
+            if state["emitting"]:
+                return
+            state["emitting"] = True
+        try:
+            err_msg = mask_sensitive_text(str(exc_value) or exc_type.__name__).replace("\n", " ")
+            if len(err_msg) > 220:
+                err_msg = err_msg[:220] + "..."
+            line = f"⚠️ [运行异常/{source}] {exc_type.__name__}: {err_msg}（详见 {effective_log.name}）"
+            if root is not None and threading.current_thread() is not threading.main_thread():
+                try:
+                    if root.winfo_exists():
+                        root.after(0, lambda msg=line: ui_cb(msg))
+                except Exception:
+                    pass
+            else:
+                ui_cb(line)
+        except Exception:
+            pass
+        finally:
+            with emitting_lock:
+                state["emitting"] = False
 
     def _sys_hook(exc_type, exc_value, exc_tb):
-        _record_and_notify("main", exc_type, exc_value, exc_tb, allow_dialog=True)
+        _record_and_print("main", exc_type, exc_value, exc_tb)
 
     def _thread_hook(args):
-        _record_and_notify(
+        _record_and_print(
             f"thread:{getattr(args.thread, 'name', 'unknown')}",
             args.exc_type,
             args.exc_value,
             args.exc_traceback,
-            allow_dialog=False,
         )
 
     sys.excepthook = _sys_hook
@@ -178,7 +205,7 @@ def install_global_exception_hooks(root=None, log_path: Optional[Path] = None) -
 
     if root is not None:
         def _tk_callback_exception(exc_type, exc_value, exc_tb):
-            _record_and_notify("tk-callback", exc_type, exc_value, exc_tb, allow_dialog=True)
+            _record_and_print("tk-callback", exc_type, exc_value, exc_tb)
 
         root.report_callback_exception = _tk_callback_exception
 
@@ -327,9 +354,9 @@ def open_local_directory(folder: str | Path) -> Path:
 
 
 # ==================== 严格专机全屏模式 & 注册表读取 ====================
-REGISTRY_APP_SUBKEY = r"Software\SarcopeniaApp"
+REGISTRY_APP_SUBKEY = r"Software\LowerLimbAssessApp"
 REGISTRY_RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-REGISTRY_RUN_VALUE = "SarcopeniaApp"
+REGISTRY_RUN_VALUE = "LowerLimbAssessApp"
 REGISTRY_KIOSK_VALUE = "KioskMode"
 
 
@@ -359,7 +386,7 @@ def is_kiosk_mode_enabled(argv=None) -> bool:
     判定当前进程是否应运行在严格专机全屏模式：
       1. 命令行显式传入 --windowed / --no-kiosk：强制关闭专机模式（便于现场维护）
       2. 命令行显式传入 --kiosk：强制开启专机模式
-      3. 否则读取注册表 Software\\SarcopeniaApp\\KioskMode (DWORD=1)
+      3. 否则读取注册表 Software\\LowerLimbAssessApp\\KioskMode (DWORD=1)
     """
     args = [str(a).strip().lower() for a in (sys.argv[1:] if argv is None else argv)]
     if "--windowed" in args or "--no-kiosk" in args:
@@ -369,7 +396,7 @@ def is_kiosk_mode_enabled(argv=None) -> bool:
     return read_kiosk_mode_from_registry()
 
 
-def bring_existing_window_to_front(window_title: str = "智能肌少症检测系统") -> bool:
+def bring_existing_window_to_front(window_title: str = "双下肢功能动作评估系统") -> bool:
     """若已有单实例主窗口在运行，尝试将其直接拉回前台聚焦。"""
     if sys.platform != "win32":
         return False

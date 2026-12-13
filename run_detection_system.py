@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-智能肌少症检测系统 V2.0 启动脚本
+双下肢功能动作评估系统 V2.0 启动脚本
 """
 
 import os

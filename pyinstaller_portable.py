@@ -59,7 +59,7 @@ def prepare_portable_directory():
             data_directory = None
 
     if data_directory is None:
-        data_directory = _resolve_local_appdata() / "SarcopeniaApp"
+        data_directory = _resolve_local_appdata() / "LowerLimbAssessApp"
         existed = data_directory.exists()
         data_directory.mkdir(parents=True, exist_ok=True)
         used_appdata = True

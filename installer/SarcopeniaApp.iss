@@ -7,7 +7,7 @@
 ;   4. 内置单实例互斥锁检测 + 自动关闭/升级后重启，与内置在线更新器无缝衔接
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.3"
+  #define MyAppVersion "2.1.0"
 #endif
 
 #define MyAppName "智能肌少症检测系统"

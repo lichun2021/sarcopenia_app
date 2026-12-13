@@ -6,7 +6,7 @@
 无需任何本地 HTTP/FastAPI 服务，直接调用 assessment_engine 完成：
   1. 加载本次会话所有已完成试次并计算 7 维度 100 分 + 医学人形部位得分
   2. 写回 SQLite 结构化评分与指标（供后续历次对比与趋势图）
-  3. 自动或按用户指定加载对比基准（第1次仅普通人标准；复评默认对比“上一次”，可手选 T0 或任意次）
+  3. 自动或按用户指定加载对比基准（第1次仅对照参考值；复评默认对比“上一次”，可手选 T0 或任意次）
   4. 渲染 A4 宋体医疗报告并直接导出高清矢量 PDF
 """
 
@@ -53,8 +53,8 @@ def run_local_session_analysis(
     if not patient:
         raise ValueError("未找到该会话关联的患者档案")
     trials = db.get_session_trials(session_id)
-    if not any(t["status"] == "completed" for t in trials):
-        raise ValueError("本次评估尚无已完成的采集数据，无法生成报告")
+    if not any(t["status"] in ("completed", "attempted_incomplete") for t in trials):
+        raise ValueError("本次评估尚无有效的采集数据，无法生成报告")
 
     check_cancelled()
     notify("正在分析足底压力信号并计算七维度评分...", 35)
@@ -69,12 +69,14 @@ def run_local_session_analysis(
         body_part_scores=eval_result["body_parts"],
         action_metrics=eval_result["action_metrics"],
         baseline_total_load=quiet.get("baseline_total_load") or session.get("baseline_total_load"),
+        evaluation_complete=eval_result["evaluation_complete"],
+        applicable_actions_count=eval_result["action_metrics"].get("applicable_action_count", 4),
     )
     # 同步刷新会话快照
     session = db.get_session_by_id(session_id)
 
     check_cancelled()
-    notify("正在比对普通人标准与个人历史基准...", 60)
+    notify("正在比对参考值与个人历史基准...", 60)
     history_before = db.get_comparable_history_sessions(patient["id"], session_id)
     # 趋势图仅纳入截至当前评估次序为止的历史记录，不混入晚于本次的后续复评刻度
     all_history = [
@@ -97,10 +99,10 @@ def run_local_session_analysis(
         d = str(compared_session.get("created_time", ""))[:10]
         resolved_label = f"上次/首次T0 ({d})" if v == 1 else f"上次评估 第{v}次 ({d})"
 
-    # 若被选中的历史对比会话尚未缓存结构化评分（极少见），自动补算
-    if compared_session is not None and compared_session.get("total_score") is None:
+    # 若被选中的历史对比会话尚未缓存结构化评分，自动补算
+    if compared_session is not None and not compared_session.get("action_metrics"):
         old_trials = db.get_session_trials(compared_session["id"])
-        if any(t["status"] == "completed" for t in old_trials):
+        if any(t["status"] in ("completed", "attempted_incomplete") for t in old_trials):
             old_eval = evaluate_session_trials(old_trials, session_info=compared_session)
             db.save_session_analysis(
                 session_id=compared_session["id"],
@@ -108,6 +110,8 @@ def run_local_session_analysis(
                 dimension_scores=old_eval["dimensions"],
                 body_part_scores=old_eval["body_parts"],
                 action_metrics=old_eval["action_metrics"],
+                evaluation_complete=old_eval["evaluation_complete"],
+                applicable_actions_count=old_eval["action_metrics"].get("applicable_action_count", 4),
             )
             compared_session = db.get_session_by_id(compared_session["id"])
             all_history = [
@@ -131,7 +135,7 @@ def run_local_session_analysis(
     )
 
     check_cancelled()
-    notify("正在渲染医学人形图并导出 A4 PDF 报告...", 82)
+    notify("正在渲染后视图人形与导出 A4 PDF 报告...", 82)
     pdf_path, html_path = export_session_pdf_report(
         report_data,
         output_dir=output_dir,
